@@ -89,7 +89,18 @@ interface QueuedAcpPrompt {
 }
 
 const VALID_THINKING_LEVELS = new Set<ThinkingLevel>(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
-const CANONICAL_TOOL_NAMES = new Set(["invoke_subagent", "manage_subagents", "ask_question", "update_steps"]);
+const CANONICAL_TOOL_NAMES = new Set([
+	"invoke_subagent",
+	"manage_subagents",
+	"ask_question",
+	"update_steps",
+	"edit_file",
+	"write_file",
+	"read_file",
+	"run_command",
+]);
+const MAX_PRIOR_CONTEXT_CHARS = 80_000;
+const MAX_PRIOR_MSG_CHARS = 12_000;
 
 function isThinkingLevel(value: unknown): value is ThinkingLevel {
 	return typeof value === "string" && VALID_THINKING_LEVELS.has(value as ThinkingLevel);
@@ -209,6 +220,131 @@ function stepsToTodoTasks(steps: unknown): Array<{ id: number; subject: string; 
 	return tasks.length ? tasks : null;
 }
 
+/** Builds a compact unified diff with surrounding context lines between full oldText and newText. */
+export function formatUnifiedDiff(path: string, oldText: string, newText: string, contextLines = 3): string {
+	const splitLines = (s: string): string[] => {
+		if (!s) return [];
+		const lines = s.split("\n");
+		if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+		return lines;
+	};
+	const a = splitLines(oldText);
+	const b = splitLines(newText);
+
+	let prefix = 0;
+	const minLen = Math.min(a.length, b.length);
+	while (prefix < minLen && a[prefix] === b[prefix]) prefix++;
+
+	let suffix = 0;
+	while (suffix < minLen - prefix && a[a.length - 1 - suffix] === b[b.length - 1 - suffix]) suffix++;
+
+	if (prefix === a.length && prefix === b.length) {
+		return `--- ${path}\n+++ ${path}\n`;
+	}
+
+	const aMid = a.slice(prefix, a.length - suffix);
+	const bMid = b.slice(prefix, b.length - suffix);
+
+	const out: string[] = [`--- ${path}`, `+++ ${path}`];
+	const ctxBeforeStart = Math.max(0, prefix - contextLines);
+	const ctxBefore = a.slice(ctxBeforeStart, prefix);
+	const ctxAfter = a.slice(a.length - suffix, Math.min(a.length, a.length - suffix + contextLines));
+
+	const oldStart = ctxBeforeStart + 1;
+	const oldCount = ctxBefore.length + aMid.length + ctxAfter.length;
+	const newStart = ctxBeforeStart + 1;
+	const newCount = ctxBefore.length + bMid.length + ctxAfter.length;
+	out.push(`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`);
+
+	for (const line of ctxBefore) out.push(` ${line}`);
+
+	// For moderate changed spans, use LCS so unchanged inner lines render as context instead of -/+.
+	if (aMid.length > 0 && bMid.length > 0 && aMid.length * bMid.length <= 250_000) {
+		const m = aMid.length;
+		const n = bMid.length;
+		const dp = new Int32Array((m + 1) * (n + 1));
+		const stride = n + 1;
+		for (let i = m - 1; i >= 0; i--) {
+			for (let j = n - 1; j >= 0; j--) {
+				if (aMid[i] === bMid[j]) {
+					dp[i * stride + j] = dp[(i + 1) * stride + (j + 1)] + 1;
+				} else {
+					const down = dp[(i + 1) * stride + j];
+					const right = dp[i * stride + (j + 1)];
+					dp[i * stride + j] = down >= right ? down : right;
+				}
+			}
+		}
+		let i = 0;
+		let j = 0;
+		while (i < m && j < n) {
+			if (aMid[i] === bMid[j]) {
+				out.push(` ${aMid[i]}`);
+				i++;
+				j++;
+			} else if (dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)]) {
+				out.push(`-${aMid[i++]}`);
+			} else {
+				out.push(`+${bMid[j++]}`);
+			}
+		}
+		while (i < m) out.push(`-${aMid[i++]}`);
+		while (j < n) out.push(`+${bMid[j++]}`);
+	} else {
+		for (const line of aMid) out.push(`-${line}`);
+		for (const line of bMid) out.push(`+${line}`);
+	}
+
+	for (const line of ctxAfter) out.push(` ${line}`);
+	return out.join("\n");
+}
+
+function messagePlainText(message: AgentMessage): string {
+	if (message.role !== "user" && message.role !== "assistant") return "";
+	const raw = (message as { content?: string | ContentBlock[] }).content;
+	if (typeof raw === "string") return raw.trim();
+	if (!Array.isArray(raw)) return "";
+	return raw
+		.filter((b): b is { type: "text"; text: string } => Boolean(b && typeof b === "object" && b.type === "text" && typeof b.text === "string"))
+		.map((b) => b.text)
+		.join("\n\n")
+		.trim();
+}
+
+/** Serializes prior turns so a fresh ACP session created on message edit inherits the conversation up to that point. */
+export function buildPriorConversationContext(messages: AgentMessage[]): string {
+	if (!messages.length) return "";
+	const entries: string[] = [];
+	for (const msg of messages) {
+		if (msg.role !== "user" && msg.role !== "assistant") continue;
+		const text = messagePlainText(msg);
+		if (!text) continue;
+		const clipped =
+			text.length > MAX_PRIOR_MSG_CHARS
+				? `${text.slice(0, Math.floor(MAX_PRIOR_MSG_CHARS * 0.7))}\n… [truncated] …\n${text.slice(-Math.floor(MAX_PRIOR_MSG_CHARS * 0.25))}`
+				: text;
+		entries.push(`${msg.role === "user" ? "User" : "Assistant"}:\n${clipped}`);
+	}
+	if (!entries.length) return "";
+
+	// Keep the most recent turns within budget if the conversation was very long.
+	const kept: string[] = [];
+	let total = 0;
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const chunk = entries[i];
+		if (total + chunk.length > MAX_PRIOR_CONTEXT_CHARS && kept.length > 0) break;
+		kept.push(chunk);
+		total += chunk.length + 2;
+	}
+	kept.reverse();
+	const omitted = entries.length - kept.length;
+	const header =
+		omitted > 0
+			? `The user edited an earlier message and is rerunning the conversation from this point (${omitted} earliest turns omitted for length). Treat the turns below as established prior conversation history:`
+			: "The user edited an earlier message and is rerunning the conversation from this point. Treat the turns below as established prior conversation history:";
+	return `<prior-conversation-context>\n${header}\n\n${kept.join("\n\n---\n\n")}\n</prior-conversation-context>`;
+}
+
 const REQUEST_TIMEOUT_MS = 30_000;
 const STDERR_TAIL = 4000;
 const UNSOLICITED_SETTLE_MS = 2500;
@@ -245,6 +381,8 @@ export class AcpClient implements AgentClient {
 	private messages: AgentMessage[] = [];
 	private isStreaming = false;
 	private replayingHistory = false;
+	private replayUserSeq = 0;
+	private lastReplayRole: "user" | "assistant" | null = null;
 	private unsolicitedTurn = false;
 	private unsolicitedTimer: ReturnType<typeof setTimeout> | null = null;
 	private steeringQueue: QueuedAcpPrompt[] = [];
@@ -342,7 +480,7 @@ export class AcpClient implements AgentClient {
 				terminal: false,
 				elicitation: { form: {} },
 			},
-			clientInfo: { name: "agent-workbench", version: "0.1.48" },
+			clientInfo: { name: "agent-workbench", version: "0.1.49" },
 		});
 	}
 
@@ -360,6 +498,8 @@ export class AcpClient implements AgentClient {
 		const opts = this.opts;
 		if (!opts) return;
 		this.messages = [];
+		this.replayUserSeq = 0;
+		this.lastReplayRole = null;
 		this.sessionName = undefined;
 		this.customSessionName = false;
 		this.currentBaseModelId = null;
@@ -444,15 +584,17 @@ export class AcpClient implements AgentClient {
 	private async createNewSession(
 		opts: AcpSpawnOptions,
 		mcpServers: AcpSpawnOptions["mcpServers"],
+		extraSystemPrompt?: string,
 	): Promise<AcpSessionResponse> {
 		const params: Record<string, unknown> = {
 			cwd: opts.cwd,
 			mcpServers: mcpServers ?? [],
 		};
-		if (opts.systemPromptAppend) {
+		const append = [opts.systemPromptAppend, extraSystemPrompt].filter(Boolean).join("\n\n");
+		if (append) {
 			params._meta = {
 				antigravity: {
-					systemPrompt: { append: opts.systemPromptAppend },
+					systemPrompt: { append },
 				},
 			};
 		}
@@ -652,18 +794,27 @@ export class AcpClient implements AgentClient {
 		if (this.replayingHistory) {
 			if (kind === "user_message_chunk") {
 				const text = this.extractChunkText(update.content);
-				if (text) this.messages.push({ role: "user", content: text });
+				if (text) {
+					const last = this.messages[this.messages.length - 1];
+					if (this.lastReplayRole === "user" && last && last.role === "user" && typeof last.content === "string") {
+						last.content += text;
+					} else {
+						this.messages.push({ role: "user", content: text, timestamp: ++this.replayUserSeq });
+					}
+					this.lastReplayRole = "user";
+				}
 			} else if (kind === "agent_message_chunk") {
 				const text = this.extractChunkText(update.content);
 				if (text) {
 					const last = this.messages[this.messages.length - 1];
-					if (last && last.role === "assistant" && Array.isArray(last.content)) {
+					if (this.lastReplayRole === "assistant" && last && last.role === "assistant" && Array.isArray(last.content)) {
 						const tb = last.content.find((b): b is { type: "text"; text: string } => b.type === "text");
 						if (tb) tb.text += text;
 						else last.content.push({ type: "text", text });
 					} else {
 						this.messages.push({ role: "assistant", content: [{ type: "text", text }] });
 					}
+					this.lastReplayRole = "assistant";
 				}
 			}
 			return;
@@ -858,7 +1009,10 @@ export class AcpClient implements AgentClient {
 				const newText = typeof block.newText === "string" ? block.newText : "";
 				details = {
 					...details,
-					diff: `--- ${path}\n+++ ${path}\n${oldText ? `-${oldText.split("\n").join("\n-")}\n` : ""}+${newText.split("\n").join("\n+")}`,
+					diff: formatUnifiedDiff(path, oldText, newText),
+					diffPath: path,
+					oldText,
+					newText,
 				};
 			}
 		}
@@ -1121,7 +1275,11 @@ export class AcpClient implements AgentClient {
 			userContent.push(img);
 		}
 
-		const userMessage: AgentMessage = { role: "user", content: userContent, timestamp: Date.now() };
+		let maxTs = 0;
+		for (const m of this.messages) {
+			if (m.role === "user" && typeof m.timestamp === "number" && m.timestamp > maxTs) maxTs = m.timestamp;
+		}
+		const userMessage: AgentMessage = { role: "user", content: userContent, timestamp: Math.max(Date.now(), maxTs + 1) };
 		this.messages.push(userMessage);
 		this.textBlockIndex = null;
 		this.thinkingBlockIndex = null;
@@ -1324,6 +1482,59 @@ export class AcpClient implements AgentClient {
 	async startBranch(): Promise<void> {}
 
 	async navigateTree(_targetId: string, _opts?: { summarize?: boolean }): Promise<void> {}
+
+	async rewindToMessage(timestamp: number): Promise<void> {
+		const opts = this.opts;
+		if (!opts || !this.proc) throw new Error("Agy is not running.");
+		const idx = this.messages.findIndex((m) => m.role === "user" && m.timestamp === timestamp);
+		if (idx === -1) {
+			throw new Error("Couldn't find that message in the conversation.");
+		}
+
+		const kept = this.messages.slice(0, idx);
+		const prevModelId = this.currentModel?.id ?? null;
+		const prevThinking = this.currentThinkingLevel;
+		const prevName = this.customSessionName ? this.sessionName : undefined;
+		const priorContext = buildPriorConversationContext(kept);
+
+		this.settleUnsolicitedTurn("aborted");
+		this.resetQueues();
+		this.resolvedElicitationDetails.clear();
+		this.contextUsed = null;
+		this.contextSize = null;
+		this.usageTokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+
+		const res = await this.createNewSession(opts, opts.mcpServers ?? [], priorContext || undefined);
+		this.sessionId = res.sessionId ?? `acp-${Date.now()}`;
+		const rawModels = res.models?.availableModels ?? [];
+		this.availableModels = rawModels.map((m) => ({
+			id: m.modelId,
+			name: m.name || m.modelId,
+			provider: "antigravity",
+		}));
+		const currentId = res.models?.currentModelId;
+		this.currentModel =
+			this.availableModels.find((m) => m.id === currentId) ??
+			(currentId ? { id: currentId, name: currentId, provider: "antigravity" } : null);
+		if (Array.isArray(res.configOptions)) {
+			this.applyConfigOptions(res.configOptions);
+		}
+
+		this.messages = kept;
+		this.sessionName = prevName;
+		this.customSessionName = Boolean(prevName);
+
+		if (prevModelId && this.currentModel?.id !== prevModelId) {
+			await this.setModel("antigravity", prevModelId).catch(() => {});
+		}
+		if (
+			prevThinking &&
+			prevThinking !== this.currentThinkingLevel &&
+			this.availableThinkingLevels.includes(prevThinking)
+		) {
+			await this.setThinkingLevel(prevThinking).catch(() => {});
+		}
+	}
 
 	async compact(_customInstructions?: string): Promise<unknown> {
 		return null;

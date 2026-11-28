@@ -9,7 +9,7 @@ import { relative } from "path";
 
 const MAX_SNAPSHOT_BYTES = 2_000_000;
 
-export const EDITING_TOOLS = new Set(["edit", "write", "hashline_edit"]);
+export const EDITING_TOOLS = new Set(["edit", "write", "hashline_edit", "edit_file", "write_file"]);
 
 export interface FileSnapshot {
 	path: string;
@@ -36,22 +36,57 @@ export function snapshotBefore(path: string): FileSnapshot | undefined {
 	return before === undefined ? undefined : { path, before, after: null, current: "after" };
 }
 
-// After the tool ran. The start event and pi's write race on the pipe, so the "before" reading
+// After the tool ran. The start event and the agent's write race on the pipe, so the "before" reading
 // is checked against what the tool said it did; when it can't be trusted, there is no undo.
-export function snapshotAfter(snapshot: FileSnapshot, toolName: string, args: Record<string, unknown>): FileSnapshot | undefined {
+export function snapshotAfter(
+	snapshot: FileSnapshot,
+	toolName: string,
+	args: Record<string, unknown>,
+	details?: Record<string, unknown> | null,
+): FileSnapshot | undefined {
 	const after = readNow(snapshot.path);
 	if (after === undefined || after === null) return undefined;
-	if (toolName === "edit") {
-		const { oldText, newText } = args as { oldText?: string; newText?: string };
-		if (typeof oldText !== "string" || typeof newText !== "string") return undefined;
-		const clean = snapshot.before !== null && snapshot.before.includes(oldText) && snapshot.before.replace(oldText, () => newText) === after;
-		if (clean) return { ...snapshot, after };
-		// The read came too late: the file already had the new text. Undo it from the arguments instead,
-		// when the new text sits in the file exactly once.
-		if (snapshot.before === after && after.split(newText).length === 2) return { ...snapshot, before: after.replace(newText, () => oldText), after };
+
+	const diffOld = typeof details?.oldText === "string" ? details.oldText : undefined;
+	const diffNew = typeof details?.newText === "string" ? details.newText : undefined;
+
+	if (toolName === "edit" || toolName === "edit_file") {
+		const oldText =
+			typeof args.oldText === "string"
+				? args.oldText
+				: typeof args.Target === "string"
+					? args.Target
+					: undefined;
+		const newText =
+			typeof args.newText === "string"
+				? args.newText
+				: typeof args.Replacement === "string"
+					? args.Replacement
+					: undefined;
+		if (typeof oldText === "string" && typeof newText === "string") {
+			const clean =
+				snapshot.before !== null &&
+				snapshot.before.includes(oldText) &&
+				snapshot.before.replace(oldText, () => newText) === after;
+			if (clean) return { ...snapshot, after };
+			// The read came too late: the file already had the new text. Undo it from the arguments instead,
+			// when the new text sits in the file exactly once.
+			if (snapshot.before === after && after.split(newText).length === 2) {
+				return { ...snapshot, before: after.replace(newText, () => oldText), after };
+			}
+		}
+		// ACP edit_file delivers exact full-file before/after text in its diff content block.
+		if (diffOld !== undefined && diffNew !== undefined && diffOld !== diffNew && diffNew === after) {
+			return { ...snapshot, before: diffOld, after };
+		}
 		return undefined;
 	}
-	if (snapshot.before === after) return undefined; // read too late, or a write that changed nothing
+	if (snapshot.before === after) {
+		if (diffOld !== undefined && diffNew !== undefined && diffOld !== diffNew && diffNew === after) {
+			return { ...snapshot, before: diffOld === "" ? null : diffOld, after };
+		}
+		return undefined; // read too late, or a write that changed nothing
+	}
 	return { ...snapshot, after };
 }
 

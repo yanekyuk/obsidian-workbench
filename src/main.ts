@@ -371,9 +371,14 @@ export default class PiAgentPlugin extends Plugin {
 		return Promise.resolve(snapshotBefore(absPath));
 	}
 
-	snapshotAfterEdit(snapshot: FileSnapshot, toolName: string, args: Record<string, unknown>): Promise<FileSnapshot | undefined> {
-		if (this.isRemote) return this.remoteClient.snapshotAfter(snapshot, toolName, args).catch(() => undefined);
-		return Promise.resolve(snapshotAfter(snapshot, toolName, args));
+	snapshotAfterEdit(
+		snapshot: FileSnapshot,
+		toolName: string,
+		args: Record<string, unknown>,
+		details?: Record<string, unknown> | null,
+	): Promise<FileSnapshot | undefined> {
+		if (this.isRemote) return this.remoteClient.snapshotAfter(snapshot, toolName, args, details).catch(() => undefined);
+		return Promise.resolve(snapshotAfter(snapshot, toolName, args, details));
 	}
 
 	isSnapshotUnchanged(snapshot: FileSnapshot): Promise<boolean> {

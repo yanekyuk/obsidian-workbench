@@ -190,9 +190,13 @@ export class ThinkingBlock {
 
 const TOOL_ICONS: Record<string, string> = {
 	bash: "terminal",
+	run_command: "terminal",
 	read: "file-text",
+	read_file: "file-text",
 	edit: "pencil",
+	edit_file: "pencil",
 	write: "file-plus",
+	write_file: "file-plus",
 	grep: "search",
 	find: "folder-search",
 	ls: "folder",
@@ -200,13 +204,17 @@ const TOOL_ICONS: Record<string, string> = {
 
 function summarize(name: string, args: Record<string, unknown>): { text: string; path: string | null } {
 	const str = (key: string) => (typeof args[key] === "string" ? (args[key] as string) : null);
-	const path = str("path") ?? str("file_path");
+	const path = str("path") ?? str("file_path") ?? str("Path");
 	switch (name) {
 		case "bash":
-			return { text: str("command") ?? "", path: null };
+		case "run_command":
+			return { text: str("command") ?? str("CommandLine") ?? "", path: null };
 		case "read":
+		case "read_file":
 		case "edit":
+		case "edit_file":
 		case "write":
+		case "write_file":
 		case "ls":
 			return { text: path ?? "", path };
 		case "grep":
@@ -220,8 +228,9 @@ function summarize(name: string, args: Record<string, unknown>): { text: string;
 }
 
 function actionNameOf(toolName: string, args: Record<string, unknown>): string {
-	if (toolName === "bash") {
-		const cmd = typeof args["command"] === "string" ? (args["command"] as string).trim() : "";
+	if (toolName === "bash" || toolName === "run_command") {
+		const rawCmd = typeof args["command"] === "string" ? args["command"] : typeof args["CommandLine"] === "string" ? args["CommandLine"] : "";
+		const cmd = rawCmd.trim();
 		if (!cmd) return "bash";
 		const tokens = cmd.split(/\s+/).filter((t) => !t.includes("=") && !t.startsWith("-"));
 		let first = tokens[0] ?? "";
@@ -232,6 +241,9 @@ function actionNameOf(toolName: string, args: Record<string, unknown>): string {
 		first = first.replace(/^.*[/\\]/, "");
 		return first || "bash";
 	}
+	if (toolName === "edit_file") return "edit";
+	if (toolName === "write_file") return "write";
+	if (toolName === "read_file") return "read";
 	return TOOL_RENDERERS[toolName]?.label ?? toolName;
 }
 
@@ -254,15 +266,19 @@ export function formatActivityText(toolName: string, args?: Record<string, unkno
 	const { text, path } = summarize(toolName, args);
 	const short = (s: string, max = 50) => (s.length > max ? s.slice(0, max - 1) + "…" : s);
 	switch (toolName) {
-		case "bash": {
+		case "bash":
+		case "run_command": {
 			const act = actionNameOf(toolName, args);
 			return act && act !== "bash" ? `Running ${act}…` : text ? `Running ${short(text, 40)}…` : "Running command…";
 		}
 		case "read":
+		case "read_file":
 			return path ? `Reading ${short(path.replace(/^.*[/\\]/, ""))}…` : "Reading note…";
 		case "edit":
+		case "edit_file":
 			return path ? `Editing ${short(path.replace(/^.*[/\\]/, ""))}…` : "Editing note…";
 		case "write":
+		case "write_file":
 			return path ? `Writing ${short(path.replace(/^.*[/\\]/, ""))}…` : "Writing note…";
 		case "grep":
 		case "find":
@@ -446,7 +462,7 @@ export class ToolCard {
 			evt.stopPropagation();
 			run();
 		});
-		if (undone) this.revertNoteEl = this.bodyEl.createDiv({ cls: "pi-msg-notice", text: "Undone: the file is back to how it was before this edit. pi doesn't know." });
+		if (undone) this.revertNoteEl = this.bodyEl.createDiv({ cls: "pi-msg-notice", text: "Undone: the file is back to how it was before this edit. The agent doesn't know." });
 	}
 
 	setStatus(status: "pending" | "running" | "done" | "error"): void {

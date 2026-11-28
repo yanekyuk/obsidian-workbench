@@ -128,8 +128,13 @@ export class PiRemoteClient {
 		return res.snapshot ?? undefined;
 	}
 
-	async snapshotAfter(snapshot: FileSnapshot, toolName: string, args: Record<string, unknown>): Promise<FileSnapshot | undefined> {
-		const res = await this.call<{ snapshot: FileSnapshot | null }>("snapshot_after", { snapshot, toolName, args });
+	async snapshotAfter(
+		snapshot: FileSnapshot,
+		toolName: string,
+		args: Record<string, unknown>,
+		details?: Record<string, unknown> | null,
+	): Promise<FileSnapshot | undefined> {
+		const res = await this.call<{ snapshot: FileSnapshot | null }>("snapshot_after", { snapshot, toolName, args, details });
 		return res.snapshot ?? undefined;
 	}
 

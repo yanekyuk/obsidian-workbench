@@ -316,8 +316,9 @@ export class PiRemoteServer {
 				const snap = payload.snapshot as FileSnapshot | undefined;
 				const toolName = typeof payload.toolName === "string" ? payload.toolName : "";
 				const args = (payload.args && typeof payload.args === "object" ? payload.args : {}) as Record<string, unknown>;
+				const details = (payload.details && typeof payload.details === "object" ? payload.details : undefined) as Record<string, unknown> | undefined;
 				if (!snap) return { snapshot: null };
-				return { snapshot: snapshotAfter(snap, toolName, args) ?? null };
+				return { snapshot: snapshotAfter(snap, toolName, args, details) ?? null };
 			}
 			case "unchanged_since": {
 				const snap = payload.snapshot as FileSnapshot | undefined;
@@ -624,6 +625,15 @@ export class PiRemoteServer {
 				case "get_entries":
 					reply(true, await acp.getEntries());
 					return;
+				case "rewind_to_message": {
+					const ts = typeof parsed.timestamp === "number" ? parsed.timestamp : Number(parsed.timestamp);
+					await acp.rewindToMessage(ts);
+					const state = await acp.getState().catch(() => null);
+					entry.sessionFile = state?.sessionFile ?? entry.sessionFile;
+					this.host.onSessionsChanged?.();
+					reply(true);
+					return;
+				}
 				case "compact":
 					reply(true, await acp.compact(typeof parsed.customInstructions === "string" ? parsed.customInstructions : undefined));
 					return;
@@ -927,7 +937,11 @@ export class PiRemoteServer {
 					entry.sessionFile = nextFile;
 					this.host.onSessionsChanged?.();
 				}
-			} else if ((msg.command === "new_session" || msg.command === "switch_session") && msg.success && !msg.data?.cancelled) {
+			} else if (
+				(msg.command === "new_session" || msg.command === "switch_session" || msg.command === "rewind_to_message") &&
+				msg.success &&
+				!msg.data?.cancelled
+			) {
 				entry.currentMessageEvents = [];
 				entry.currentToolEvents.clear();
 				entry.pendingUiRequests.clear();

@@ -364,7 +364,7 @@ export class PiAgentSettingTab extends PluginSettingTab {
 
 			new Setting(containerEl)
 				.setName("Max verify auto-fix retries")
-				.setDesc("Maximum automatic fix rounds when verification fails (default 2). Prevents runaway retry loops.")
+				.setDesc("Maximum automatic fix rounds in Pi tabs when verification fails (default 2). Agy tabs report failures and draft a prompt for manual review instead of auto-sending.")
 				.addText((t) =>
 					t.setPlaceholder("2").setValue(String(s.verifyMaxRetries)).onChange(async (v) => {
 						const parsed = Number.parseInt(v.trim(), 10);
@@ -378,7 +378,7 @@ export class PiAgentSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName("Doom-loop threshold")
-			.setDesc("Repeated failing tool calls before steering or halting the agent (default 3; 0 disables).")
+			.setDesc("Repeated failing tool calls before steering (Pi) or warning (Agy) and halting runaway retries (default 3; 0 disables).")
 			.addText((t) =>
 				t.setPlaceholder("3").setValue(String(s.doomLoopThreshold)).onChange(async (v) => {
 					const parsed = Number.parseInt(v.trim(), 10);

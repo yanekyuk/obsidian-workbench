@@ -46,7 +46,7 @@ type ExitListener = (info: { code: number | null; stderr: string; expected: bool
 type ReconnectListener = (reattached: boolean) => void;
 
 // Commands that legitimately block for a long time and must not time out.
-const LONG_RUNNING = new Set(["prompt", "abort", "compact", "bash", "new_session", "switch_session", "clone", "fork"]);
+const LONG_RUNNING = new Set(["prompt", "abort", "compact", "bash", "new_session", "switch_session", "clone", "fork", "rewind_to_message"]);
 // Read-only commands that can be safely re-sent if a remote WebSocket drops mid-request.
 const IDEMPOTENT_REQUESTS = new Set([
 	"get_state",
@@ -825,6 +825,11 @@ export class PiRpcClient implements AgentClient {
 	// Moves the active leaf inside the current session file, optionally summarizing the abandoned path.
 	navigateTree(targetId: string, opts: { summarize?: boolean } = {}): Promise<void> {
 		return this.runTreeCommand({ action: "navigate", targetId, summarize: opts.summarize });
+	}
+
+	// Rewinds an Agy ACP session to just before the user message with `timestamp`.
+	rewindToMessage(timestamp: number): Promise<void> {
+		return this.request("rewind_to_message", { timestamp });
 	}
 
 	private async runTreeCommand(payload: Record<string, unknown>): Promise<void> {

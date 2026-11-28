@@ -22,6 +22,7 @@ export function backendLabel(backend: AgentBackend): string {
 export interface AgentCapabilities {
 	queueing: boolean;
 	branching: boolean;
+	editMessages: boolean;
 	compaction: boolean;
 	sessionFiles: boolean;
 	thinkingLevels: boolean;
@@ -31,6 +32,7 @@ export interface AgentCapabilities {
 const PI_CAPABILITIES: AgentCapabilities = {
 	queueing: true,
 	branching: true,
+	editMessages: true,
 	compaction: true,
 	sessionFiles: true,
 	thinkingLevels: true,
@@ -40,6 +42,7 @@ const PI_CAPABILITIES: AgentCapabilities = {
 const ACP_CAPABILITIES: AgentCapabilities = {
 	queueing: true,
 	branching: false,
+	editMessages: true,
 	compaction: false,
 	sessionFiles: false,
 	thinkingLevels: true,
@@ -114,6 +117,7 @@ export interface AgentClient {
 	getEntries(): Promise<{ entries: SessionEntry[]; leafId: string | null }>;
 	startBranch(): Promise<void>;
 	navigateTree(targetId: string, opts?: { summarize?: boolean }): Promise<void>;
+	rewindToMessage(timestamp: number): Promise<void>;
 	compact(customInstructions?: string): Promise<unknown>;
 	respondToUi(id: string, response: UiResponse): void;
 }

@@ -54,7 +54,8 @@ export { default as trimToolOutput } from ${JSON.stringify(join(root, "pi-extens
 export { lineHash, formatHashlines, applyHashlineEdits } from ${JSON.stringify(join(root, "pi-extension/hashline.ts"))};
 export { capMcpText } from ${JSON.stringify(join(root, "src/mcpBridge.ts"))};
 export { extractTouchedPath, runVerifyCommand, formatVerifyRetryPrompt, LoopGuard, appendFriction, buildRetroPrompt, buildHandoffPrompt, buildEvaluatorPrompt } from ${JSON.stringify(join(root, "src/harness.ts"))};
-export { parseTranscript, isTranscriptFinished, parentTranscriptReceivedFrom } from ${JSON.stringify(join(root, "src/view/SubagentModal.ts"))};
+export { parseTranscript, isTranscriptFinished, parentTranscriptReceivedFrom, findSubagentConversationIdInParent, resolveSubagentTranscriptPath, checkSubagentFinished } from ${JSON.stringify(join(root, "src/view/SubagentModal.ts"))};
+export { formatUnifiedDiff, buildPriorConversationContext } from ${JSON.stringify(join(root, "src/rpc/AcpClient.ts"))};
 export { PiRemoteServer } from ${JSON.stringify(join(root, "src/remote/server.ts"))};
 export { PiRemoteClient } from ${JSON.stringify(join(root, "src/remote/client.ts"))};
 export { DEFAULT_SERVER_PORT, generateServerToken, tokensMatch, normalizeHttpUrl, normalizeWsUrl } from ${JSON.stringify(join(root, "src/remote/ws.ts"))};`,
@@ -73,7 +74,7 @@ const obsidianStub = {
 };
 const outfile = join(work, "bundle.mjs");
 await esbuild.build({ entryPoints: [entry], bundle: true, platform: "node", format: "esm", outfile, logLevel: "error", plugins: [obsidianStub, bundledFiles] });
-const { PiRpcClient, Requirements, resolveEnv, sharedPiEnvironment, environmentForShell, DEFAULT_SETTINGS, listSessions, splitHeader, splitPreviews, parseOptions, parseMultiSelect, parseElicitationFields, parsePiList, findRequired, manualInstallCommands, REQUIRED_PACKAGES, SKILLS_PACKAGE, OBSIDIAN_SKILLS, tasksFrom, TOOL_RENDERERS, vaultMcpServers, probeMcp, unusableMcpServers, hasLegacyMcpCommand, summarize, scopeModels, backendLabel, savedTabsFrom, panelsIn, extractBundledFiles, USER_AGENT_DIR, HARNESS_AGENT_DIR, prepareAgentDir, sessionDirFor, disabled, enabled, isDisabled, loadsAllSkills, readPackageEntries, replacePackageEntry, splitTitle, markdownOf, commandAllowed, snapshotBefore, snapshotAfter, unchangedSince, transcriptMarkdown, resolveLinked, sessionDirs, activeBranchesOf, activePathOf, branchTurnsOf, cleanBranchSummary, entryIdOf, BRANCH_ANCHOR_TYPE, BRANCH_START_TYPE, buildSystemPrompt, DEFAULT_SHELL_TIMEOUT_SECONDS, TREE_COMMAND, rewordMessage, withContext, SearchIndex, trimToolOutput, lineHash, formatHashlines, applyHashlineEdits, capMcpText, extractTouchedPath, runVerifyCommand, formatVerifyRetryPrompt, LoopGuard, appendFriction, buildRetroPrompt, buildHandoffPrompt, buildEvaluatorPrompt, parseTranscript, isTranscriptFinished, parentTranscriptReceivedFrom, PiRemoteServer, PiRemoteClient, DEFAULT_SERVER_PORT, generateServerToken, tokensMatch, normalizeHttpUrl, normalizeWsUrl } =
+const { PiRpcClient, Requirements, resolveEnv, sharedPiEnvironment, environmentForShell, DEFAULT_SETTINGS, listSessions, splitHeader, splitPreviews, parseOptions, parseMultiSelect, parseElicitationFields, parsePiList, findRequired, manualInstallCommands, REQUIRED_PACKAGES, SKILLS_PACKAGE, OBSIDIAN_SKILLS, tasksFrom, TOOL_RENDERERS, vaultMcpServers, probeMcp, unusableMcpServers, hasLegacyMcpCommand, summarize, scopeModels, backendLabel, savedTabsFrom, panelsIn, extractBundledFiles, USER_AGENT_DIR, HARNESS_AGENT_DIR, prepareAgentDir, sessionDirFor, disabled, enabled, isDisabled, loadsAllSkills, readPackageEntries, replacePackageEntry, splitTitle, markdownOf, commandAllowed, snapshotBefore, snapshotAfter, unchangedSince, transcriptMarkdown, resolveLinked, sessionDirs, activeBranchesOf, activePathOf, branchTurnsOf, cleanBranchSummary, entryIdOf, BRANCH_ANCHOR_TYPE, BRANCH_START_TYPE, buildSystemPrompt, DEFAULT_SHELL_TIMEOUT_SECONDS, TREE_COMMAND, rewordMessage, withContext, SearchIndex, trimToolOutput, lineHash, formatHashlines, applyHashlineEdits, capMcpText, extractTouchedPath, runVerifyCommand, formatVerifyRetryPrompt, LoopGuard, appendFriction, buildRetroPrompt, buildHandoffPrompt, buildEvaluatorPrompt, parseTranscript, isTranscriptFinished, parentTranscriptReceivedFrom, findSubagentConversationIdInParent, resolveSubagentTranscriptPath, checkSubagentFinished, formatUnifiedDiff, buildPriorConversationContext, PiRemoteServer, PiRemoteClient, DEFAULT_SERVER_PORT, generateServerToken, tokensMatch, normalizeHttpUrl, normalizeWsUrl } =
 	await import(pathToFileURL(outfile).href);
 
 const withPrompt = process.argv.includes("--prompt");
@@ -477,6 +478,66 @@ const check = (ok, label, detail = "") => {
 	check(parentTranscriptReceivedFrom('{"type":"SYSTEM_MESSAGE","content":"[Message] sender=sub-1234 content=done"}\n', "sub-1234"), "subagent status: detects completion from parent transcript sender=<id>");
 	check(parentTranscriptReceivedFrom('{"type":"SYSTEM_MESSAGE","created_at":"2026-11-27T12:00:00Z","content":"All your subagents and background tasks have been stopped"}\n', "sub-1234", Date.parse("2026-11-27T11:59:00Z")), "subagent status: detects server-restart stop notice after subagent start");
 	check(!parentTranscriptReceivedFrom('{"type":"SYSTEM_MESSAGE","created_at":"2026-11-27T11:00:00Z","content":"All your subagents and background tasks have been stopped"}\n', "sub-1234", Date.parse("2026-11-27T11:59:00Z")), "subagent status: ignores older server-restart notices from before subagent start");
+	check(parentTranscriptReceivedFrom('{"type":"GENERIC","created_at":"2026-11-27T12:00:00Z","content":"Successfully killed 1 subagent(s).\\nKilled roles: Blind Claim Verifier"}\n', "", Date.parse("2026-11-27T11:59:00Z"), "Blind Claim Verifier"), "subagent status: detects killed subagent by role when conversationId is missing");
+
+	// Parent transcript pairing + SYSTEM_MESSAGE brain directory fallback (matches real Antigravity subagent transcripts)
+	const fakeBrain = join(work, "fake-brain");
+	const parentCid = "11111111-1111-1111-1111-111111111111";
+	const childCid = "22222222-2222-2222-2222-222222222222";
+	const child2Cid = "33333333-3333-3333-3333-333333333333";
+	mkdirSync(join(fakeBrain, parentCid, ".system_generated", "logs"), { recursive: true });
+	mkdirSync(join(fakeBrain, childCid, ".system_generated", "logs"), { recursive: true });
+	mkdirSync(join(fakeBrain, child2Cid, ".system_generated", "logs"), { recursive: true });
+	const nowIso = new Date().toISOString();
+	const parentTranscript = [
+		JSON.stringify({ type: "PLANNER_RESPONSE", status: "DONE", created_at: nowIso, tool_calls: [{ name: "invoke_subagent", args: { Prompt: '"Verify file hello.txt"', Role: '"Quick Reader"' } }] }),
+		JSON.stringify({ type: "GENERIC", status: "DONE", created_at: nowIso, content: `Created the following subagent:\n{\n  "conversationId": "${childCid}"\n}` }),
+	].join("\n") + "\n";
+	writeFileSync(join(fakeBrain, parentCid, ".system_generated", "logs", "transcript.jsonl"), parentTranscript);
+	writeFileSync(
+		join(fakeBrain, childCid, ".system_generated", "logs", "transcript.jsonl"),
+		[
+			JSON.stringify({ type: "SYSTEM_MESSAGE", status: "DONE", created_at: nowIso, content: `[Message] sender=${parentCid} content=Verify file hello.txt` }),
+			JSON.stringify({ type: "PLANNER_RESPONSE", status: "DONE", created_at: nowIso, tool_calls: [], content: "Done." }),
+		].join("\n") + "\n",
+	);
+	writeFileSync(
+		join(fakeBrain, child2Cid, ".system_generated", "logs", "transcript.jsonl"),
+		[
+			JSON.stringify({ type: "SYSTEM_MESSAGE", status: "DONE", created_at: nowIso, content: `[Message] sender=${parentCid} content=Inspect fallback transcript` }),
+			JSON.stringify({ type: "PLANNER_RESPONSE", status: "DONE", created_at: nowIso, tool_calls: [], content: "Fallback done." }),
+		].join("\n") + "\n",
+	);
+	check(
+		findSubagentConversationIdInParent(parentTranscript, { label: "Quick Reader", prompt: "Verify file hello.txt", startedAt: Date.now() }) === childCid,
+		"subagent status: extracts conversationId from parent transcript invoke_subagent pairing",
+	);
+	const subViaParent = { toolCallId: "tc-sub-1", label: "Quick Reader", typeName: "research", model: "flash_lite", prompt: "Verify file hello.txt", startedAt: Date.now() };
+	const doneViaParent = await checkSubagentFinished(subViaParent, `acp:${parentCid}`, fakeBrain);
+	check(doneViaParent && subViaParent.conversationId === childCid, "subagent status: resolves conversationId via parent transcript and detects finished subagent");
+	const subViaFallback = { toolCallId: "tc-sub-2", label: "Fallback", typeName: "research", model: "flash_lite", prompt: "Inspect fallback transcript", startedAt: Date.now() };
+	const resolvedFallback = await resolveSubagentTranscriptPath(subViaFallback, `acp:${parentCid}`, fakeBrain);
+	const doneViaFallback = await checkSubagentFinished(subViaFallback, `acp:${parentCid}`, fakeBrain);
+	check(Boolean(resolvedFallback) && subViaFallback.conversationId === child2Cid && doneViaFallback, "subagent status: fallback brain scan matches SYSTEM_MESSAGE subagent transcripts");
+
+	// Unified diff builder + ACP edit_file undo support
+	const udiff = formatUnifiedDiff("hello.txt", "line1\nline2\nline3\nline4\nline5\nline6\n", "line1\nline2\nLINE3\nline4\nline5\nline6\n", 1);
+	check(udiff.includes("@@ -2,3 +2,3 @@") && udiff.includes("-line3") && udiff.includes("+LINE3") && !udiff.includes("-line1"), "acp diff: formats compact unified diff with context instead of dumping full file", udiff);
+	const agyEditFile = join(work, "agy-edited.md");
+	writeFileSync(agyEditFile, "alpha\nbeta\ngamma\n");
+	const agySnapBefore = snapshotBefore(agyEditFile);
+	writeFileSync(agyEditFile, "alpha\nBETA\ngamma\n");
+	const agySnapAfter = snapshotAfter(agySnapBefore, "edit_file", { Path: agyEditFile, Target: "beta", Replacement: "BETA" });
+	check(agySnapAfter?.before === "alpha\nbeta\ngamma\n" && agySnapAfter?.after === "alpha\nBETA\ngamma\n", "undo: edit_file with Target/Replacement captures before and after");
+	const agyLateBefore = snapshotBefore(agyEditFile); // simulates race where file was already modified
+	const agyDiffRecovered = snapshotAfter(agyLateBefore, "edit_file", { Path: agyEditFile }, { oldText: "alpha\nbeta\ngamma\n", newText: "alpha\nBETA\ngamma\n" });
+	check(agyDiffRecovered?.before === "alpha\nbeta\ngamma\n" && agyDiffRecovered?.after === "alpha\nBETA\ngamma\n", "undo: edit_file recovers exact before/after from ACP diff block when snapshotBefore races");
+
+	const priorCtx = buildPriorConversationContext([
+		{ role: "user", content: "First question", timestamp: 1 },
+		{ role: "assistant", content: [{ type: "text", text: "First answer" }] },
+	]);
+	check(priorCtx.includes("<prior-conversation-context>") && priorCtx.includes("First question") && priorCtx.includes("First answer"), "acp edit: serializes prior conversation context cleanly");
 }
 
 // ---- undo for pi's edits: what the panel keeps of a file around an edit or write
@@ -934,7 +995,9 @@ const check = (ok, label, detail = "") => {
 		mockAgyScript,
 		`import * as readline from "readline";
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let sessionSeq = 0;
 let activeSession = "mock-acp-1";
+let lastSystemPromptAppend = "";
 let sawFormCapability = false;
 let currentThought = "high";
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
@@ -959,10 +1022,15 @@ rl.on("line", (line) => {
 		sawFormCapability = Boolean(msg.params?.clientCapabilities?.elicitation?.form);
 		send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
 	} else if (msg.method === "session/new") {
+		sessionSeq++;
+		activeSession = "mock-acp-" + sessionSeq;
+		lastSystemPromptAppend = String(msg.params?._meta?.antigravity?.systemPrompt?.append ?? "");
 		send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: activeSession, models: models(), configOptions: configOptions() } });
 	} else if (msg.method === "session/load") {
 		activeSession = msg.params?.sessionId || activeSession;
 		send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: activeSession, models: models(), configOptions: configOptions() } });
+	} else if (msg.method === "session/set_model") {
+		send({ jsonrpc: "2.0", id: msg.id, result: {} });
 	} else if (msg.method === "session/set_config_option") {
 		if (msg.params?.configId === "thought_level") currentThought = msg.params.value;
 		send({ jsonrpc: "2.0", id: msg.id, result: { configOptions: configOptions() } });
@@ -977,6 +1045,12 @@ rl.on("line", (line) => {
 	} else if (msg.method === "session/prompt") {
 		const promptId = msg.id;
 		const promptText = String(msg.params?.prompt?.[0]?.text ?? "");
+		if (promptText.startsWith("check-prior:")) {
+			const hasPrior = lastSystemPromptAppend.includes("<prior-conversation-context>") && lastSystemPromptAppend.includes("Remote Agy reply");
+			send({ jsonrpc: "2.0", method: "session/update", params: { update: { sessionUpdate: "agent_message_chunk", content: [{ type: "text", text: hasPrior ? "PRIOR_OK:" + promptText.slice(12) : "PRIOR_MISSING" }] } } });
+			send({ jsonrpc: "2.0", id: promptId, result: { stopReason: "end_turn" } });
+			return;
+		}
 		if (promptText.startsWith("slow:")) {
 			const tag = promptText.slice(5);
 			activeSlowId = promptId;
@@ -1301,6 +1375,30 @@ rl.on("line", (line) => {
 			cleared.steering.length === 0 &&
 			!clearTexts.some((t) => t.includes("Echo:dropme")),
 		"remote Agy: clearQueue drains pending items and prevents them from executing",
+	);
+
+	// Edit & rerun (rewindToMessage): truncates messages before the edited user message, starts a fresh ACP session
+	// carrying prior turns in systemPromptAppend, and preserves thinking level.
+	const msgsBeforeEdit = await acpRpc.getMessages();
+	const secondUserMsg = msgsBeforeEdit.filter((m) => m.role === "user")[1];
+	await acpRpc.rewindToMessage(secondUserMsg.timestamp);
+	const msgsAfterRewind = await acpRpc.getMessages();
+	const stateAfterRewind = await acpRpc.getState();
+	const editSettled = waitSettled();
+	await acpRpc.prompt("check-prior:edited-second");
+	await editSettled;
+	const msgsAfterEdit = await acpRpc.getMessages();
+	const lastEditedReply = msgsAfterEdit
+		.filter((m) => m.role === "assistant")
+		.at(-1)
+		?.content?.find((b) => b.type === "text")?.text ?? "";
+	check(
+		acpRpc.capabilities.editMessages &&
+			msgsAfterRewind.length === 2 &&
+			stateAfterRewind.sessionFile === "acp:mock-acp-2" &&
+			stateAfterRewind.thinkingLevel === "medium" &&
+			lastEditedReply === "PRIOR_OK:edited-second",
+		"remote Agy: rewindToMessage rewinds before edited user message, preserves thinking level, and passes prior turns into fresh ACP session",
 	);
 
 	await acpRpc.stop();

@@ -174,7 +174,9 @@ export class ChatSession {
 	private subagentsLaunchedThisTurn = false;
 	private turnSeq = 0;
 	private subagentPollTimer: number | null = null;
+	private subagentSettleTimer: number | null = null;
 	private pollingSubagents = false;
+	private repollSubagents = false;
 	private mcpWarningEl!: HTMLElement;
 	private prerequisitesEl!: HTMLElement;
 	private mcpCheckedAt = 0;
@@ -549,6 +551,11 @@ export class ChatSession {
 			window.clearInterval(this.subagentPollTimer);
 			this.subagentPollTimer = null;
 		}
+		if (this.subagentSettleTimer !== null) {
+			window.clearTimeout(this.subagentSettleTimer);
+			this.subagentSettleTimer = null;
+		}
+		this.repollSubagents = false;
 	}
 
 	private ensureSubagentPolling(): void {
@@ -560,8 +567,21 @@ export class ChatSession {
 		this.subagentPollTimer = window.setInterval(() => void this.pollSubagents(), 1500);
 	}
 
+	private markSubagentFinished(toolCallId: string): void {
+		if (!this.activeSubagents.delete(toolCallId)) return;
+		this.renderSubagents();
+		if (!this.busy) this.setActivity(null);
+		if (this.activeSubagents.size === 0) {
+			this.stopSubagentPolling();
+		}
+	}
+
 	private async pollSubagents(): Promise<void> {
-		if (this.pollingSubagents || !this.plugin.hasLocalFs || this.activeSubagents.size === 0) return;
+		if (!this.plugin.hasLocalFs || this.activeSubagents.size === 0) return;
+		if (this.pollingSubagents) {
+			this.repollSubagents = true;
+			return;
+		}
 		this.pollingSubagents = true;
 		try {
 			const parentId = this.state?.sessionId ?? this.heldSessionFile;
@@ -581,6 +601,10 @@ export class ChatSession {
 			}
 		} finally {
 			this.pollingSubagents = false;
+			if (this.repollSubagents && this.activeSubagents.size > 0) {
+				this.repollSubagents = false;
+				void this.pollSubagents();
+			}
 		}
 	}
 
@@ -612,7 +636,7 @@ export class ChatSession {
 		this.busy = busy;
 		if (!busy && !this.compacting) this.deliveryMode = "steer";
 		if (!busy) {
-			if (!this.subagentsLaunchedThisTurn) {
+			if (!this.subagentsLaunchedThisTurn || !this.plugin.hasLocalFs) {
 				this.stopSubagentPolling();
 				this.activeSubagents.clear();
 				this.manageSubagentCalls.clear();
@@ -645,7 +669,14 @@ export class ChatSession {
 			setIcon(chip.createSpan({ cls: "pi-icon" }), "loader");
 			chip.createSpan({ cls: "pi-subagent-name", text: sub.label });
 			chip.addEventListener("click", () => {
-				new SubagentModal(this.host.app, sub, () => this.activeSubagents.has(sub.toolCallId)).open();
+				const parentId = this.state?.sessionId ?? this.heldSessionFile;
+				new SubagentModal(
+					this.host.app,
+					sub,
+					() => this.activeSubagents.has(sub.toolCallId),
+					parentId,
+					() => this.markSubagentFinished(sub.toolCallId),
+				).open();
 			});
 		}
 		this.activityEl.parentElement?.toggleClass("has-subagents", this.activeSubagents.size > 0);
@@ -1061,6 +1092,20 @@ export class ChatSession {
 				return;
 			}
 			this.recordSessionFriction("verify_fail", `${command} → ${result.summary}`);
+			if (this.backend === "acp") {
+				this.verifyRetries = 0;
+				const drafted = !this.inputEl.value.trim();
+				if (drafted) {
+					this.inputEl.value = formatVerifyRetryPrompt(command, result, 1, 1);
+					this.autoGrow();
+					this.renderComposerMode();
+				}
+				this.renderNotice(
+					`Verify failed · ${result.summary}${drafted ? " (fix prompt drafted in composer — press Enter to send)" : ""}`,
+					true,
+				);
+				return;
+			}
 			const maxRetries = Math.max(0, this.plugin.settings.verifyMaxRetries ?? 2);
 			if (this.verifyRetries < maxRetries && this.client.running) {
 				this.verifyRetries++;
@@ -1342,8 +1387,8 @@ export class ChatSession {
 		}
 	}
 
-	// Takes the conversation back to just before `message` in place (within the same session file)
-	// and sends `text` in its place, with the note context and images the message had.
+	// Takes the conversation back to just before `message` and sends `text` in its place,
+	// with the note context and images the message had.
 	private async rerunFrom(message: UserMessage, text: string): Promise<void> {
 		const images = imagesOf(message);
 		if (!text && !images.length) return;
@@ -1357,13 +1402,21 @@ export class ChatSession {
 		}
 		try {
 			await this.stop();
-			const { entries, leafId } = await this.client.getEntries();
-			const entryId = entryIdOf(message, entries, leafId);
-			if (!entryId) {
-				new Notice("Couldn't find that message in the active branch.");
+			if (this.client.capabilities.branching) {
+				const { entries, leafId } = await this.client.getEntries();
+				const entryId = entryIdOf(message, entries, leafId);
+				if (!entryId) {
+					new Notice("Couldn't find that message in the active branch.");
+					return;
+				}
+				await this.client.navigateTree(entryId, { summarize: false });
+			} else if (this.client.capabilities.editMessages && message.timestamp !== undefined) {
+				this.clearSubagents();
+				await this.client.rewindToMessage(message.timestamp);
+			} else {
+				new Notice(`${this.backendLabel} doesn't support editing this message.`);
 				return;
 			}
-			await this.client.navigateTree(entryId, { summarize: false });
 			await this.syncSession();
 			await this.client.prompt(rewordMessage(contentText(message.content), text), { images });
 		} catch (err) {
@@ -1675,7 +1728,14 @@ export class ChatSession {
 					this.verifyRetries = 0;
 				}
 				this.setBusy(false);
-				if (this.activeSubagents.size > 0) void this.pollSubagents();
+				if (this.activeSubagents.size > 0) {
+					void this.pollSubagents();
+					if (this.subagentSettleTimer !== null) window.clearTimeout(this.subagentSettleTimer);
+					this.subagentSettleTimer = window.setTimeout(() => {
+						this.subagentSettleTimer = null;
+						if (this.activeSubagents.size > 0) void this.pollSubagents();
+					}, 500);
+				}
 				this.settleToolGroup();
 				this.live = null;
 				void this.refreshStats();
@@ -1765,8 +1825,12 @@ export class ChatSession {
 						void this.client.abort().catch(() => {});
 					}
 				}
-				if (EDITING_TOOLS.has(e.toolName) && typeof e.args?.path === "string") {
-					this.snapshots.set(e.toolCallId, this.plugin.snapshotBeforeEdit(this.absolutePath(e.args.path)));
+				{
+					const editPath =
+						typeof e.args?.path === "string" ? e.args.path : typeof e.args?.Path === "string" ? e.args.Path : null;
+					if (EDITING_TOOLS.has(e.toolName) && editPath) {
+						this.snapshots.set(e.toolCallId, this.plugin.snapshotBeforeEdit(this.absolutePath(editPath)));
+					}
 				}
 				break;
 			case "tool_execution_update":
@@ -1800,10 +1864,21 @@ export class ChatSession {
 						if (call.action === "kill_all") {
 							changed = this.activeSubagents.size > 0;
 							this.activeSubagents.clear();
-						} else if (call.action === "kill" && call.ids.length > 0) {
+						} else if (call.action === "kill") {
 							const killed = new Set(call.ids);
+							const text = contentText(e.result?.content ?? "");
+							const killedRolesLine = text.match(/Killed roles:\s*(.+)/i)?.[1] ?? "";
+							const killedRoles = new Set(
+								killedRolesLine
+									.split(",")
+									.map((r) => r.trim().toLowerCase())
+									.filter(Boolean),
+							);
 							for (const [id, sub] of this.activeSubagents) {
-								if (sub.conversationId && killed.has(sub.conversationId)) {
+								if (
+									(sub.conversationId && killed.has(sub.conversationId)) ||
+									(killedRoles.size > 0 && killedRoles.has(sub.label.trim().toLowerCase()))
+								) {
 									this.activeSubagents.delete(id);
 									changed = true;
 								}
@@ -1838,8 +1913,12 @@ export class ChatSession {
 					);
 					if (loopAlert?.kind === "doom_loop") {
 						this.recordSessionFriction("doom_loop", `${loopAlert.toolName} repeated ${loopAlert.count}× (${loopAlert.detail})`, loopAlert.toolName);
-						this.renderNotice(`Loop guard: ${loopAlert.toolName} repeated ${loopAlert.count}× (${loopAlert.detail}).`, true);
-						if (this.client.capabilities.queueing && this.busy) {
+						const manualOnly = this.backend === "acp";
+						this.renderNotice(
+							`Loop guard: ${loopAlert.toolName} repeated ${loopAlert.count}× (${loopAlert.detail}).${manualOnly ? " Steer or stop manually if stuck." : ""}`,
+							true,
+						);
+						if (!manualOnly && this.client.capabilities.queueing && this.busy) {
 							void this.client
 								.steer(
 									`[Harness loop guard] You repeated ${loopAlert.toolName} ${loopAlert.count} times without progress (${loopAlert.detail}). Stop retrying the same call, diagnose the root cause, change strategy, or ask the user.`,
@@ -1852,7 +1931,7 @@ export class ChatSession {
 						void this.client.abort().catch(() => {});
 					}
 				}
-				void this.offerRevert(e.toolCallId, e.toolName, e.isError);
+				void this.offerRevert(e.toolCallId, e.toolName, e.isError, e.result?.details);
 				this.setActivity(
 					e.toolName === "invoke_subagent" && this.activeSubagents.size > 0
 						? this.waitingForSubagentsText()
@@ -2147,7 +2226,7 @@ export class ChatSession {
 			}
 		}
 		if (text) new MarkdownBlock(this.renderHost, el.createDiv({ cls: "pi-text markdown-rendered" })).set(text);
-		if (editable && this.client.capabilities.branching && message.timestamp !== undefined) {
+		if (editable && this.client.capabilities.editMessages && message.timestamp !== undefined) {
 			const edit = el.createDiv({ cls: "pi-msg-actions" }).createEl("button", { cls: "clickable-icon", attr: { "aria-label": "Edit and run again from here" } });
 			setIcon(edit, "pencil");
 			edit.addEventListener("click", () => editInPlace(el, text, (edited) => this.rerunFrom(message, edited)));
@@ -2400,15 +2479,28 @@ export class ChatSession {
 	}
 
 	// Once an edit is in, the card can take it back, as long as the file hasn't moved on since.
-	private async offerRevert(id: string, toolName: string, isError: boolean): Promise<void> {
+	private async offerRevert(
+		id: string,
+		toolName: string,
+		isError: boolean,
+		details?: Record<string, unknown> | null,
+	): Promise<void> {
 		const pending = this.snapshots.get(id);
 		this.snapshots.delete(id);
-		if (!pending || isError) return;
-		const taken = await pending;
+		if (isError) return;
+		let taken = pending ? await pending : undefined;
+		if (!taken && typeof details?.diffPath === "string" && typeof details?.oldText === "string" && typeof details?.newText === "string") {
+			taken = {
+				path: this.absolutePath(details.diffPath),
+				before: details.oldText === "" && toolName === "write_file" ? null : details.oldText,
+				after: null,
+				current: "after",
+			};
+		}
 		if (!taken) return;
 		const card = this.toolCards.get(id);
 		const args = (card?.arguments ?? {}) as Record<string, unknown>;
-		let snapshot = await this.plugin.snapshotAfterEdit(taken, toolName, args);
+		let snapshot = await this.plugin.snapshotAfterEdit(taken, toolName, args, details);
 		if (!snapshot || !card) return;
 		const swap = async () => {
 			if (!(await this.plugin.isSnapshotUnchanged(snapshot as FileSnapshot))) {
