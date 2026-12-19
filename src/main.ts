@@ -14,6 +14,7 @@ import { extractBundledFiles } from "./bundled";
 import { StatusBar } from "./statusBar";
 import { linkedSession, resolveLinked, sessionDirs } from "./noteLink";
 import {
+	BRIEF_TYPE,
 	buildContinuePrompt,
 	isConversationBrief,
 	listConversationBriefs,
@@ -21,9 +22,11 @@ import {
 	normalizeSessionRef,
 	readConversationBrief,
 	stripFrontmatter,
+	type ConversationBrief,
 } from "./conversationBriefs";
 import {
 	DEFAULT_PROJECT_CATALOG,
+	DEFAULT_PROJECT_FOLDERS,
 	applyProjectCatalogPatch,
 	buildOrganizeProjectsPrompt,
 	canonicalProjectKey,
@@ -56,6 +59,7 @@ import { DEFAULT_SETTINGS, PiAgentSettingTab, type PiAgentSettings } from "./set
 import { appendFriction, readGitSnapshot, runVerifyCommand, type FrictionEntry, type GitSnapshot, type VerifyResult } from "./harness";
 import type { ChatSession } from "./view/ChatSession";
 import { ChatView, VIEW_TYPE_PI } from "./view/ChatView";
+import { pickIdleTabsToUnload } from "./view/idleReaper";
 import { snapshotAfter, snapshotBefore, swapVersion, unchangedSince, type FileSnapshot } from "./view/revert";
 import { panelsIn, type SavedTab } from "./view/savedTabs";
 
@@ -95,6 +99,96 @@ export default class PiAgentPlugin extends Plugin {
 	remoteServer: PiRemoteServer | null = null;
 	cachedAdvisorModel: string | undefined = undefined;
 
+	// Cached project catalog, conversation briefs, and discovered project list to avoid
+	// repeated full-vault scans and catalog re-normalization on hot UI paths.
+	private catalogCacheRaw: ProjectCatalogConfig | null = null;
+	private catalogCacheNorm: ProjectCatalogConfig | null = null;
+	private briefsCache: {
+		folder: string;
+		briefs: ConversationBrief[];
+		briefPaths: Set<string>;
+		sessionProjects: Map<string, string>;
+	} | null = null;
+	private projectsCache: {
+		options: ProjectOption[];
+		notePaths: Set<string>;
+	} | null = null;
+	private idleReapTimer: number | null = null;
+	private reapingIdle = false;
+
+	scheduleIdleReap(delayMs = 800): void {
+		if (!this.hasLocalFs) return;
+		if (this.idleReapTimer !== null) window.clearTimeout(this.idleReapTimer);
+		this.idleReapTimer = window.setTimeout(() => {
+			this.idleReapTimer = null;
+			void this.reapIdleBackgroundTabs();
+		}, delayMs);
+	}
+
+	async reapIdleBackgroundTabs(overrideMax?: number): Promise<number> {
+		if (!this.hasLocalFs || this.reapingIdle) return 0;
+		this.reapingIdle = true;
+		try {
+			const views = this.chatViews();
+			const entries: { tab: ChatSession; isActive: boolean }[] = [];
+			for (const view of views) {
+				const active = view.activeTab();
+				for (const tab of view.allTabs()) {
+					entries.push({ tab, isActive: tab === active });
+				}
+			}
+			const maxIdleBackground = overrideMax ?? (this.settings.maxIdleBackgroundAgents ?? 1);
+			const idleMinutes = this.settings.idleUnloadMinutes ?? 10;
+			const idleTtlMs = overrideMax === 0 ? 0 : Math.max(0, idleMinutes) * 60_000;
+			const indices = pickIdleTabsToUnload(
+				entries.map((entry, index) => ({
+					index,
+					isActive: entry.isActive,
+					canAutoUnload: entry.tab.canAutoUnload,
+					lastActiveAt: entry.tab.lastActivityTimestamp,
+				})),
+				{ maxIdleBackground, idleTtlMs, now: Date.now() },
+			);
+			let unloaded = 0;
+			for (const idx of indices) {
+				const tab = entries[idx]?.tab;
+				if (!tab || !tab.canAutoUnload) continue;
+				await tab.unload();
+				unloaded++;
+			}
+			return unloaded;
+		} finally {
+			this.reapingIdle = false;
+		}
+	}
+
+	invalidateProjectCaches(opts: { briefs?: boolean; projects?: boolean } = { briefs: true, projects: true }): void {
+		if (opts.briefs) this.briefsCache = null;
+		if (opts.projects) this.projectsCache = null;
+	}
+
+	private ensureBriefsCache(): NonNullable<typeof this.briefsCache> {
+		const folder = this.conversationsFolder;
+		if (this.briefsCache && this.briefsCache.folder === folder) return this.briefsCache;
+		const briefs = listConversationBriefs(this.app, folder);
+		const briefPaths = new Set<string>();
+		const sessionProjects = new Map<string, string>();
+		for (const brief of briefs) {
+			briefPaths.add(brief.path);
+			if (brief.project) {
+				for (const sessionRef of brief.sessions) {
+					if (!sessionProjects.has(sessionRef)) sessionProjects.set(sessionRef, brief.project);
+				}
+			}
+		}
+		this.briefsCache = { folder, briefs, briefPaths, sessionProjects };
+		return this.briefsCache;
+	}
+
+	listBriefs(): ConversationBrief[] {
+		return this.ensureBriefsCache().briefs;
+	}
+
 	get hasLocalFs(): boolean {
 		return !Platform.isMobile && this.app.vault.adapter instanceof FileSystemAdapter;
 	}
@@ -114,7 +208,14 @@ export default class PiAgentPlugin extends Plugin {
 	}
 
 	get projectCatalog(): ProjectCatalogConfig {
-		return normalizeProjectCatalog(this.settings.projectCatalog);
+		if (this.catalogCacheNorm && this.catalogCacheRaw === this.settings.projectCatalog) {
+			return this.catalogCacheNorm;
+		}
+		const norm = normalizeProjectCatalog(this.settings.projectCatalog);
+		this.settings.projectCatalog = norm;
+		this.catalogCacheRaw = norm;
+		this.catalogCacheNorm = norm;
+		return norm;
 	}
 
 	get activeProject(): string | null {
@@ -299,7 +400,15 @@ export default class PiAgentPlugin extends Plugin {
 	}
 
 	projectOfSession(sessionFile: string | null): string | null {
-		return resolveSessionProject(this.app, sessionFile, this.settings.sessionProjects, this.conversationsFolder, this.projectCatalog);
+		if (!sessionFile) return null;
+		return resolveSessionProject(
+			this.app,
+			sessionFile,
+			this.settings.sessionProjects,
+			this.conversationsFolder,
+			this.projectCatalog,
+			this.ensureBriefsCache().sessionProjects,
+		);
 	}
 
 	async setSessionProject(sessionFile: string | null, project: string | null): Promise<void> {
@@ -309,17 +418,21 @@ export default class PiAgentPlugin extends Plugin {
 		const norm = canonicalProjectKey(project, this.projectCatalog);
 		if (norm) this.settings.sessionProjects[ref] = norm;
 		else delete this.settings.sessionProjects[ref];
+		this.invalidateProjectCaches({ projects: true });
 		await this.saveSettings();
 		for (const view of this.chatViews()) view.onProjectScopeChanged();
 	}
 
 	listProjects(): ProjectOption[] {
+		if (this.projectsCache) return this.projectsCache.options;
 		const catalog = this.projectCatalog;
+		const briefs = this.listBriefs();
 		const options = listProjectOptions(this.app, {
 			conversationsFolder: this.conversationsFolder,
 			sessionProjects: this.settings.sessionProjects,
 			activeProject: this.activeProject,
 			catalog,
+			briefs,
 		});
 		// Bump the active project to the very top of loaded projects.
 		const active = this.activeProject;
@@ -330,6 +443,9 @@ export default class PiAgentPlugin extends Plugin {
 				options.unshift(item);
 			}
 		}
+		const notePaths = new Set<string>();
+		for (const o of options) if (o.notePath) notePaths.add(o.notePath);
+		this.projectsCache = { options, notePaths };
 		return options;
 	}
 
@@ -395,6 +511,10 @@ export default class PiAgentPlugin extends Plugin {
 		}
 
 		this.addChild(this.vaultSearch);
+		this.registerProjectCacheEvents();
+		if (this.hasLocalFs) {
+			this.registerInterval(window.setInterval(() => void this.reapIdleBackgroundTabs(), 60_000));
+		}
 		this.registerView(VIEW_TYPE_PI, (leaf) => new ChatView(leaf, this));
 		this.app.workspace.onLayoutReady(() => void this.adoptLegacyPanels());
 		this.registerHoverLinkSource(VIEW_TYPE_PI, { display: "Agent Workbench", defaultMod: true });
@@ -520,6 +640,18 @@ export default class PiAgentPlugin extends Plugin {
 			callback: async () => (await this.activateView())?.reload(),
 		});
 		this.addCommand({
+			id: "sleep-idle-tabs",
+			name: "Sleep idle background tabs",
+			callback: async () => {
+				const count = await this.reapIdleBackgroundTabs(0);
+				new Notice(
+					count > 0
+						? `Put ${count} idle background ${count === 1 ? "tab" : "tabs"} to sleep.`
+						: "No idle background tabs to sleep.",
+				);
+			},
+		});
+		this.addCommand({
 			id: "add-selection",
 			name: "Add selection to chat",
 			editorCallback: async (editor: Editor) => {
@@ -533,6 +665,10 @@ export default class PiAgentPlugin extends Plugin {
 
 
 	onunload(): void {
+		if (this.idleReapTimer !== null) {
+			window.clearTimeout(this.idleReapTimer);
+			this.idleReapTimer = null;
+		}
 		this.mcpBridge.stop();
 		void this.remoteServer?.stop();
 		this.remoteServer = null;
@@ -855,7 +991,54 @@ export default class PiAgentPlugin extends Plugin {
 		return env;
 	}
 
+	private registerProjectCacheEvents(): void {
+		const affectsBriefs = (path: string, frontmatter?: Record<string, unknown>): boolean => {
+			if (!path.endsWith(".md")) return false;
+			if (this.briefsCache?.briefPaths.has(path)) return true;
+			const prefix = `${this.conversationsFolder}/`;
+			if (path.startsWith(prefix)) return true;
+			return frontmatter?.type === BRIEF_TYPE;
+		};
+		const affectsProjects = (path: string, briefHit: boolean): boolean => {
+			if (briefHit) return true;
+			if (!path.endsWith(".md")) return false;
+			if (this.projectsCache?.notePaths.has(path)) return true;
+			const top = path.split("/")[0];
+			return DEFAULT_PROJECT_FOLDERS.includes(top);
+		};
+		this.registerEvent(
+			this.app.metadataCache.on("changed", (file, _data, cache) => {
+				const briefHit = affectsBriefs(file.path, cache?.frontmatter as Record<string, unknown> | undefined);
+				const projHit = affectsProjects(file.path, briefHit);
+				if (briefHit || projHit) this.invalidateProjectCaches({ briefs: briefHit, projects: projHit });
+			}),
+		);
+		this.registerEvent(
+			this.app.metadataCache.on("deleted", (file) => {
+				const briefHit = affectsBriefs(file.path);
+				const projHit = affectsProjects(file.path, briefHit);
+				if (briefHit || projHit) this.invalidateProjectCaches({ briefs: briefHit, projects: projHit });
+			}),
+		);
+		this.registerEvent(
+			this.app.vault.on("create", (file) => {
+				if (!(file instanceof TFile)) return;
+				const briefHit = affectsBriefs(file.path);
+				const projHit = affectsProjects(file.path, briefHit);
+				if (briefHit || projHit) this.invalidateProjectCaches({ briefs: briefHit, projects: projHit });
+			}),
+		);
+		this.registerEvent(
+			this.app.vault.on("rename", (file, oldPath) => {
+				const briefHit = affectsBriefs(file.path) || affectsBriefs(oldPath);
+				const projHit = affectsProjects(file.path, briefHit) || affectsProjects(oldPath, briefHit);
+				if (briefHit || projHit) this.invalidateProjectCaches({ briefs: briefHit, projects: projHit });
+			}),
+		);
+	}
+
 	async saveSettings(): Promise<void> {
+		this.projectsCache = null;
 		await this.saveData(this.settings);
 	}
 
@@ -1001,7 +1184,7 @@ export default class PiAgentPlugin extends Plugin {
 			await this.continueFromBrief(active, backend);
 			return;
 		}
-		const briefs = listConversationBriefs(this.app, this.conversationsFolder);
+		const briefs = this.listBriefs();
 		if (!briefs.length) {
 			new Notice(`No conversation briefs yet in ${this.conversationsFolder}/. Save one from any chat tab first.`);
 			return;

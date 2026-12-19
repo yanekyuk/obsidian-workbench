@@ -1,5 +1,5 @@
 import { prepareFuzzySearch, setIcon } from "obsidian";
-import { sameProject, type ProjectCatalogConfig, type ProjectOption } from "../projectScope";
+import { canonicalProjectKey, projectMatchKey, sameProject, type ProjectCatalogConfig, type ProjectOption } from "../projectScope";
 import type { ChatSession } from "./ChatSession";
 import { renderStatus, summarize } from "./TabSwitcher";
 
@@ -34,6 +34,7 @@ export class ProjectSwitcher {
 	private rows: Row[] = [];
 	private selected = 0;
 	private showHidden = false;
+	private lastBuildKey = "";
 	private onOutsidePointer = (evt: PointerEvent) => {
 		const target = evt.target as Node;
 		if (!this.el.contains(target) && !this.anchor.contains(target)) this.close();
@@ -92,6 +93,7 @@ export class ProjectSwitcher {
 		this.anchor.addClass("is-active");
 		this.searchEl.value = "";
 		this.showHidden = false;
+		this.lastBuildKey = "";
 		this.buildList();
 		const active = this.host.activeProject();
 		const activeIdx = active
@@ -112,21 +114,52 @@ export class ProjectSwitcher {
 
 	update(): void {
 		if (!this.isOpen) return;
+		const key = this.computeBuildKey();
+		if (key === this.lastBuildKey) return;
 		this.buildList();
 	}
 
-	private tabsForProject(key: string): ChatSession[] {
-		const catalog = this.host.catalog();
-		return this.host.tabs().filter((tab) => sameProject(tab.project, key, catalog));
+	private computeBuildKey(): string {
+		const active = this.host.activeProject() ?? "";
+		const query = this.searchEl.value.trim();
+		const options = this.host.projects();
+		const tabsSig = this.host
+			.tabs()
+			.map((t) => `${t.project ?? ""}:${t.status}`)
+			.join("|");
+		return `${active}#${query}#${this.showHidden ? 1 : 0}#${options.length}#${tabsSig}`;
 	}
 
 	private buildList(): void {
+		this.lastBuildKey = this.computeBuildKey();
 		this.listEl.empty();
 		const rows: Row[] = [];
 		const catalog = this.host.catalog();
 		const active = this.host.activeProject();
 		const allOptions = this.host.projects();
+		const allTabs = this.host.tabs();
 		const query = this.searchEl.value.trim();
+
+		// Pre-index tabs by canonical project basename once per build: O(T) instead of O(P*T).
+		const tabsByBase = new Map<string, ChatSession[]>();
+		for (const tab of allTabs) {
+			const proj = canonicalProjectKey(tab.project, catalog);
+			if (!proj) continue;
+			const mk = projectMatchKey(proj);
+			if (!mk) continue;
+			const slash = mk.lastIndexOf("/");
+			const base = slash === -1 ? mk : mk.slice(slash + 1);
+			let bucket = tabsByBase.get(base);
+			if (!bucket) tabsByBase.set(base, (bucket = []));
+			bucket.push(tab);
+		}
+		const tabsForOption = (key: string): ChatSession[] => {
+			const mk = projectMatchKey(canonicalProjectKey(key, catalog) ?? key);
+			if (!mk) return [];
+			const slash = mk.lastIndexOf("/");
+			const base = slash === -1 ? mk : mk.slice(slash + 1);
+			return tabsByBase.get(base) ?? [];
+		};
 
 		const registerRow = (el: HTMLElement, action: ItemAction) => {
 			const idx = rows.length;
@@ -141,7 +174,7 @@ export class ProjectSwitcher {
 
 		const appendProjectRow = (option: ProjectOption) => {
 			const isCurrent = Boolean(active) && sameProject(option.key, active, catalog);
-			const tabs = this.tabsForProject(option.key);
+			const tabs = tabsForOption(option.key);
 			const attention = summarize(tabs);
 			const cls = [
 				"pi-switcher-row",
@@ -246,7 +279,7 @@ export class ProjectSwitcher {
 			}
 		} else {
 			// "All projects" unscoped row
-			const allTabsCount = this.host.tabs().length;
+			const allTabsCount = allTabs.length;
 			const allEl = this.listEl.createDiv({
 				cls: `pi-switcher-row pi-project-row pi-project-all suggestion-item mod-complex${!active ? " is-current" : ""}`,
 			});

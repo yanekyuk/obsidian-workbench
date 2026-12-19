@@ -1,6 +1,6 @@
 import { ItemView, Menu, Notice, TFile, setIcon, type ViewStateResult, type WorkspaceLeaf } from "obsidian";
 import type PiAgentPlugin from "../main";
-import { listConversationBriefs, updateBriefStatus, type BriefStatus, type ConversationBrief } from "../conversationBriefs";
+import { updateBriefStatus, type BriefStatus, type ConversationBrief } from "../conversationBriefs";
 import { projectDisplayName, projectForNote, resolveProjectFile, sameProject, type ProjectOption } from "../projectScope";
 import { backendLabel, type AgentBackend } from "../rpc/AgentClient";
 import type { SessionSummary } from "../sessions";
@@ -36,6 +36,12 @@ export class ChatView extends ItemView {
 	private drawer!: SessionsDrawer;
 	private projectSwitcher!: ProjectSwitcher;
 	private switcher!: TabSwitcher;
+	private tabChangedRaf: number | null = null;
+	private lastHeaderText = "";
+	private lastProjectBtnSig = "";
+	private lastBackend = "";
+	private lastTitleText = "";
+	private lastOthersSig = "";
 
 	constructor(
 		leaf: WorkspaceLeaf,
@@ -118,6 +124,10 @@ export class ChatView extends ItemView {
 	}
 
 	async onClose(): Promise<void> {
+		if (this.tabChangedRaf !== null) {
+			window.cancelAnimationFrame(this.tabChangedRaf);
+			this.tabChangedRaf = null;
+		}
 		this.projectSwitcher.close();
 		this.switcher.close();
 		await Promise.all(this.tabs.map((tab) => tab.dispose()));
@@ -127,21 +137,37 @@ export class ChatView extends ItemView {
 	// this panel's composer buttons are when it sits in the right sidebar. How far the bar reaches
 	// into the panel is measured and handed to the stylesheet, which keeps the bottom edge clear.
 	private watchStatusBar(): void {
-		const measure = () => {
+		let raf: number | null = null;
+		let lastClearance = "";
+		const runMeasure = () => {
+			raf = null;
 			const bar = this.contentEl.ownerDocument.querySelector(".status-bar")?.getBoundingClientRect();
 			const panel = this.contentEl.getBoundingClientRect();
 			const covered = bar && bar.width > 0 && panel.width > 0 && bar.left < panel.right && bar.right > panel.left && bar.top < panel.bottom && bar.bottom > panel.top;
-			this.contentEl.setCssProps({ "--pi-status-bar-clearance": covered ? `${Math.ceil(panel.bottom - bar.top)}px` : "0px" });
+			const next = covered ? `${Math.ceil(panel.bottom - bar.top)}px` : "0px";
+			if (next === lastClearance) return;
+			lastClearance = next;
+			this.contentEl.setCssProps({ "--pi-status-bar-clearance": next });
+		};
+		const measure = () => {
+			if (raf !== null) return;
+			raf = window.requestAnimationFrame(runMeasure);
 		};
 		// The bar grows and shrinks with what plugins put in it; the panel moves with the layout.
 		const observer = new ResizeObserver(measure);
 		observer.observe(this.contentEl);
 		const bar = this.contentEl.ownerDocument.querySelector(".status-bar");
 		if (bar) observer.observe(bar);
-		this.register(() => observer.disconnect());
+		this.register(() => {
+			observer.disconnect();
+			if (raf !== null) {
+				window.cancelAnimationFrame(raf);
+				raf = null;
+			}
+		});
 		this.registerEvent(this.app.workspace.on("layout-change", measure));
 		this.registerEvent(this.app.workspace.on("resize", measure));
-		measure();
+		runMeasure();
 	}
 
 	onPaneMenu(menu: Menu, source: string): void {
@@ -283,7 +309,7 @@ export class ChatView extends ItemView {
 		this.drawer = new SessionsDrawer(root, {
 			sessionDirs: () => this.plugin.sessionDirectories(),
 			loadSessions: () => this.plugin.loadSessionList(),
-			loadBriefs: () => listConversationBriefs(this.app, this.plugin.conversationsFolder),
+			loadBriefs: () => this.plugin.listBriefs(),
 			conversationsFolder: () => this.plugin.conversationsFolder,
 			activeProject: () => this.plugin.activeProject,
 			projectCatalog: () => this.plugin.projectCatalog,
@@ -319,52 +345,68 @@ export class ChatView extends ItemView {
 	private renderTitle(): void {
 		const workspaceProj = this.plugin.activeProject;
 		const catalog = this.plugin.projectCatalog;
-		this.projectEl.empty();
-		this.projectEl.toggleClass("is-scoped", Boolean(workspaceProj));
-		this.projectEl.toggleClass("is-all", !workspaceProj);
 
 		const otherProjectTabs = workspaceProj
 			? this.tabs.filter((tab) => !sameProject(tab.project, workspaceProj, catalog))
 			: [];
 		const otherProjAttention = summarize(otherProjectTabs);
+		const projLabel = workspaceProj ? projectDisplayName(workspaceProj, catalog) : "";
+		const projSig = `${workspaceProj ?? ""}|${projLabel}|${otherProjAttention?.status ?? ""}|${otherProjAttention?.label ?? ""}`;
 
-		if (workspaceProj) {
-			const label = projectDisplayName(workspaceProj, catalog);
-			setIcon(this.projectEl.createSpan({ cls: "pi-icon" }), "folder-open");
-			this.projectEl.createSpan({ cls: "pi-toolbar-project-name", text: label });
-			setIcon(this.projectEl.createSpan({ cls: "pi-icon pi-toolbar-chevron" }), "chevron-down");
-			if (otherProjAttention) {
-				const mark = this.projectEl.createSpan({ cls: "pi-tab-status pi-toolbar-project-status" });
-				renderStatus(mark, otherProjAttention.status);
+		if (projSig !== this.lastProjectBtnSig) {
+			this.lastProjectBtnSig = projSig;
+			this.projectEl.empty();
+			this.projectEl.toggleClass("is-scoped", Boolean(workspaceProj));
+			this.projectEl.toggleClass("is-all", !workspaceProj);
+
+			if (workspaceProj) {
+				setIcon(this.projectEl.createSpan({ cls: "pi-icon" }), "folder-open");
+				this.projectEl.createSpan({ cls: "pi-toolbar-project-name", text: projLabel });
+				setIcon(this.projectEl.createSpan({ cls: "pi-icon pi-toolbar-chevron" }), "chevron-down");
+				if (otherProjAttention) {
+					const mark = this.projectEl.createSpan({ cls: "pi-tab-status pi-toolbar-project-status" });
+					renderStatus(mark, otherProjAttention.status);
+				}
+				this.projectEl.setAttr(
+					"aria-label",
+					`Project: ${projLabel}${otherProjAttention ? ` (${otherProjAttention.label})` : ""}. Click to switch, load/unload, create, or organize projects.`,
+				);
+			} else {
+				setIcon(this.projectEl.createSpan({ cls: "pi-icon" }), "layers");
+				this.projectEl.createSpan({ cls: "pi-toolbar-project-name", text: "All projects" });
+				setIcon(this.projectEl.createSpan({ cls: "pi-icon pi-toolbar-chevron" }), "chevron-down");
+				this.projectEl.setAttr("aria-label", "All projects. Click to select, load, create, or organize projects.");
 			}
-			this.projectEl.setAttr(
-				"aria-label",
-				`Project: ${label}${otherProjAttention ? ` (${otherProjAttention.label})` : ""}. Click to switch, load/unload, create, or organize projects.`,
-			);
-		} else {
-			setIcon(this.projectEl.createSpan({ cls: "pi-icon" }), "layers");
-			this.projectEl.createSpan({ cls: "pi-toolbar-project-name", text: "All projects" });
-			setIcon(this.projectEl.createSpan({ cls: "pi-icon pi-toolbar-chevron" }), "chevron-down");
-			this.projectEl.setAttr("aria-label", "All projects. Click to select, load, create, or organize projects.");
+			this.projectSepEl.show();
 		}
-		this.projectSepEl.show();
 
 		const backend = this.active?.backend ?? this.plugin.settings.backend;
-		const label = backendLabel(backend);
-		this.backendEl.setText(label);
-		this.backendEl.dataset.backend = backend;
-		this.nameEl.setText(this.active?.title ?? "New session");
-		this.reloadBtn.setAttr("aria-label", `Reload ${label} (/reload)`);
+		if (backend !== this.lastBackend) {
+			this.lastBackend = backend;
+			const label = backendLabel(backend);
+			this.backendEl.setText(label);
+			this.backendEl.dataset.backend = backend;
+			this.reloadBtn.setAttr("aria-label", `Reload ${label} (/reload)`);
+		}
+		const titleText = this.active?.title ?? "New session";
+		if (titleText !== this.lastTitleText) {
+			this.lastTitleText = titleText;
+			this.nameEl.setText(titleText);
+		}
 
 		const scopedOtherTabs = this.tabs.filter(
 			(tab) => tab !== this.active && (!workspaceProj || sameProject(tab.project, workspaceProj, catalog)),
 		);
 		const others = summarize(scopedOtherTabs);
-		this.othersEl.toggle(others !== null);
-		if (others) {
-			renderStatus(this.othersEl.firstElementChild as HTMLElement, others.status);
-			this.othersCountEl.setText(others.count > 1 ? String(others.count) : "");
-			this.othersEl.setAttr("aria-label", others.label);
+		const othersSig = others ? `${others.status}|${others.count}|${others.label}` : "";
+		if (othersSig !== this.lastOthersSig) {
+			this.lastOthersSig = othersSig;
+			this.othersEl.toggle(others !== null);
+			if (others) {
+				renderStatus(this.othersEl.firstElementChild as HTMLElement, others.status);
+				this.othersCountEl.setText(others.count > 1 ? String(others.count) : "");
+				this.othersEl.setAttr("aria-label", others.label);
+			}
 		}
 	}
 
@@ -486,6 +528,7 @@ export class ChatView extends ItemView {
 			this.active = tab;
 			tab.show();
 			this.app.workspace.requestSaveLayout();
+			this.plugin.scheduleIdleReap();
 		}
 		this.onTabChanged(tab);
 		tab.focusComposer();
@@ -493,12 +536,29 @@ export class ChatView extends ItemView {
 
 	private onTabChanged(_tab: ChatSession): void {
 		if (!this.titleEl) return;
+		if (this.tabChangedRaf !== null) return;
+		this.tabChangedRaf = window.requestAnimationFrame(() => {
+			this.tabChangedRaf = null;
+			this.flushTabChanged();
+		});
+	}
+
+	private flushTabChanged(): void {
+		if (!this.titleEl) return;
 		this.renderTitle();
 		this.switcher.update();
 		this.projectSwitcher.update();
 		this.plugin.statusBar.refresh();
-		// Refreshes the workspace tab's title, which shows the session name.
-		(this.leaf as WorkspaceLeaf & { updateHeader?: () => void }).updateHeader?.();
+		// Refreshes the workspace tab's title only when the text actually changed.
+		const headerText = this.getDisplayText();
+		if (headerText !== this.lastHeaderText) {
+			this.lastHeaderText = headerText;
+			(this.leaf as WorkspaceLeaf & { updateHeader?: () => void }).updateHeader?.();
+		}
+	}
+
+	activeTab(): ChatSession | null {
+		return this.active;
 	}
 
 	allTabs(): ChatSession[] {

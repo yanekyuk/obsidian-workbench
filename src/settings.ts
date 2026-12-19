@@ -54,6 +54,9 @@ export interface PiAgentSettings {
 	frictionLog: FrictionEntry[];
 	// The model picker's last view: all models, or pi's scoped list (enabledModels).
 	showAllModels: boolean;
+	// Performance: bound idle background agent processes (especially heavy Agy ACP + MCP trees).
+	maxIdleBackgroundAgents: number;
+	idleUnloadMinutes: number;
 	// Desktop server for Obsidian Mobile over Tailscale or LAN.
 	serverEnabled: boolean;
 	serverPort: number;
@@ -101,6 +104,8 @@ export const DEFAULT_SETTINGS: PiAgentSettings = {
 	hashlineEdit: false,
 	frictionLog: [],
 	showAllModels: false,
+	maxIdleBackgroundAgents: 1,
+	idleUnloadMinutes: 10,
 	serverEnabled: false,
 	serverPort: DEFAULT_SERVER_PORT,
 	serverBindHost: "0.0.0.0",
@@ -231,6 +236,43 @@ export class PiAgentSettingTab extends PluginSettingTab {
 			);
 
 		if (hasLocal) {
+			new Setting(containerEl).setName("Performance").setHeading();
+
+			new Setting(containerEl)
+				.setName("Warm idle background tabs")
+				.setDesc(
+					"How many idle background tabs keep their agent process alive when you switch away. Older idle tabs sleep automatically (freeing RAM and MCP subprocesses) and resume seamlessly when reopened. Busy tabs or tabs with active subagents are never unloaded.",
+				)
+				.addDropdown((d) =>
+					d
+						.addOption("0", "0 (sleep immediately)")
+						.addOption("1", "1 (recommended)")
+						.addOption("2", "2")
+						.addOption("4", "4")
+						.addOption("-1", "Unlimited")
+						.setValue(String(s.maxIdleBackgroundAgents ?? 1))
+						.onChange(async (v) => {
+							s.maxIdleBackgroundAgents = Number(v);
+							await save();
+							void this.plugin.reapIdleBackgroundTabs();
+						}),
+				);
+
+			new Setting(containerEl)
+				.setName("Auto-sleep idle background tabs after (minutes)")
+				.setDesc("Unload even warm background tabs after this many minutes of inactivity (0 disables timed sleep).")
+				.addText((t) =>
+					t
+						.setPlaceholder("10")
+						.setValue(String(s.idleUnloadMinutes ?? 10))
+						.onChange(async (v) => {
+							const parsed = Number(v.trim());
+							if (!Number.isFinite(parsed) || parsed < 0) return;
+							s.idleUnloadMinutes = Math.round(parsed);
+							await save();
+						}),
+				);
+
 			this.renderDesktopServerSection(containerEl);
 
 			new Setting(containerEl).setName("Inheritance").setHeading();

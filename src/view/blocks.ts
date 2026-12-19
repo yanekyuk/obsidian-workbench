@@ -1,4 +1,4 @@
-import { MarkdownRenderer, Notice, setIcon, type App, type Component } from "obsidian";
+import { Component, MarkdownRenderer, Notice, setIcon, type App } from "obsidian";
 import { promises as fs } from "fs";
 import type { ImageContent, ToolResult } from "../rpc/types";
 import { contentText } from "../sessions";
@@ -6,7 +6,10 @@ import { imageSrc } from "./Attachments";
 import { TOOL_RENDERERS, type ToolRenderer } from "./toolRenderers";
 
 const RENDER_INTERVAL_MS = 80;
+const THINKING_SUMMARY_INTERVAL_MS = 120;
+const INTENT_TAIL_CHARS = 1024;
 const MAX_OUTPUT_CHARS = 20_000;
+const MAX_DIFF_LINES = 800;
 const MAX_IMAGE_BYTES = 30 * 1024 * 1024;
 
 const IMAGE_TYPES: Record<string, string> = {
@@ -52,12 +55,13 @@ export function rerenderMarkdownIn(root: HTMLElement): void {
 	for (const el of Array.from(root.querySelectorAll<HTMLElement>(".pi-md-block"))) blocksByEl.get(el)?.rerender();
 }
 
-// Markdown that re-renders as text streams in, at most once per interval.
+// Markdown that re-renders as text streams in, at most once per adaptive interval.
 export class MarkdownBlock {
 	private text = "";
 	private timer: number | null = null;
 	private rendering = false;
 	private stale = false;
+	private renderChild: Component | null = null;
 
 	constructor(
 		private host: RenderHost,
@@ -69,69 +73,135 @@ export class MarkdownBlock {
 
 	append(delta: string): void {
 		this.text += delta;
-		this.schedule();
+		this.schedule(this.streamIntervalMs());
 	}
 
 	set(text: string): void {
 		if (text === this.text && !this.stale && this.timer === null) return;
 		this.text = text;
-		this.schedule();
+		// Final/static content snaps immediately instead of waiting on a slow streaming interval.
+		if (this.timer !== null) {
+			window.clearTimeout(this.timer);
+			this.timer = null;
+		}
+		this.schedule(16);
 	}
 
 	rerender(): void {
-		this.schedule();
+		this.schedule(RENDER_INTERVAL_MS);
 	}
 
-	private schedule(): void {
+	private streamIntervalMs(): number {
+		const len = this.text.length;
+		if (len < 2_000) return RENDER_INTERVAL_MS;
+		if (len < 8_000) return 150;
+		if (len < 20_000) return 250;
+		return 400;
+	}
+
+	private schedule(delayMs: number): void {
 		this.stale = true;
 		if (this.timer !== null || this.rendering) return;
 		this.timer = window.setTimeout(() => {
 			this.timer = null;
 			void this.render();
-		}, RENDER_INTERVAL_MS);
+		}, delayMs);
 	}
 
 	private async render(): Promise<void> {
+		if (!this.el.isConnected) {
+			this.stale = false;
+			if (this.renderChild) {
+				this.host.component.removeChild(this.renderChild);
+				this.renderChild = null;
+			}
+			return;
+		}
 		this.rendering = true;
 		this.stale = false;
-		// Render off-DOM and swap, so the block never flashes empty mid-stream.
+		// Give each render pass its own child Component so replaced MarkdownRenderChild instances
+		// are cleanly unloaded instead of accumulating in the tab's Component across streaming updates.
+		const nextChild = new Component();
+		this.host.component.addChild(nextChild);
 		const staging = createDiv();
-		await MarkdownRenderer.render(this.host.app, this.text, staging, "", this.host.component);
+		try {
+			await MarkdownRenderer.render(this.host.app, this.text, staging, "", nextChild);
+		} catch (err) {
+			this.host.component.removeChild(nextChild);
+			this.rendering = false;
+			throw err;
+		}
+		if (!this.el.isConnected) {
+			this.host.component.removeChild(nextChild);
+			if (this.renderChild) {
+				this.host.component.removeChild(this.renderChild);
+				this.renderChild = null;
+			}
+			this.rendering = false;
+			return;
+		}
+		const prevChild = this.renderChild;
+		this.renderChild = nextChild;
 		this.el.replaceChildren(...Array.from(staging.childNodes));
+		if (prevChild) this.host.component.removeChild(prevChild);
 		this.rendering = false;
 		this.host.onContentChanged();
-		if (this.stale) this.schedule();
+		if (this.stale) this.schedule(this.streamIntervalMs());
 	}
+}
+
+function extractIntentFromSlice(slice: string): string {
+	const lines = slice.split(/\r?\n/);
+	for (let i = lines.length - 1; i >= 0; i--) {
+		const cleaned = lines[i].replace(/^[#*\->`\s]+/, "").replace(/[*_`~]/g, "").trim();
+		if (!cleaned) continue;
+		const sentences = cleaned.split(/(?<=[.!?])\s+/).filter(Boolean);
+		const candidate = (sentences[sentences.length - 1] ?? cleaned).trim();
+		return candidate.length > 90 ? candidate.slice(0, 89) + "…" : candidate;
+	}
+	return "";
 }
 
 export function extractIntentLine(raw: string): string {
 	if (!raw) return "";
-	const lines = raw
-		.split(/\r?\n/)
-		.map((l) => l.replace(/^[#*\->`\s]+/, "").replace(/[*_`~]/g, "").trim())
-		.filter(Boolean);
-	if (lines.length === 0) return "";
-	const lastLine = lines[lines.length - 1];
-	const sentences = lastLine.split(/(?<=[.!?])\s+/).filter(Boolean);
-	const candidate = (sentences[sentences.length - 1] ?? lastLine).trim();
-	return candidate.length > 90 ? candidate.slice(0, 89) + "…" : candidate;
+	if (raw.length > INTENT_TAIL_CHARS) {
+		// Scan only the tail first: we only ever want the last non-empty line's last sentence.
+		const start = raw.length - INTENT_TAIL_CHARS;
+		const firstNl = raw.indexOf("\n", start);
+		const tail = firstNl !== -1 && firstNl + 1 < raw.length ? raw.slice(firstNl + 1) : raw.slice(start);
+		const found = extractIntentFromSlice(tail);
+		if (found) return found;
+	}
+	return extractIntentFromSlice(raw);
 }
 
 export class ThinkingBlock {
-	private body: MarkdownBlock;
+	private bodyEl: HTMLElement;
+	private body: MarkdownBlock | null = null;
+	private bodySynced = false;
 	private details: HTMLDetailsElement;
 	private iconEl: HTMLElement;
 	private label: HTMLElement;
 	private rawText = "";
-	private currentStatus: "running" | "done" | "error" = "running";
+	private cachedSummaryLine = "";
+	private lastLabelText = "Thinking…";
+	private summaryTimer: number | null = null;
+	private currentStatus: "running" | "done" | "error" | null = null;
 	private updateListeners: (() => void)[] = [];
 
-	constructor(host: RenderHost, parent: HTMLElement) {
+	constructor(
+		private host: RenderHost,
+		parent: HTMLElement,
+	) {
 		this.details = parent.createEl("details", { cls: "pi-thinking" });
 		const summary = this.details.createEl("summary");
 		this.iconEl = summary.createSpan({ cls: "pi-icon pi-thinking-icon" });
 		this.label = summary.createSpan({ cls: "pi-thinking-summary", text: "Thinking…" });
-		this.body = new MarkdownBlock(host, this.details.createDiv({ cls: "pi-thinking-body markdown-rendered" }));
+		this.bodyEl = this.details.createDiv({ cls: "pi-thinking-body markdown-rendered" });
+		// Lazily render thinking markdown only when the user actually expands <details>.
+		this.details.addEventListener("toggle", () => {
+			if (this.details.open) this.syncBody();
+		});
 		this.setStatus("running");
 	}
 
@@ -140,7 +210,7 @@ export class ThinkingBlock {
 	}
 
 	get status(): "running" | "done" | "error" {
-		return this.currentStatus;
+		return this.currentStatus ?? "running";
 	}
 
 	get text(): string {
@@ -148,7 +218,7 @@ export class ThinkingBlock {
 	}
 
 	get summaryLine(): string {
-		return extractIntentLine(this.rawText);
+		return this.cachedSummaryLine;
 	}
 
 	onUpdate(listener: () => void): void {
@@ -159,32 +229,76 @@ export class ThinkingBlock {
 		for (const l of this.updateListeners) l();
 	}
 
+	private syncBody(): void {
+		if (this.bodySynced) return;
+		this.bodySynced = true;
+		if (!this.rawText) return;
+		if (!this.body) this.body = new MarkdownBlock(this.host, this.bodyEl);
+		this.body.set(this.rawText);
+	}
+
 	private setStatus(status: "running" | "done" | "error"): void {
+		if (this.currentStatus === status) return;
 		this.currentStatus = status;
 		this.details.dataset.status = status;
 		this.iconEl.empty();
 		setIcon(this.iconEl, status === "running" ? "loader" : status === "error" ? "x" : "brain");
 	}
 
+	private flushSummary(fallback: string): void {
+		if (this.summaryTimer !== null) {
+			window.clearTimeout(this.summaryTimer);
+			this.summaryTimer = null;
+		}
+		const line = extractIntentLine(this.rawText);
+		this.cachedSummaryLine = line;
+		const display = line || fallback;
+		if (display !== this.lastLabelText) {
+			this.lastLabelText = display;
+			this.label.setText(display);
+			this.label.setAttr("title", line);
+		}
+		this.notifyUpdate();
+	}
+
 	append(delta: string): void {
 		this.rawText += delta;
-		this.body.append(delta);
-		const line = this.summaryLine;
-		this.label.setText(line || "Thinking…");
-		this.label.setAttr("title", line);
-		this.notifyUpdate();
+		if (this.details.open) {
+			if (!this.body) {
+				this.body = new MarkdownBlock(this.host, this.bodyEl);
+				this.body.set(this.rawText);
+				this.bodySynced = true;
+			} else if (!this.bodySynced) {
+				this.body.set(this.rawText);
+				this.bodySynced = true;
+			} else {
+				this.body.append(delta);
+			}
+		} else {
+			this.bodySynced = false;
+		}
+		if (this.summaryTimer === null) {
+			this.summaryTimer = window.setTimeout(() => {
+				this.summaryTimer = null;
+				if (!this.details.isConnected) return;
+				this.flushSummary(this.currentStatus === "running" ? "Thinking…" : "Thought");
+			}, THINKING_SUMMARY_INTERVAL_MS);
+		}
 	}
 
 	finish(text?: string, isError = false): void {
 		if (text !== undefined) {
 			this.rawText = text;
-			this.body.set(text);
+			if (this.details.open) {
+				if (!this.body) this.body = new MarkdownBlock(this.host, this.bodyEl);
+				this.body.set(text);
+				this.bodySynced = true;
+			} else {
+				this.bodySynced = false;
+			}
 		}
 		this.setStatus(isError ? "error" : "done");
-		const line = this.summaryLine;
-		this.label.setText(line || "Thought");
-		this.label.setAttr("title", line);
-		this.notifyUpdate();
+		this.flushSummary("Thought");
 	}
 }
 
@@ -499,10 +613,23 @@ export class ToolCard {
 		}
 		this.outputEl = this.bodyEl.createEl("pre", { cls: "pi-tool-output" });
 		if (diff) {
-			for (const line of diff.split("\n")) {
-				const cls = line.startsWith("+") ? "pi-diff-add" : line.startsWith("-") ? "pi-diff-del" : "pi-diff-ctx";
-				this.outputEl.createDiv({ cls, text: line || " " });
+			const lines = diff.split("\n");
+			const limit = Math.min(lines.length, MAX_DIFF_LINES);
+			const frag = this.outputEl.ownerDocument.createDocumentFragment();
+			for (let i = 0; i < limit; i++) {
+				const line = lines[i];
+				const div = this.outputEl.ownerDocument.createElement("div");
+				div.className = line.startsWith("+") ? "pi-diff-add" : line.startsWith("-") ? "pi-diff-del" : "pi-diff-ctx";
+				div.textContent = line || " ";
+				frag.appendChild(div);
 			}
+			if (lines.length > limit) {
+				const more = this.outputEl.ownerDocument.createElement("div");
+				more.className = "pi-diff-ctx";
+				more.textContent = `… ${lines.length - limit} more diff lines`;
+				frag.appendChild(more);
+			}
+			this.outputEl.appendChild(frag);
 			return;
 		}
 		const text = contentText(result?.content);
@@ -526,6 +653,12 @@ export class ToolGroup {
 	private thinkings: ThinkingBlock[] = [];
 	private isExpanded = false;
 	private isSettled = false;
+	private currentStatusIcon: string | null = null;
+	private currentStatusAttr: string | null = null;
+	private currentTitle = "";
+	private currentMeta = "";
+	private currentMetaShown: boolean | null = null;
+	private currentHeaderTitle = "";
 
 	constructor(
 		parent: HTMLElement,
@@ -630,61 +763,75 @@ export class ToolGroup {
 		const intent = this.latestIntent();
 		const toolsSummary = formatToolsSummary(this.cards);
 
-		if (!this.isSettled) {
-			this.el.dataset.status = "running";
-			setIcon(this.statusIconEl, "loader");
+		const statusAttr = !this.isSettled ? "running" : failedCount > 0 ? "error" : "done";
+		const statusIcon = !this.isSettled ? "loader" : failedCount > 0 ? "alert-circle" : "check";
+		if (statusAttr !== this.currentStatusAttr) {
+			this.currentStatusAttr = statusAttr;
+			this.el.dataset.status = statusAttr;
+		}
+		if (statusIcon !== this.currentStatusIcon) {
+			this.currentStatusIcon = statusIcon;
+			setIcon(this.statusIconEl, statusIcon);
+		}
 
+		let nextTitle = "";
+		let nextMeta = "";
+		let showMeta = false;
+
+		if (!this.isSettled) {
 			if (intent) {
-				this.titleEl.setText(intent);
+				nextTitle = intent;
 			} else if (runningCard) {
-				this.titleEl.setText(formatActivityText(runningCard.toolName, runningCard.arguments));
+				nextTitle = formatActivityText(runningCard.toolName, runningCard.arguments);
 			} else if (runningThinking) {
-				this.titleEl.setText("Thinking…");
+				nextTitle = "Thinking…";
 			} else if (totalTools > 0) {
 				const last = this.cards[totalTools - 1];
-				this.titleEl.setText(formatActivityText(last.toolName, last.arguments));
+				nextTitle = formatActivityText(last.toolName, last.arguments);
 			} else {
-				this.titleEl.setText("Working…");
+				nextTitle = "Working…";
 			}
 
 			if (totalTools > 0) {
 				const stepWord = totalTools === 1 ? "1 step" : `${totalTools} steps`;
 				const failStr = failedCount > 0 ? ` (${failedCount} failed)` : "";
 				const activeLabel = runningCard ? runningCard.actionLabel : toolsSummary;
-				this.metaEl.setText(activeLabel ? `${stepWord}${failStr} · ${activeLabel}` : `${stepWord}${failStr}`);
-				this.metaEl.show();
-			} else {
-				this.metaEl.hide();
+				nextMeta = activeLabel ? `${stepWord}${failStr} · ${activeLabel}` : `${stepWord}${failStr}`;
+				showMeta = true;
 			}
 		} else {
-			if (failedCount > 0) {
-				this.el.dataset.status = "error";
-				setIcon(this.statusIconEl, "alert-circle");
-			} else {
-				this.el.dataset.status = "done";
-				setIcon(this.statusIconEl, "check");
-			}
-
 			if (totalTools > 0) {
 				const stepWord = totalTools === 1 ? "1 step" : `${totalTools} steps`;
 				const failStr = failedCount > 0 ? ` (${failedCount} failed)` : "";
 				if (intent) {
-					this.titleEl.setText(intent);
-					this.metaEl.setText(`${stepWord}${failStr} · ${toolsSummary}`);
-					this.metaEl.show();
+					nextTitle = intent;
+					nextMeta = `${stepWord}${failStr} · ${toolsSummary}`;
+					showMeta = true;
 				} else {
-					this.titleEl.setText(`${stepWord}${failStr} · ${toolsSummary}`);
-					this.metaEl.hide();
+					nextTitle = `${stepWord}${failStr} · ${toolsSummary}`;
 				}
 			} else {
-				this.titleEl.setText(intent || "Thought");
-				this.metaEl.hide();
+				nextTitle = intent || "Thought";
 			}
 		}
 
-		this.headerEl.setAttr(
-			"title",
-			toolsSummary ? `${this.titleEl.getText()} (${toolsSummary})` : this.titleEl.getText(),
-		);
+		if (nextTitle !== this.currentTitle) {
+			this.currentTitle = nextTitle;
+			this.titleEl.setText(nextTitle);
+		}
+		if (nextMeta !== this.currentMeta) {
+			this.currentMeta = nextMeta;
+			this.metaEl.setText(nextMeta);
+		}
+		if (showMeta !== this.currentMetaShown) {
+			this.currentMetaShown = showMeta;
+			this.metaEl.toggle(showMeta);
+		}
+
+		const nextHeaderTitle = toolsSummary ? `${nextTitle} (${toolsSummary})` : nextTitle;
+		if (nextHeaderTitle !== this.currentHeaderTitle) {
+			this.currentHeaderTitle = nextHeaderTitle;
+			this.headerEl.setAttr("title", nextHeaderTitle);
+		}
 	}
 }

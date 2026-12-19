@@ -22,6 +22,7 @@ export class ComposerSuggest {
 	private items: Item[] = [];
 	private selected = 0;
 	private trigger: Trigger | null = null;
+	private cachedNotes: Item[] | null = null;
 	commands: SlashCommand[] = [];
 
 	constructor(
@@ -59,6 +60,7 @@ export class ComposerSuggest {
 
 	close(): void {
 		this.trigger = null;
+		this.cachedNotes = null;
 		this.el.hide();
 	}
 
@@ -75,17 +77,21 @@ export class ComposerSuggest {
 	}
 
 	private update(): void {
+		const prevKind = this.trigger?.kind ?? null;
 		this.trigger = this.findTrigger();
 		if (!this.trigger) return this.close();
 		const { query, kind } = this.trigger;
+		if (kind === "note" && (prevKind !== "note" || !this.cachedNotes)) {
+			this.cachedNotes = this.app.vault.getMarkdownFiles().map((f) => ({
+				label: f.basename,
+				detail: f.parent?.path === "/" ? "" : (f.parent?.path ?? ""),
+				insert: `[[${f.path.replace(/\.md$/, "")}]] `,
+			}));
+		}
 		const candidates: Item[] =
 			kind === "command"
 				? this.commands.map((c) => ({ label: `/${c.name}`, detail: c.description ?? c.source, insert: `/${c.name} ` }))
-				: this.app.vault.getMarkdownFiles().map((f) => ({
-						label: f.basename,
-						detail: f.parent?.path === "/" ? "" : (f.parent?.path ?? ""),
-						insert: `[[${f.path.replace(/\.md$/, "")}]] `,
-					}));
+				: (this.cachedNotes ?? []);
 
 		if (query) {
 			const match = prepareFuzzySearch(query);

@@ -127,7 +127,9 @@ export class ChatSession {
 	private client: AgentClient;
 	// Owns the rendered markdown, so closing the tab lets go of it.
 	private component = new Component();
+	private transcriptComponent = new Component();
 	private renderHost: RenderHost;
+	private transcriptRenderHost: RenderHost;
 	private state: SessionState | null = null;
 	private busy = false;
 	private deliveryMode: DeliveryMode = "steer";
@@ -140,6 +142,9 @@ export class ChatSession {
 	private unread = false;
 	private stickToBottom = true;
 	private scrollTop = 0;
+	private scrollRaf: number | null = null;
+	private currentActivity: string | null = null;
+	private lastActiveAt = Date.now();
 	private shareNote: boolean;
 	private noteOverridePath: string | null = null;
 	private noteOverrideValue: boolean | null = null;
@@ -232,7 +237,13 @@ export class ChatSession {
 		this.el = parent.createDiv({ cls: "pi-tab" });
 		this.el.hide();
 		host.view.addChild(this.component);
+		this.component.addChild(this.transcriptComponent);
 		this.renderHost = { app: host.app, component: this.component, onContentChanged: () => this.keepScrolled() };
+		this.transcriptRenderHost = {
+			app: host.app,
+			component: this.transcriptComponent,
+			onContentChanged: () => this.keepScrolled(),
+		};
 		// Obsidian's note views re-render on this; the transcript has to follow, or e.g. Mermaid's "Allow" does nothing here.
 		// Untyped in obsidian.d.ts, hence the plain Events signature.
 		const workspace: Events = host.app.workspace;
@@ -319,6 +330,26 @@ export class ChatSession {
 		return !this.isBusy && !this.connecting && this.dialogs.pending === 0;
 	}
 
+	/** Timestamp (ms) of the last user interaction or agent activity in this tab. */
+	get lastActivityTimestamp(): number {
+		return this.lastActiveAt;
+	}
+
+	/** True when this tab's agent process is running idle and can be safely slept in the background. */
+	get canAutoUnload(): boolean {
+		return (
+			this.started &&
+			this.client.running &&
+			!this.isBusy &&
+			!this.connecting &&
+			this.dialogs.pending === 0 &&
+			this.activeSubagents.size === 0 &&
+			this.held.length === 0 &&
+			this.piQueue.steering.length === 0 &&
+			this.piQueue.followUp.length === 0
+		);
+	}
+
 	// A session nobody has said anything in: not worth keeping a second one of.
 	get isEmpty(): boolean {
 		return (
@@ -361,6 +392,7 @@ export class ChatSession {
 
 	show(): void {
 		this.el.show();
+		this.lastActiveAt = Date.now();
 		this.unread = false;
 		this.renderNoteChip();
 		// A hidden element measures as nothing, so whatever changed meanwhile is sized now.
@@ -376,8 +408,24 @@ export class ChatSession {
 	}
 
 	hide(): void {
+		this.cancelScheduledScroll();
+		this.lastActiveAt = Date.now();
 		this.scrollTop = this.messagesEl.scrollTop;
 		this.el.hide();
+	}
+
+	private cancelScheduledScroll(): void {
+		if (this.scrollRaf !== null) {
+			window.cancelAnimationFrame(this.scrollRaf);
+			this.scrollRaf = null;
+		}
+	}
+
+	private resetTranscriptComponent(): void {
+		this.component.removeChild(this.transcriptComponent);
+		this.transcriptComponent = new Component();
+		this.component.addChild(this.transcriptComponent);
+		this.transcriptRenderHost.component = this.transcriptComponent;
 	}
 
 	private markRead(): void {
@@ -389,6 +437,7 @@ export class ChatSession {
 	// Stops the agent process while keeping the tab in memory as "unloaded" so it resumes on next open.
 	async unload(): Promise<void> {
 		if (!this.started) return;
+		this.cancelScheduledScroll();
 		if (this.reconnectBannerTimer !== null) {
 			window.clearTimeout(this.reconnectBannerTimer);
 			this.reconnectBannerTimer = null;
@@ -406,11 +455,13 @@ export class ChatSession {
 		this.busy = false;
 		this.compacting = false;
 		this.state = null;
+		this.currentActivity = null;
 		this.host.changed(this);
 	}
 
 	// Stops pi and takes the tab off the screen for good.
 	async dispose(): Promise<void> {
+		this.cancelScheduledScroll();
 		if (this.reconnectBannerTimer !== null) {
 			window.clearTimeout(this.reconnectBannerTimer);
 			this.reconnectBannerTimer = null;
@@ -796,6 +847,8 @@ export class ChatSession {
 	private setActivity(text: string | null): void {
 		const effective =
 			text ?? (this.activeSubagents.size > 0 && this.client.running ? this.waitingForSubagentsText() : null);
+		if (effective === this.currentActivity) return;
+		this.currentActivity = effective;
 		this.activityEl.setText(effective ?? "");
 		this.activityEl.parentElement?.toggleClass("is-active", Boolean(effective));
 		this.host.changed(this);
@@ -933,7 +986,14 @@ export class ChatSession {
 	}
 
 	private keepScrolled(): void {
-		if (this.stickToBottom) this.messagesEl.scrollTop = this.messagesEl.scrollHeight;
+		if (!this.stickToBottom || !this.el.isShown()) return;
+		if (this.scrollRaf !== null) return;
+		this.scrollRaf = window.requestAnimationFrame(() => {
+			this.scrollRaf = null;
+			if (this.stickToBottom && this.el.isShown()) {
+				this.messagesEl.scrollTop = this.messagesEl.scrollHeight;
+			}
+		});
 	}
 
 	// Runs after every change to the draft, typed or not, so the buttons follow along too.
@@ -1921,6 +1981,7 @@ export class ChatSession {
 	// ---------------------------------------------------------------- events
 
 	private handleEvent(e: RpcEvent): void {
+		this.lastActiveAt = Date.now();
 		switch (e.type) {
 			case "agent_start":
 				this.turnSeq++;
@@ -1952,6 +2013,7 @@ export class ChatSession {
 				this.settleToolGroup();
 				this.live = null;
 				void this.refreshStats();
+				if (!this.host.isShowing(this)) this.plugin.scheduleIdleReap();
 				if (
 					!e.aborted &&
 					!this.verifying &&
@@ -2217,7 +2279,12 @@ export class ChatSession {
 				if (this.busy) this.setActivity("Thinking…");
 				if (this.plugin.settings.showThinking) {
 					const group = this.ensureToolGroup(live.el);
-					const block = new ThinkingBlock(this.renderHost, group.cardContainer);
+					const block = new ThinkingBlock(this.transcriptRenderHost, group.cardContainer);
+					block.onUpdate(() => {
+						if (this.busy && block.status === "running" && block.summaryLine) {
+							this.setActivity(block.summaryLine);
+						}
+					});
 					live.blocks.set(d.contentIndex, block);
 					group.addThinking(block);
 				}
@@ -2227,7 +2294,6 @@ export class ChatSession {
 				const block = live.blocks.get(d.contentIndex);
 				if (block instanceof ThinkingBlock) {
 					block.append(d.delta);
-					if (this.busy && block.summaryLine) this.setActivity(block.summaryLine);
 				}
 				break;
 			}
@@ -2307,6 +2373,7 @@ export class ChatSession {
 		leafId: string | null = null,
 		dialogPolicy: "cancel" | "drop" | "keep" = "cancel",
 	): void {
+		this.resetTranscriptComponent();
 		this.messagesEl.empty();
 		this.toolCards.clear();
 		this.settleToolGroup();
@@ -2438,7 +2505,7 @@ export class ChatSession {
 				img.addEventListener("click", () => img.toggleClass("is-expanded", !img.hasClass("is-expanded")));
 			}
 		}
-		if (text) new MarkdownBlock(this.renderHost, el.createDiv({ cls: "pi-text markdown-rendered" })).set(text);
+		if (text) new MarkdownBlock(this.transcriptRenderHost, el.createDiv({ cls: "pi-text markdown-rendered" })).set(text);
 		if (editable && this.client.capabilities.editMessages && message.timestamp !== undefined) {
 			const edit = el.createDiv({ cls: "pi-msg-actions" }).createEl("button", { cls: "clickable-icon", attr: { "aria-label": "Edit and run again from here" } });
 			setIcon(edit, "pencil");
@@ -2493,7 +2560,7 @@ export class ChatSession {
 		setIcon(header.createSpan({ cls: "pi-branch-card-chevron pi-icon" }), "chevron-right");
 
 		const body = card.createDiv({ cls: "pi-branch-card-body" });
-		new MarkdownBlock(this.renderHost, body.createDiv({ cls: "pi-branch-card-summary pi-text markdown-rendered" })).set(cleanBranchSummary(message.summary));
+		new MarkdownBlock(this.transcriptRenderHost, body.createDiv({ cls: "pi-branch-card-summary pi-text markdown-rendered" })).set(cleanBranchSummary(message.summary));
 
 		if (turns.length > 0) {
 			const turnsDetails = body.createEl("details", { cls: "pi-branch-turns" });
@@ -2522,7 +2589,7 @@ export class ChatSession {
 				const el = container.createDiv({ cls: "pi-msg pi-msg-assistant is-readonly" });
 				for (const block of assistant.content) {
 					if (block.type === "text" && block.text.trim()) {
-						new MarkdownBlock(this.renderHost, el.createDiv({ cls: "pi-text markdown-rendered" })).set(block.text);
+						new MarkdownBlock(this.transcriptRenderHost, el.createDiv({ cls: "pi-text markdown-rendered" })).set(block.text);
 					} else if (block.type === "toolCall") {
 						const call = block as ToolCallContent;
 						const toolLine = el.createDiv({ cls: "pi-branch-tool-line" });
@@ -2598,12 +2665,12 @@ export class ChatSession {
 			return this.currentToolGroup;
 		}
 		const container = parent ?? this.live?.el ?? this.beginAssistant().el;
-		this.currentToolGroup = new ToolGroup(container, this.renderHost);
+		this.currentToolGroup = new ToolGroup(container, this.transcriptRenderHost);
 		return this.currentToolGroup;
 	}
 
 	private textBlock(live: LiveAssistant): MarkdownBlock {
-		return new MarkdownBlock(this.renderHost, live.el.createDiv({ cls: "pi-text markdown-rendered" }));
+		return new MarkdownBlock(this.transcriptRenderHost, live.el.createDiv({ cls: "pi-text markdown-rendered" }));
 	}
 
 	// message_end is authoritative: reconcile whatever streamed with the final content.
@@ -2619,7 +2686,7 @@ export class ChatSession {
 				md.set(block.text);
 			} else if (block.type === "thinking" && this.plugin.settings.showThinking) {
 				const group = this.ensureToolGroup(live.el);
-				const thinking = (existing instanceof ThinkingBlock ? existing : undefined) ?? new ThinkingBlock(this.renderHost, group.cardContainer);
+				const thinking = (existing instanceof ThinkingBlock ? existing : undefined) ?? new ThinkingBlock(this.transcriptRenderHost, group.cardContainer);
 				live.blocks.set(i, thinking);
 				thinking.finish(block.thinking, message.stopReason === "error");
 				group.addThinking(thinking);
@@ -2663,7 +2730,7 @@ export class ChatSession {
 		let card = this.toolCards.get(id);
 		if (!card) {
 			const group = this.ensureToolGroup(parent);
-			card = new ToolCard(group.cardContainer, this.renderHost, name, this.plugin.settings.expandTools, {
+			card = new ToolCard(group.cardContainer, this.transcriptRenderHost, name, this.plugin.settings.expandTools, {
 				open: (p, newLeaf) => this.openVaultPath(p, newLeaf),
 				absolute: (p) => this.absolutePath(p),
 				openExternally: (p) => this.plugin.openExternalFile(this.absolutePath(p)),

@@ -1,6 +1,6 @@
 import { TFile, type App } from "obsidian";
 import { basename } from "path";
-import { formatWikilink, listConversationBriefs, normalizeSessionRef } from "./conversationBriefs";
+import { formatWikilink, listConversationBriefs, normalizeSessionRef, type ConversationBrief } from "./conversationBriefs";
 
 export const DEFAULT_PROJECT_FOLDERS = ["Projects", "Works", "Research"];
 
@@ -180,47 +180,145 @@ export function applyProjectCatalogPatch(current: ProjectCatalogConfig, patch: P
 	});
 }
 
+function matchBase(mk: string): string {
+	const slash = mk.lastIndexOf("/");
+	return slash === -1 ? mk : mk.slice(slash + 1);
+}
+
+interface CatalogIndex {
+	loadedExact: Set<string>;
+	loadedBase: Set<string>;
+	hiddenExact: Set<string>;
+	hiddenBase: Set<string>;
+	mergeExact: Map<string, string>;
+	mergeBase: Map<string, string>;
+	labelExact: Map<string, string>;
+	labelBase: Map<string, string>;
+	groupExact: Map<string, string>;
+	groupBase: Map<string, string>;
+	canonicalCache: Map<string, string>;
+}
+
+const catalogIndexes = new WeakMap<ProjectCatalogConfig, CatalogIndex>();
+
+function indexOf(catalog: ProjectCatalogConfig): CatalogIndex {
+	let idx = catalogIndexes.get(catalog);
+	if (idx) return idx;
+
+	const loadedExact = new Set<string>();
+	const loadedBase = new Set<string>();
+	for (const k of catalog.loaded) {
+		const mk = projectMatchKey(k);
+		if (!mk) continue;
+		loadedExact.add(mk);
+		loadedBase.add(matchBase(mk));
+	}
+
+	const hiddenExact = new Set<string>();
+	const hiddenBase = new Set<string>();
+	for (const k of catalog.hidden) {
+		const mk = projectMatchKey(k);
+		if (!mk) continue;
+		hiddenExact.add(mk);
+		hiddenBase.add(matchBase(mk));
+	}
+
+	const mergeExact = new Map<string, string>();
+	const mergeBase = new Map<string, string>();
+	for (const [child, parent] of Object.entries(catalog.merges)) {
+		const mk = projectMatchKey(child);
+		const normParent = normalizeProjectKey(parent);
+		if (!mk || !normParent) continue;
+		if (!mergeExact.has(mk)) mergeExact.set(mk, normParent);
+		const base = matchBase(mk);
+		if (!mergeBase.has(base)) mergeBase.set(base, normParent);
+	}
+
+	const labelExact = new Map<string, string>();
+	const labelBase = new Map<string, string>();
+	for (const [k, label] of Object.entries(catalog.labels)) {
+		const trimmed = label.trim();
+		const mk = projectMatchKey(k);
+		if (!mk || !trimmed) continue;
+		if (!labelExact.has(mk)) labelExact.set(mk, trimmed);
+		const base = matchBase(mk);
+		if (!labelBase.has(base)) labelBase.set(base, trimmed);
+	}
+
+	const groupExact = new Map<string, string>();
+	const groupBase = new Map<string, string>();
+	for (const group of catalog.groups) {
+		for (const k of group.projects) {
+			const mk = projectMatchKey(k);
+			if (!mk) continue;
+			if (!groupExact.has(mk)) groupExact.set(mk, group.name);
+			const base = matchBase(mk);
+			if (!groupBase.has(base)) groupBase.set(base, group.name);
+		}
+	}
+
+	idx = {
+		loadedExact,
+		loadedBase,
+		hiddenExact,
+		hiddenBase,
+		mergeExact,
+		mergeBase,
+		labelExact,
+		labelBase,
+		groupExact,
+		groupBase,
+		canonicalCache: new Map(),
+	};
+	catalogIndexes.set(catalog, idx);
+	return idx;
+}
+
 /** Resolve any child->parent merge chain to the canonical parent project key. */
 export function canonicalProjectKey(raw: string | null | undefined, catalog?: ProjectCatalogConfig): string | null {
-	let current = normalizeProjectKey(raw);
-	if (!current || !catalog) return current;
+	const initial = normalizeProjectKey(raw);
+	if (!initial || !catalog) return initial;
+	const idx = indexOf(catalog);
+	if (idx.mergeExact.size === 0) return initial;
+	const cached = idx.canonicalCache.get(initial);
+	if (cached !== undefined) return cached;
+
+	let current = initial;
 	const visited = new Set<string>();
 	for (let depth = 0; depth < 6; depth++) {
 		const mk = projectMatchKey(current);
 		if (visited.has(mk)) break;
 		visited.add(mk);
-		let mapped: string | null = null;
-		for (const [child, parent] of Object.entries(catalog.merges)) {
-			if (sameProject(child, current)) {
-				mapped = normalizeProjectKey(parent);
-				break;
-			}
-		}
+		const mapped = idx.mergeExact.get(mk) ?? idx.mergeBase.get(matchBase(mk)) ?? null;
 		if (!mapped || sameProject(mapped, current)) break;
 		current = mapped;
 	}
+	if (idx.canonicalCache.size < 2000) idx.canonicalCache.set(initial, current);
 	return current;
 }
 
 export function isProjectLoaded(key: string | null | undefined, catalog: ProjectCatalogConfig): boolean {
 	const norm = canonicalProjectKey(key, catalog);
 	if (!norm) return false;
-	return catalog.loaded.some((k) => sameProject(k, norm));
+	const mk = projectMatchKey(norm);
+	const idx = indexOf(catalog);
+	return idx.loadedExact.has(mk) || idx.loadedBase.has(matchBase(mk));
 }
 
 export function isProjectHidden(key: string | null | undefined, catalog: ProjectCatalogConfig): boolean {
 	const norm = canonicalProjectKey(key, catalog);
 	if (!norm) return false;
-	return catalog.hidden.some((k) => sameProject(k, norm));
+	const mk = projectMatchKey(norm);
+	const idx = indexOf(catalog);
+	return idx.hiddenExact.has(mk) || idx.hiddenBase.has(matchBase(mk));
 }
 
 export function projectGroupOf(key: string | null | undefined, catalog: ProjectCatalogConfig): string | null {
 	const norm = canonicalProjectKey(key, catalog);
 	if (!norm) return null;
-	for (const group of catalog.groups) {
-		if (group.projects.some((k) => sameProject(k, norm))) return group.name;
-	}
-	return null;
+	const mk = projectMatchKey(norm);
+	const idx = indexOf(catalog);
+	return idx.groupExact.get(mk) ?? idx.groupBase.get(matchBase(mk)) ?? null;
 }
 
 /** Short human-readable label for a project key (never includes [[ ]] or folder prefix). */
@@ -228,9 +326,10 @@ export function projectDisplayName(raw: string | null | undefined, catalog?: Pro
 	const norm = catalog ? canonicalProjectKey(raw, catalog) : normalizeProjectKey(raw);
 	if (!norm) return "";
 	if (catalog) {
-		for (const [k, label] of Object.entries(catalog.labels)) {
-			if (sameProject(k, norm) && label.trim()) return label.trim();
-		}
+		const mk = projectMatchKey(norm);
+		const idx = indexOf(catalog);
+		const custom = idx.labelExact.get(mk) ?? idx.labelBase.get(matchBase(mk));
+		if (custom) return custom;
 	}
 	const inner = norm.replace(/^\[\[|\]\]$/g, "");
 	const parts = inner.split("|");
@@ -337,6 +436,7 @@ export function listProjectOptions(
 		activeProject?: string | null;
 		projectFolders?: string[];
 		catalog?: ProjectCatalogConfig;
+		briefs?: ConversationBrief[];
 	},
 ): ProjectOption[] {
 	const folders = opts.projectFolders ?? DEFAULT_PROJECT_FOLDERS;
@@ -390,7 +490,8 @@ export function listProjectOptions(
 	};
 
 	// 1. Projects referenced in Conversations briefs
-	for (const brief of listConversationBriefs(app, opts.conversationsFolder)) {
+	const briefs = opts.briefs ?? listConversationBriefs(app, opts.conversationsFolder);
+	for (const brief of briefs) {
 		if (brief.project) {
 			const file = resolveProjectFile(app, brief.project);
 			upsert(brief.project, file?.path ?? null, 1);
@@ -446,12 +547,17 @@ export function resolveSessionProject(
 	sessionProjects: Record<string, string>,
 	conversationsFolder: string,
 	catalog?: ProjectCatalogConfig,
+	briefProjectBySession?: ReadonlyMap<string, string>,
 ): string | null {
 	if (!sessionFile) return null;
 	const ref = normalizeSessionRef(sessionFile);
 	if (!ref) return null;
 	const explicit = sessionProjects[ref] ?? sessionProjects[basename(sessionFile)];
 	if (explicit) return canonicalProjectKey(explicit, catalog);
+	if (briefProjectBySession) {
+		const fromBrief = briefProjectBySession.get(ref);
+		return fromBrief ? canonicalProjectKey(fromBrief, catalog) : null;
+	}
 	const brief = listConversationBriefs(app, conversationsFolder).find((b) => b.sessions.includes(ref));
 	return brief?.project ? canonicalProjectKey(brief.project, catalog) : null;
 }

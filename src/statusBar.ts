@@ -10,6 +10,10 @@ export class StatusBar {
 	private iconEl: HTMLElement | null = null;
 	private textEl: HTMLElement | null = null;
 	private target: ChatSession | null = null;
+	private lastVisible = false;
+	private lastStatus = "";
+	private lastText = "";
+	private lastAria = "";
 
 	constructor(
 		plugin: Plugin,
@@ -34,24 +38,40 @@ export class StatusBar {
 		const tabs = this.views().flatMap((view) => view.allTabs());
 		const summary = summarize(tabs.filter((tab) => tab.status === "working" || tab.status === "asking"));
 		if (!summary) {
-			this.el.hide();
+			if (this.lastVisible) {
+				this.el.hide();
+				this.lastVisible = false;
+			}
 			this.target = null;
 			return;
 		}
 		const matching = tabs.filter((tab) => tab.status === summary.status);
 		this.target = matching[0] ?? null;
-		this.el.dataset.status = summary.status;
-		this.iconEl.empty();
-		setIcon(this.iconEl, summary.status === "asking" ? "message-circle-question" : "loader");
+		if (summary.status !== this.lastStatus) {
+			this.lastStatus = summary.status;
+			this.el.dataset.status = summary.status;
+			this.iconEl.empty();
+			setIcon(this.iconEl, summary.status === "asking" ? "message-circle-question" : "loader");
+		}
 		const detail = this.target && summary.count === 1 ? this.target.title : `${summary.count} tabs`;
 		const sameBackend = matching.length > 0 && matching.every((tab) => tab.backend === matching[0].backend);
 		const prefix = sameBackend ? matching[0].backendLabel : "Agents";
-		this.textEl.setText(
+		const text =
 			summary.status === "asking"
 				? `${prefix} ${sameBackend ? "is" : "are"} asking: ${detail}`
-				: `${prefix}: ${detail}`,
-		);
-		this.el.setAttr("aria-label", summary.label.replace("Other tabs", "Tabs"));
-		this.el.show();
+				: `${prefix}: ${detail}`;
+		if (text !== this.lastText) {
+			this.lastText = text;
+			this.textEl.setText(text);
+		}
+		const aria = summary.label.replace("Other tabs", "Tabs");
+		if (aria !== this.lastAria) {
+			this.lastAria = aria;
+			this.el.setAttr("aria-label", aria);
+		}
+		if (!this.lastVisible) {
+			this.el.show();
+			this.lastVisible = true;
+		}
 	}
 }

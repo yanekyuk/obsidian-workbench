@@ -59,7 +59,9 @@ export { formatUnifiedDiff, buildPriorConversationContext } from ${JSON.stringif
 export { PiRemoteServer } from ${JSON.stringify(join(root, "src/remote/server.ts"))};
 export { PiRemoteClient } from ${JSON.stringify(join(root, "src/remote/client.ts"))};
 export { DEFAULT_SERVER_PORT, generateServerToken, tokensMatch, normalizeHttpUrl, normalizeWsUrl } from ${JSON.stringify(join(root, "src/remote/ws.ts"))};
-export { DEFAULT_PROJECT_CATALOG, normalizeProjectCatalog, applyProjectCatalogPatch, canonicalProjectKey, sameProject, projectDisplayName, isProjectLoaded, isProjectHidden, projectGroupOf, buildOrganizeProjectsPrompt } from ${JSON.stringify(join(root, "src/projectScope.ts"))};`,
+export { DEFAULT_PROJECT_CATALOG, normalizeProjectCatalog, applyProjectCatalogPatch, canonicalProjectKey, sameProject, projectDisplayName, isProjectLoaded, isProjectHidden, projectGroupOf, resolveSessionProject, buildOrganizeProjectsPrompt } from ${JSON.stringify(join(root, "src/projectScope.ts"))};
+export { extractIntentLine } from ${JSON.stringify(join(root, "src/view/blocks.ts"))};
+export { pickIdleTabsToUnload } from ${JSON.stringify(join(root, "src/view/idleReaper.ts"))};`,
 );
 // sessions.ts reaches prompt.ts, which imports the Obsidian API; outside the app a stub will do.
 const obsidianStub = {
@@ -75,7 +77,7 @@ const obsidianStub = {
 };
 const outfile = join(work, "bundle.mjs");
 await esbuild.build({ entryPoints: [entry], bundle: true, platform: "node", format: "esm", outfile, logLevel: "error", plugins: [obsidianStub, bundledFiles] });
-const { PiRpcClient, Requirements, resolveEnv, sharedPiEnvironment, environmentForShell, DEFAULT_SETTINGS, listSessions, splitHeader, splitPreviews, parseOptions, parseMultiSelect, parseElicitationFields, parsePiList, findRequired, manualInstallCommands, REQUIRED_PACKAGES, SKILLS_PACKAGE, OBSIDIAN_SKILLS, tasksFrom, TOOL_RENDERERS, vaultMcpServers, probeMcp, unusableMcpServers, hasLegacyMcpCommand, summarize, scopeModels, backendLabel, savedTabsFrom, panelsIn, extractBundledFiles, USER_AGENT_DIR, HARNESS_AGENT_DIR, prepareAgentDir, sessionDirFor, disabled, enabled, isDisabled, loadsAllSkills, readPackageEntries, replacePackageEntry, splitTitle, markdownOf, commandAllowed, snapshotBefore, snapshotAfter, unchangedSince, transcriptMarkdown, resolveLinked, sessionDirs, activeBranchesOf, activePathOf, branchTurnsOf, cleanBranchSummary, entryIdOf, BRANCH_ANCHOR_TYPE, BRANCH_START_TYPE, buildSystemPrompt, DEFAULT_SHELL_TIMEOUT_SECONDS, TREE_COMMAND, rewordMessage, withContext, SearchIndex, trimToolOutput, lineHash, formatHashlines, applyHashlineEdits, capMcpText, extractTouchedPath, runVerifyCommand, formatVerifyRetryPrompt, LoopGuard, appendFriction, buildRetroPrompt, buildHandoffPrompt, buildEvaluatorPrompt, parseTranscript, isTranscriptFinished, parentTranscriptReceivedFrom, findSubagentConversationIdInParent, resolveSubagentTranscriptPath, checkSubagentFinished, formatUnifiedDiff, buildPriorConversationContext, PiRemoteServer, PiRemoteClient, DEFAULT_SERVER_PORT, generateServerToken, tokensMatch, normalizeHttpUrl, normalizeWsUrl, DEFAULT_PROJECT_CATALOG, normalizeProjectCatalog, applyProjectCatalogPatch, canonicalProjectKey, sameProject, projectDisplayName, isProjectLoaded, isProjectHidden, projectGroupOf, buildOrganizeProjectsPrompt } =
+const { PiRpcClient, Requirements, resolveEnv, sharedPiEnvironment, environmentForShell, DEFAULT_SETTINGS, listSessions, splitHeader, splitPreviews, parseOptions, parseMultiSelect, parseElicitationFields, parsePiList, findRequired, manualInstallCommands, REQUIRED_PACKAGES, SKILLS_PACKAGE, OBSIDIAN_SKILLS, tasksFrom, TOOL_RENDERERS, vaultMcpServers, probeMcp, unusableMcpServers, hasLegacyMcpCommand, summarize, scopeModels, backendLabel, savedTabsFrom, panelsIn, extractBundledFiles, USER_AGENT_DIR, HARNESS_AGENT_DIR, prepareAgentDir, sessionDirFor, disabled, enabled, isDisabled, loadsAllSkills, readPackageEntries, replacePackageEntry, splitTitle, markdownOf, commandAllowed, snapshotBefore, snapshotAfter, unchangedSince, transcriptMarkdown, resolveLinked, sessionDirs, activeBranchesOf, activePathOf, branchTurnsOf, cleanBranchSummary, entryIdOf, BRANCH_ANCHOR_TYPE, BRANCH_START_TYPE, buildSystemPrompt, DEFAULT_SHELL_TIMEOUT_SECONDS, TREE_COMMAND, rewordMessage, withContext, SearchIndex, trimToolOutput, lineHash, formatHashlines, applyHashlineEdits, capMcpText, extractTouchedPath, runVerifyCommand, formatVerifyRetryPrompt, LoopGuard, appendFriction, buildRetroPrompt, buildHandoffPrompt, buildEvaluatorPrompt, parseTranscript, isTranscriptFinished, parentTranscriptReceivedFrom, findSubagentConversationIdInParent, resolveSubagentTranscriptPath, checkSubagentFinished, formatUnifiedDiff, buildPriorConversationContext, PiRemoteServer, PiRemoteClient, DEFAULT_SERVER_PORT, generateServerToken, tokensMatch, normalizeHttpUrl, normalizeWsUrl, DEFAULT_PROJECT_CATALOG, normalizeProjectCatalog, applyProjectCatalogPatch, canonicalProjectKey, sameProject, projectDisplayName, isProjectLoaded, isProjectHidden, projectGroupOf, resolveSessionProject, buildOrganizeProjectsPrompt, extractIntentLine, pickIdleTabsToUnload } =
 	await import(pathToFileURL(outfile).href);
 
 const withPrompt = process.argv.includes("--prompt");
@@ -680,6 +682,41 @@ const check = (ok, label, detail = "") => {
 		activeProject: "[[Projects/Engram]]",
 	});
 	check(prompt.includes("obsidian_projects") && prompt.includes("Group by theme") && prompt.includes("[[Projects/Engram]]"), "projects: organize prompt includes instruction, catalog, and obsidian_projects tool guidance");
+
+	// Fast-path session project lookup uses cached briefProjectBySession map without scanning vault files.
+	let scannedVault = false;
+	const fakeApp = {
+		vault: { getMarkdownFiles: () => { scannedVault = true; return []; } },
+	};
+	const briefMap = new Map([["acp:sess-42", "[[Projects/GTA VI logs]]"]]);
+	const resolved = resolveSessionProject(fakeApp, "acp:sess-42", {}, "Conversations", cat, briefMap);
+	check(resolved === "[[Projects/GTA VI larp runbook]]" && !scannedVault, "projects: resolveSessionProject resolves via brief map without scanning vault");
+}
+
+// ---- performance: O(1) tail intent extraction & idle background agent reaper
+{
+	const bigThinking = "Old paragraph line.\n".repeat(6000) + "## Checking **final** step. Now verifying cache!\n\n";
+	const t0 = Date.now();
+	const intent = extractIntentLine(bigThinking);
+	const dt = Date.now() - t0;
+	check(intent === "Now verifying cache!" && dt < 50, "perf: extractIntentLine extracts last sentence from 120KB thinking text quickly", `${dt}ms`);
+	const trailingBlanks = "First line.\nLast real thought." + "\n".repeat(1500);
+	check(extractIntentLine(trailingBlanks) === "Last real thought.", "perf: extractIntentLine falls back cleanly when tail is all whitespace");
+
+	const now = 1_000_000;
+	const tabs = [
+		{ index: 0, isActive: true, canAutoUnload: true, lastActiveAt: now - 999_999 }, // active: never unload
+		{ index: 1, isActive: false, canAutoUnload: false, lastActiveAt: now - 999_999 }, // busy/subagent: never unload
+		{ index: 2, isActive: false, canAutoUnload: true, lastActiveAt: now - 10_000 }, // most recent idle bg (warm)
+		{ index: 3, isActive: false, canAutoUnload: true, lastActiveAt: now - 60_000 }, // 2nd idle bg (over cap=1)
+		{ index: 4, isActive: false, canAutoUnload: true, lastActiveAt: now - 700_000 }, // oldest idle bg (over cap + TTL)
+	];
+	const cap1 = pickIdleTabsToUnload(tabs, { maxIdleBackground: 1, idleTtlMs: 600_000, now });
+	check(JSON.stringify(cap1) === JSON.stringify([3, 4]), "idleReaper: keeps active, busy, and newest warm background tab; unloads older idle tabs", JSON.stringify(cap1));
+	const cap0 = pickIdleTabsToUnload(tabs, { maxIdleBackground: 0, idleTtlMs: 600_000, now });
+	check(JSON.stringify(cap0) === JSON.stringify([2, 3, 4]), "idleReaper: maxIdleBackground=0 unloads all idle background tabs but spares active and busy", JSON.stringify(cap0));
+	const ttlOnly = pickIdleTabsToUnload(tabs, { maxIdleBackground: -1, idleTtlMs: 600_000, now });
+	check(JSON.stringify(ttlOnly) === JSON.stringify([4]), "idleReaper: unlimited cap still respects idle TTL", JSON.stringify(ttlOnly));
 }
 
 // ---- question cards: the panel's decoder against the real encoder in rpiv-ask-user-question
