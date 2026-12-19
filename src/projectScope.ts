@@ -562,6 +562,123 @@ export function resolveSessionProject(
 	return brief?.project ? canonicalProjectKey(brief.project, catalog) : null;
 }
 
+/**
+ * Copies a session's project assignment to a replacement/derived session (e.g. after ACP
+ * `rewindToMessage`, Pi `cloneSession`/fork/duplicate, or a `session/load` fallback) without
+ * clobbering an existing assignment on `toSessionFile`.
+ */
+export function inheritSessionProjectEntry(
+	sessionProjects: Record<string, string>,
+	fromSessionFile: string | null | undefined,
+	toSessionFile: string | null | undefined,
+	opts?: { fallbackProject?: string | null; catalog?: ProjectCatalogConfig },
+): { changed: boolean; project: string | null } {
+	if (!toSessionFile) return { changed: false, project: null };
+	const toRef = normalizeSessionRef(toSessionFile);
+	if (!toRef) return { changed: false, project: null };
+	if (fromSessionFile && normalizeSessionRef(fromSessionFile) === toRef) {
+		const existing = sessionProjects[toRef] ?? null;
+		return { changed: false, project: existing ? canonicalProjectKey(existing, opts?.catalog) : null };
+	}
+	if (sessionProjects[toRef]) {
+		return { changed: false, project: canonicalProjectKey(sessionProjects[toRef], opts?.catalog) };
+	}
+	const fromRef = fromSessionFile ? normalizeSessionRef(fromSessionFile) : "";
+	const rawSource =
+		opts?.fallbackProject ??
+		(fromRef ? sessionProjects[fromRef] : undefined) ??
+		(fromSessionFile ? sessionProjects[basename(fromSessionFile)] : undefined) ??
+		null;
+	const norm = canonicalProjectKey(rawSource, opts?.catalog);
+	if (!norm) return { changed: false, project: null };
+	sessionProjects[toRef] = norm;
+	return { changed: true, project: norm };
+}
+
+/**
+ * Migrates project references (`activeProject`, `sessionProjects`, and `projectCatalog`) when
+ * a backing markdown note is renamed or moved in the vault.
+ */
+export function renameProjectKeyInSettings(
+	state: {
+		activeProject: string | null;
+		sessionProjects: Record<string, string>;
+		projectCatalog: ProjectCatalogConfig;
+	},
+	oldPath: string,
+	newPath: string,
+): {
+	changed: boolean;
+	activeProject: string | null;
+	sessionProjects: Record<string, string>;
+	projectCatalog: ProjectCatalogConfig;
+} {
+	if (!oldPath.endsWith(".md") || !newPath.endsWith(".md")) {
+		return { changed: false, ...state };
+	}
+	const oldKey = formatWikilink(oldPath);
+	const newKey = formatWikilink(newPath);
+	const oldMatch = projectMatchKey(oldKey);
+	const newMatch = projectMatchKey(newKey);
+	if (!oldKey || !newKey || !oldMatch || !newMatch || oldMatch === newMatch) {
+		return { changed: false, ...state };
+	}
+	const oldBase = matchBase(oldMatch);
+	const matchesOld = (raw: string | null | undefined): boolean => {
+		const norm = normalizeProjectKey(raw);
+		if (!norm || !norm.startsWith("[[")) return false;
+		const mk = projectMatchKey(norm);
+		return mk === oldMatch || (!mk.includes("/") && mk === oldBase);
+	};
+
+	let changed = false;
+	const rewrite = (raw: string): string => {
+		if (!matchesOld(raw)) return raw;
+		changed = true;
+		return newKey;
+	};
+
+	const activeProject = state.activeProject && matchesOld(state.activeProject) ? ((changed = true), newKey) : state.activeProject;
+
+	const sessionProjects: Record<string, string> = {};
+	for (const [ref, proj] of Object.entries(state.sessionProjects)) {
+		sessionProjects[ref] = rewrite(proj);
+	}
+
+	const cat = state.projectCatalog;
+	const loaded = cat.loaded.map(rewrite);
+	const custom = cat.custom.map(rewrite);
+	const hidden = cat.hidden.map(rewrite);
+	const groups = cat.groups.map((g) => ({ name: g.name, projects: g.projects.map(rewrite) }));
+
+	const labels: Record<string, string> = {};
+	for (const [k, v] of Object.entries(cat.labels)) {
+		if (matchesOld(k)) {
+			changed = true;
+			if (!(newKey in labels) && v.trim().toLowerCase() !== projectDisplayName(newKey).toLowerCase()) {
+				labels[newKey] = v;
+			}
+		} else {
+			labels[k] = v;
+		}
+	}
+
+	const merges: Record<string, string> = {};
+	for (const [child, parent] of Object.entries(cat.merges)) {
+		const nextChild = rewrite(child);
+		const nextParent = rewrite(parent);
+		if (!sameProject(nextChild, nextParent)) merges[nextChild] = nextParent;
+	}
+
+	if (!changed) return { changed: false, ...state };
+	return {
+		changed: true,
+		activeProject,
+		sessionProjects,
+		projectCatalog: normalizeProjectCatalog({ loaded, custom, groups, hidden, labels, merges }),
+	};
+}
+
 /** Build a structured prompt that asks an agent to organize the workbench's project catalog via `obsidian_projects`. */
 export function buildOrganizeProjectsPrompt(opts: {
 	userInstruction: string;

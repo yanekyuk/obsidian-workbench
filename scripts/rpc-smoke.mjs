@@ -59,7 +59,7 @@ export { formatUnifiedDiff, buildPriorConversationContext } from ${JSON.stringif
 export { PiRemoteServer } from ${JSON.stringify(join(root, "src/remote/server.ts"))};
 export { PiRemoteClient } from ${JSON.stringify(join(root, "src/remote/client.ts"))};
 export { DEFAULT_SERVER_PORT, generateServerToken, tokensMatch, normalizeHttpUrl, normalizeWsUrl } from ${JSON.stringify(join(root, "src/remote/ws.ts"))};
-export { DEFAULT_PROJECT_CATALOG, normalizeProjectCatalog, applyProjectCatalogPatch, canonicalProjectKey, sameProject, projectDisplayName, isProjectLoaded, isProjectHidden, projectGroupOf, resolveSessionProject, buildOrganizeProjectsPrompt, extractProjectBrief } from ${JSON.stringify(join(root, "src/projectScope.ts"))};
+export { DEFAULT_PROJECT_CATALOG, normalizeProjectCatalog, applyProjectCatalogPatch, canonicalProjectKey, sameProject, projectDisplayName, isProjectLoaded, isProjectHidden, projectGroupOf, resolveSessionProject, inheritSessionProjectEntry, renameProjectKeyInSettings, buildOrganizeProjectsPrompt, extractProjectBrief } from ${JSON.stringify(join(root, "src/projectScope.ts"))};
 export { extractIntentLine } from ${JSON.stringify(join(root, "src/view/blocks.ts"))};
 export { pickIdleTabsToUnload } from ${JSON.stringify(join(root, "src/view/idleReaper.ts"))};`,
 );
@@ -77,7 +77,7 @@ const obsidianStub = {
 };
 const outfile = join(work, "bundle.mjs");
 await esbuild.build({ entryPoints: [entry], bundle: true, platform: "node", format: "esm", outfile, logLevel: "error", plugins: [obsidianStub, bundledFiles] });
-const { PiRpcClient, Requirements, resolveEnv, sharedPiEnvironment, environmentForShell, DEFAULT_SETTINGS, listSessions, splitHeader, splitPreviews, parseOptions, parseMultiSelect, parseElicitationFields, parsePiList, findRequired, manualInstallCommands, REQUIRED_PACKAGES, SKILLS_PACKAGE, OBSIDIAN_SKILLS, tasksFrom, TOOL_RENDERERS, vaultMcpServers, probeMcp, unusableMcpServers, hasLegacyMcpCommand, summarize, scopeModels, backendLabel, savedTabsFrom, panelsIn, extractBundledFiles, USER_AGENT_DIR, HARNESS_AGENT_DIR, prepareAgentDir, sessionDirFor, disabled, enabled, isDisabled, loadsAllSkills, readPackageEntries, replacePackageEntry, splitTitle, markdownOf, commandAllowed, snapshotBefore, snapshotAfter, unchangedSince, transcriptMarkdown, resolveLinked, sessionDirs, activeBranchesOf, activePathOf, branchTurnsOf, cleanBranchSummary, entryIdOf, BRANCH_ANCHOR_TYPE, BRANCH_START_TYPE, buildSystemPrompt, extractProjectScope, lastInjectedProjectFromMessages, planProjectScopeInjection, DEFAULT_SHELL_TIMEOUT_SECONDS, TREE_COMMAND, rewordMessage, splitContext, withContext, SearchIndex, trimToolOutput, lineHash, formatHashlines, applyHashlineEdits, capMcpText, extractTouchedPath, runVerifyCommand, formatVerifyRetryPrompt, LoopGuard, appendFriction, buildRetroPrompt, buildHandoffPrompt, buildEvaluatorPrompt, parseTranscript, isTranscriptFinished, parentTranscriptReceivedFrom, findSubagentConversationIdInParent, resolveSubagentTranscriptPath, checkSubagentFinished, formatUnifiedDiff, buildPriorConversationContext, PiRemoteServer, PiRemoteClient, DEFAULT_SERVER_PORT, generateServerToken, tokensMatch, normalizeHttpUrl, normalizeWsUrl, DEFAULT_PROJECT_CATALOG, normalizeProjectCatalog, applyProjectCatalogPatch, canonicalProjectKey, sameProject, projectDisplayName, isProjectLoaded, isProjectHidden, projectGroupOf, resolveSessionProject, buildOrganizeProjectsPrompt, extractProjectBrief, extractIntentLine, pickIdleTabsToUnload } =
+const { PiRpcClient, Requirements, resolveEnv, sharedPiEnvironment, environmentForShell, DEFAULT_SETTINGS, listSessions, splitHeader, splitPreviews, parseOptions, parseMultiSelect, parseElicitationFields, parsePiList, findRequired, manualInstallCommands, REQUIRED_PACKAGES, SKILLS_PACKAGE, OBSIDIAN_SKILLS, tasksFrom, TOOL_RENDERERS, vaultMcpServers, probeMcp, unusableMcpServers, hasLegacyMcpCommand, summarize, scopeModels, backendLabel, savedTabsFrom, panelsIn, extractBundledFiles, USER_AGENT_DIR, HARNESS_AGENT_DIR, prepareAgentDir, sessionDirFor, disabled, enabled, isDisabled, loadsAllSkills, readPackageEntries, replacePackageEntry, splitTitle, markdownOf, commandAllowed, snapshotBefore, snapshotAfter, unchangedSince, transcriptMarkdown, resolveLinked, sessionDirs, activeBranchesOf, activePathOf, branchTurnsOf, cleanBranchSummary, entryIdOf, BRANCH_ANCHOR_TYPE, BRANCH_START_TYPE, buildSystemPrompt, extractProjectScope, lastInjectedProjectFromMessages, planProjectScopeInjection, DEFAULT_SHELL_TIMEOUT_SECONDS, TREE_COMMAND, rewordMessage, splitContext, withContext, SearchIndex, trimToolOutput, lineHash, formatHashlines, applyHashlineEdits, capMcpText, extractTouchedPath, runVerifyCommand, formatVerifyRetryPrompt, LoopGuard, appendFriction, buildRetroPrompt, buildHandoffPrompt, buildEvaluatorPrompt, parseTranscript, isTranscriptFinished, parentTranscriptReceivedFrom, findSubagentConversationIdInParent, resolveSubagentTranscriptPath, checkSubagentFinished, formatUnifiedDiff, buildPriorConversationContext, PiRemoteServer, PiRemoteClient, DEFAULT_SERVER_PORT, generateServerToken, tokensMatch, normalizeHttpUrl, normalizeWsUrl, DEFAULT_PROJECT_CATALOG, normalizeProjectCatalog, applyProjectCatalogPatch, canonicalProjectKey, sameProject, projectDisplayName, isProjectLoaded, isProjectHidden, projectGroupOf, resolveSessionProject, inheritSessionProjectEntry, renameProjectKeyInSettings, buildOrganizeProjectsPrompt, extractProjectBrief, extractIntentLine, pickIdleTabsToUnload } =
 	await import(pathToFileURL(outfile).href);
 
 const withPrompt = process.argv.includes("--prompt");
@@ -757,6 +757,58 @@ const check = (ok, label, detail = "") => {
 	const briefMap = new Map([["acp:sess-42", "[[Projects/GTA VI logs]]"]]);
 	const resolved = resolveSessionProject(fakeApp, "acp:sess-42", {}, "Conversations", cat, briefMap);
 	check(resolved === "[[Projects/GTA VI larp runbook]]" && !scannedVault, "projects: resolveSessionProject resolves via brief map without scanning vault");
+
+	// Session metadata inheritance across ACP rewind, Pi clone/fork, and session/load fallback.
+	const inheritedMap = { "acp:orig-1": "[[Projects/GTA VI logs]]" };
+	const r1 = inheritSessionProjectEntry(inheritedMap, "acp:orig-1", "acp:rewound-2", { catalog: cat });
+	check(
+		r1.changed && inheritedMap["acp:rewound-2"] === "[[Projects/GTA VI larp runbook]]",
+		"projects: inheritSessionProjectEntry carries project to rewound ACP session and canonicalizes merges",
+	);
+	const r2 = inheritSessionProjectEntry(inheritedMap, "acp:unmapped", "acp:rewound-3", {
+		fallbackProject: "[[Projects/Agent Workbench]]",
+		catalog: cat,
+	});
+	check(
+		r2.changed && inheritedMap["acp:rewound-3"] === "[[Projects/Agent Workbench]]",
+		"projects: inheritSessionProjectEntry uses fallbackProject when source only came from brief/tab state",
+	);
+	const r3 = inheritSessionProjectEntry(inheritedMap, "acp:orig-1", "acp:rewound-3", { catalog: cat });
+	check(
+		!r3.changed && inheritedMap["acp:rewound-3"] === "[[Projects/Agent Workbench]]",
+		"projects: inheritSessionProjectEntry does not overwrite an existing assignment on target session",
+	);
+
+	// Project note rename migrates activeProject, sessionProjects, and catalog entries cleanly.
+	const renameState = {
+		activeProject: "[[Projects/nativ64 vkx runbook]]",
+		sessionProjects: {
+			"acp:a": "[[Projects/nativ64 vkx runbook]]",
+			"acp:b": "[[Projects/nativ64]]",
+			"acp:c": "nativ64 vkx runbook",
+		},
+		projectCatalog: normalizeProjectCatalog({
+			loaded: ["[[Projects/nativ64 vkx runbook]]", "[[Projects/nativ64]]"],
+			custom: [],
+			groups: [{ name: "Gaming", projects: ["[[Projects/nativ64 vkx runbook]]", "[[Projects/nativ64]]"] }],
+			hidden: [],
+			labels: { "[[Projects/nativ64 vkx runbook]]": "nativ64" },
+			merges: { "[[Projects/nativ64 old log]]": "[[Projects/nativ64 vkx runbook]]" },
+		}),
+	};
+	const renamed = renameProjectKeyInSettings(renameState, "Projects/nativ64 vkx runbook.md", "Projects/nativ64.md");
+	check(
+		renamed.changed &&
+			renamed.activeProject === "[[Projects/nativ64]]" &&
+			renamed.sessionProjects["acp:a"] === "[[Projects/nativ64]]" &&
+			renamed.sessionProjects["acp:c"] === "nativ64 vkx runbook" &&
+			renamed.projectCatalog.loaded.length === 1 &&
+			renamed.projectCatalog.loaded[0] === "[[Projects/nativ64]]" &&
+			renamed.projectCatalog.groups[0].projects.length === 1 &&
+			!("[[Projects/nativ64]]" in renamed.projectCatalog.labels) &&
+			renamed.projectCatalog.merges["[[Projects/nativ64 old log]]"] === "[[Projects/nativ64]]",
+		"projects: renameProjectKeyInSettings migrates activeProject, sessions, catalog, merges, and drops redundant label",
+	);
 }
 
 // ---- performance: O(1) tail intent extraction & idle background agent reaper

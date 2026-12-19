@@ -306,11 +306,12 @@ export class ChatSession {
 
 	async setProject(project: string | null, opts?: { lock?: boolean }): Promise<void> {
 		const norm = normalizeProjectKey(project);
-		this.pendingProject = norm;
 		this.projectLocked = Boolean(norm) || Boolean(opts?.lock) || this.hasConversation;
 		if (this.heldSessionFile) {
+			this.pendingProject = null;
 			await this.plugin.setSessionProject(this.heldSessionFile, norm);
 		} else {
+			this.pendingProject = norm;
 			this.host.changed(this);
 		}
 		this.renderNoteChip();
@@ -673,10 +674,11 @@ export class ChatSession {
 		if (!this.projectLocked) {
 			this.projectLocked = true;
 			if (!this.project && scope) {
-				this.pendingProject = scope;
 				if (this.heldSessionFile) {
+					this.pendingProject = null;
 					void this.plugin.setSessionProject(this.heldSessionFile, scope);
 				} else {
+					this.pendingProject = scope;
 					this.host.changed(this);
 				}
 			}
@@ -1085,10 +1087,17 @@ export class ChatSession {
 		this.setActivity(`Starting ${this.backendLabel}…`);
 		try {
 			const target = session ?? this.resumeTarget();
+			const requestedProject = target ? this.plugin.projectOfSession(target) : null;
+			const requestedTitle =
+				target && this.backend === "acp" ? (this.plugin.acpSessionTitle(target) ?? (this.savedTitle || null)) : null;
 			this.sessionFile = target;
 			if (this.state) this.state.sessionFile = target ?? undefined;
 			await this.client.start(await this.plugin.buildSpawnOptions(target, this.backend));
-			await this.syncSession();
+			await this.syncSession(
+				target
+					? { inheritFrom: { sessionFile: target, project: requestedProject, acpTitle: requestedTitle } }
+					: undefined,
+			);
 			const fromAgent = (await this.client.getCommands()).filter((c) => c.name !== TREE_COMMAND);
 			const panelCmds = this.client.capabilities.compaction ? PANEL_COMMANDS : PANEL_COMMANDS.filter((c) => c.name !== "compact");
 			this.suggest.commands = [...panelCmds.filter((c) => !fromAgent.some((p) => p.name === c.name)), ...fromAgent];
@@ -1433,17 +1442,17 @@ export class ChatSession {
 		void appendSessionToBrief(this.app, brief, sessionFile, this.backend).then(() => this.host.sessionsChanged());
 	}
 
-	private flushPendingBrief(): void {
+	private async flushPendingBrief(): Promise<void> {
 		const sessionFile = this.state?.sessionFile ?? this.sessionFile;
 		if (this.pendingProject && sessionFile) {
 			const proj = this.pendingProject;
 			this.pendingProject = null;
-			void this.plugin.setSessionProject(sessionFile, proj);
+			await this.plugin.setSessionProject(sessionFile, proj);
 		}
 		if (!this.pendingBrief || !sessionFile) return;
 		const brief = this.pendingBrief;
 		this.pendingBrief = null;
-		void appendSessionToBrief(this.app, brief, sessionFile, this.backend).then(() => this.host.sessionsChanged());
+		await appendSessionToBrief(this.app, brief, sessionFile, this.backend).then(() => this.host.sessionsChanged());
 	}
 
 	// Records this tab's session in the note's properties, now or as soon as pi names the file.
@@ -1467,9 +1476,20 @@ export class ChatSession {
 		return held !== null && linkedSession(this.app, note) === sessionLinkValue(held);
 	}
 
-	private async syncSession(opts?: { preserveDialogs?: boolean }): Promise<void> {
+	private async syncSession(opts?: {
+		preserveDialogs?: boolean;
+		inheritFrom?: { sessionFile: string | null; project: string | null; acpTitle?: string | null };
+	}): Promise<void> {
 		const wasBusy = this.busy;
 		this.state = await this.client.getState();
+		const nextSessionFile = this.state.sessionFile ?? null;
+		if (opts?.inheritFrom && nextSessionFile && nextSessionFile !== opts.inheritFrom.sessionFile) {
+			await this.plugin.inheritSessionMetadata(opts.inheritFrom.sessionFile, nextSessionFile, {
+				project: opts.inheritFrom.project,
+				acpTitle: opts.inheritFrom.acpTitle,
+				backend: this.backend,
+			});
+		}
 		if (this.backend === "acp" && this.state.sessionFile && !this.state.sessionName) {
 			const savedName = this.plugin.acpSessionTitle(this.state.sessionFile);
 			if (savedName) {
@@ -1477,13 +1497,13 @@ export class ChatSession {
 				this.state = { ...this.state, sessionName: savedName };
 			}
 		}
-		this.sessionFile = this.state.sessionFile ?? null;
+		this.sessionFile = nextSessionFile;
 		if (this.pendingLink && this.state.sessionFile) {
 			const note = this.pendingLink;
 			this.pendingLink = null;
 			this.linkToNote(note);
 		}
-		this.flushPendingBrief();
+		await this.flushPendingBrief();
 		if (this.state.sessionFile && this.state.sessionFile !== this.plugin.settings.lastSessionFile) {
 			this.plugin.settings.lastSessionFile = this.state.sessionFile;
 			await this.plugin.saveSettings();
@@ -1748,6 +1768,12 @@ export class ChatSession {
 		}
 		try {
 			await this.stop();
+			const prevSessionFile = this.heldSessionFile;
+			const prevProject = this.project;
+			const prevTitle =
+				this.backend === "acp"
+					? (this.state?.sessionName ?? (prevSessionFile ? this.plugin.acpSessionTitle(prevSessionFile) : undefined) ?? null)
+					: null;
 			if (this.client.capabilities.branching) {
 				const { entries, leafId } = await this.client.getEntries();
 				const entryId = entryIdOf(message, entries, leafId);
@@ -1763,7 +1789,9 @@ export class ChatSession {
 				new Notice(`${this.backendLabel} doesn't support editing this message.`);
 				return;
 			}
-			await this.syncSession();
+			await this.syncSession({
+				inheritFrom: { sessionFile: prevSessionFile, project: prevProject, acpTitle: prevTitle },
+			});
 			await this.client.prompt(rewordMessage(contentText(message.content), text), { images });
 		} catch (err) {
 			new Notice(`${this.backendLabel}: ${(err as Error).message}`);
@@ -1873,10 +1901,17 @@ export class ChatSession {
 			return null;
 		}
 		const original = this.heldSessionFile;
+		const prevProject = this.project;
 		try {
 			const { cancelled } = await this.client.cloneSession();
 			if (cancelled) return null;
 			const forked = (await this.client.getState()).sessionFile ?? null;
+			if (forked && forked !== original) {
+				await this.plugin.inheritSessionMetadata(original, forked, {
+					project: prevProject,
+					backend: this.backend,
+				});
+			}
 			await this.client.switchSession(original);
 			this.state = await this.client.getState();
 			this.host.sessionsChanged();
@@ -1966,10 +2001,12 @@ export class ChatSession {
 			new Notice(`${this.backendLabel} is still working in that session. Duplicate it once it has finished.`);
 			return;
 		}
+		const prevSessionFile = this.heldSessionFile;
+		const prevProject = this.project;
 		try {
 			const { cancelled } = await this.client.cloneSession();
 			if (cancelled) return;
-			await this.syncSession();
+			await this.syncSession({ inheritFrom: { sessionFile: prevSessionFile, project: prevProject } });
 			new Notice("Now in a copy of the session.");
 		} catch (err) {
 			new Notice(`${this.backendLabel}: ${(err as Error).message}`);

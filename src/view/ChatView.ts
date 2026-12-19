@@ -410,6 +410,15 @@ export class ChatView extends ItemView {
 		}
 	}
 
+	refreshProjectUi(): void {
+		if (!this.titleEl) return;
+		this.renderTitle();
+		this.active?.renderNoteChip();
+		this.switcher.update();
+		this.projectSwitcher.update();
+		if (this.drawer.isOpen) void this.drawer.refresh();
+	}
+
 	onProjectScopeChanged(): void {
 		if (!this.titleEl) return;
 		const scope = this.plugin.activeProject;
@@ -425,11 +434,7 @@ export class ChatView extends ItemView {
 			const fallback = this.tabs[0] ?? this.addTab({ sessionFile: null, project: scope }, false);
 			this.activate(fallback);
 		}
-		this.renderTitle();
-		this.active?.renderNoteChip();
-		this.switcher.update();
-		this.projectSwitcher.update();
-		if (this.drawer.isOpen) void this.drawer.refresh();
+		this.refreshProjectUi();
 	}
 
 	/** Unload every open tab belonging to `project` (disposing empty ones, sleeping saved ones). Returns false if user cancelled on a busy tab. */

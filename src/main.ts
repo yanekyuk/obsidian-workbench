@@ -15,7 +15,9 @@ import { StatusBar } from "./statusBar";
 import { linkedSession, resolveLinked, sessionDirs } from "./noteLink";
 import {
 	BRIEF_TYPE,
+	appendSessionToBrief,
 	buildContinuePrompt,
+	findBriefForSession,
 	isConversationBrief,
 	listConversationBriefs,
 	normalizeFolderPath,
@@ -30,11 +32,13 @@ import {
 	applyProjectCatalogPatch,
 	buildOrganizeProjectsPrompt,
 	canonicalProjectKey,
+	inheritSessionProjectEntry,
 	listProjectOptions,
 	normalizeProjectCatalog,
 	normalizeProjectKey,
 	projectDisplayName,
 	projectForNote,
+	renameProjectKeyInSettings,
 	resolveSessionProject,
 	sameProject,
 	type ProjectCatalogConfig,
@@ -115,6 +119,7 @@ export default class PiAgentPlugin extends Plugin {
 	} | null = null;
 	private idleReapTimer: number | null = null;
 	private reapingIdle = false;
+	private saveQueue: Promise<void> = Promise.resolve();
 
 	scheduleIdleReap(delayMs = 800): void {
 		if (!this.hasLocalFs) return;
@@ -421,6 +426,85 @@ export default class PiAgentPlugin extends Plugin {
 		this.invalidateProjectCaches({ projects: true });
 		await this.saveSettings();
 		for (const view of this.chatViews()) view.onProjectScopeChanged();
+	}
+
+	async inheritSessionMetadata(
+		fromSessionFile: string | null,
+		toSessionFile: string | null,
+		opts?: { project?: string | null; acpTitle?: string | null; backend?: AgentBackend },
+	): Promise<void> {
+		if (!toSessionFile || fromSessionFile === toSessionFile) return;
+		const toRef = normalizeSessionRef(toSessionFile);
+		if (!toRef) return;
+
+		let settingsDirty = false;
+		let projectChanged = false;
+
+		const sourceProject = opts?.project ?? (fromSessionFile ? this.projectOfSession(fromSessionFile) : null);
+		const inherited = inheritSessionProjectEntry(this.settings.sessionProjects, fromSessionFile, toSessionFile, {
+			fallbackProject: sourceProject,
+			catalog: this.projectCatalog,
+		});
+		if (inherited.changed) {
+			settingsDirty = true;
+			projectChanged = true;
+		}
+
+		if (toSessionFile.startsWith("acp:")) {
+			const toId = toSessionFile.slice(4);
+			const sourceTitle = (opts?.acpTitle ?? (fromSessionFile ? this.acpSessionTitle(fromSessionFile) : undefined) ?? "").trim();
+			if (toId && sourceTitle && !this.settings.acpSessionTitles[toId]) {
+				this.settings.acpSessionTitles[toId] = sourceTitle;
+				settingsDirty = true;
+			}
+		}
+
+		if (fromSessionFile) {
+			const prevHidden = this.hiddenTodosFor(fromSessionFile);
+			if (prevHidden.length && !this.settings.hiddenTodos[toSessionFile]?.length) {
+				const { [toSessionFile]: _previous, ...rest } = this.settings.hiddenTodos;
+				const kept = Object.entries(rest).slice(-(MAX_SESSIONS_WITH_HIDDEN_TODOS - 1));
+				this.settings.hiddenTodos = Object.fromEntries([...kept, [toSessionFile, [...prevHidden]]]);
+				settingsDirty = true;
+			}
+		}
+
+		if (settingsDirty) {
+			if (projectChanged) this.invalidateProjectCaches({ projects: true });
+			await this.saveSettings();
+			if (projectChanged) {
+				for (const view of this.chatViews()) view.refreshProjectUi();
+			}
+		}
+
+		if (fromSessionFile) {
+			const brief = findBriefForSession(this.app, this.conversationsFolder, fromSessionFile);
+			if (brief && !brief.sessions.includes(toRef)) {
+				const backend: AgentBackend = opts?.backend ?? (toSessionFile.startsWith("acp:") ? "acp" : "pi");
+				await appendSessionToBrief(this.app, brief.file, toSessionFile, backend).catch(() => {});
+			}
+		}
+	}
+
+	private async migrateRenamedProjectNote(oldPath: string, newPath: string): Promise<void> {
+		const res = renameProjectKeyInSettings(
+			{
+				activeProject: this.settings.activeProject,
+				sessionProjects: this.settings.sessionProjects,
+				projectCatalog: this.projectCatalog,
+			},
+			oldPath,
+			newPath,
+		);
+		if (!res.changed) return;
+		this.settings.activeProject = res.activeProject;
+		this.settings.sessionProjects = res.sessionProjects;
+		this.settings.projectCatalog = res.projectCatalog;
+		this.catalogCacheRaw = null;
+		this.catalogCacheNorm = null;
+		this.invalidateProjectCaches({ projects: true });
+		await this.saveSettings();
+		for (const view of this.chatViews()) view.refreshProjectUi();
 	}
 
 	listProjects(): ProjectOption[] {
@@ -1029,17 +1113,29 @@ export default class PiAgentPlugin extends Plugin {
 			}),
 		);
 		this.registerEvent(
+			this.app.metadataCache.on("resolved", () => {
+				this.invalidateProjectCaches({ briefs: true, projects: true });
+				for (const view of this.chatViews()) view.refreshProjectUi();
+			}),
+		);
+		this.registerEvent(
 			this.app.vault.on("rename", (file, oldPath) => {
 				const briefHit = affectsBriefs(file.path) || affectsBriefs(oldPath);
 				const projHit = affectsProjects(file.path, briefHit) || affectsProjects(oldPath, briefHit);
 				if (briefHit || projHit) this.invalidateProjectCaches({ briefs: briefHit, projects: projHit });
+				if (file instanceof TFile && file.extension === "md") {
+					void this.migrateRenamedProjectNote(oldPath, file.path);
+				}
 			}),
 		);
 	}
 
 	async saveSettings(): Promise<void> {
 		this.projectsCache = null;
-		await this.saveData(this.settings);
+		const run = () => this.saveData(this.settings);
+		const next = this.saveQueue.then(run, run);
+		this.saveQueue = next;
+		await next;
 	}
 
 	recordFriction(entry: FrictionEntry): void {
