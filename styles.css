@@ -1611,6 +1611,59 @@ textarea.pi-input:active {
 	border-color: var(--interactive-accent);
 	color: var(--text-normal);
 }
+.pi-sessions-scope {
+	display: flex;
+	align-items: center;
+	gap: var(--size-2-2);
+	padding: var(--size-2-3) var(--size-4-3) 0;
+	min-width: 0;
+}
+.pi-scope-chip {
+	display: inline-flex;
+	align-items: center;
+	gap: var(--size-2-1);
+	max-width: 100%;
+	min-width: 0;
+	height: auto;
+	padding: 2px var(--size-2-3);
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--radius-s);
+	background: var(--background-secondary);
+	color: var(--text-muted);
+	font-size: var(--font-ui-smaller);
+	font-weight: var(--font-medium);
+	cursor: pointer;
+	box-shadow: none;
+}
+.pi-scope-chip:hover {
+	background: var(--background-modifier-hover);
+	color: var(--text-normal);
+}
+.pi-scope-chip.is-scoped {
+	border-color: color-mix(in srgb, var(--interactive-accent) 45%, transparent);
+	background: color-mix(in srgb, var(--interactive-accent) 12%, transparent);
+	color: var(--text-normal);
+}
+.pi-scope-chip-label {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.pi-scope-clear {
+	flex: none;
+	padding: 2px;
+}
+.pi-sessions-scope-footer {
+	display: flex;
+	justify-content: center;
+	padding: var(--size-4-3) var(--size-4-2);
+}
+.pi-brief-empty-actions {
+	display: flex;
+	flex-wrap: wrap;
+	justify-content: center;
+	gap: var(--size-2-2);
+}
 .pi-sessions-filters {
 	display: flex;
 	flex-wrap: wrap;
@@ -1847,17 +1900,100 @@ textarea.pi-input:active {
 }
 .pi-toolbar-title {
 	min-width: 0;
+	flex: 1 1 auto;
 	display: flex;
 	align-items: center;
 	gap: var(--size-2-2);
 	margin-right: auto;
 	padding: var(--size-2-1) var(--size-2-3);
-	margin-left: calc(-1 * var(--size-2-3));
+	margin-left: calc(-1 * var(--size-2-2));
 	border-radius: var(--radius-s);
 	font-size: var(--font-ui-small);
 	font-weight: var(--font-medium);
 	color: var(--text-muted);
 	cursor: pointer;
+}
+.pi-toolbar-project {
+	flex: 0 1 auto;
+	display: inline-flex;
+	align-items: center;
+	gap: var(--size-2-1);
+	max-width: 132px;
+	min-width: 0;
+	height: auto;
+	padding: 2px var(--size-2-2);
+	border-radius: var(--radius-s);
+	font-size: var(--font-ui-smaller);
+	font-weight: var(--font-medium);
+	color: var(--text-muted);
+}
+.pi-toolbar-project.is-empty {
+	flex: none;
+	padding: var(--size-2-1);
+	opacity: 0.7;
+}
+.pi-toolbar-project.is-empty:hover {
+	opacity: 1;
+}
+.pi-toolbar-project.is-scoped {
+	border: 1px solid color-mix(in srgb, var(--interactive-accent) 45%, transparent);
+	background: color-mix(in srgb, var(--interactive-accent) 14%, transparent);
+	color: var(--text-normal);
+}
+.pi-toolbar-project.is-tab-only {
+	border: 1px solid var(--background-modifier-border);
+	background: var(--background-secondary);
+	color: var(--text-muted);
+}
+.pi-toolbar-project-name {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.pi-toolbar-sep {
+	flex: none;
+	font-size: var(--font-ui-smaller);
+	color: var(--text-faint);
+	user-select: none;
+}
+.pi-project-badge {
+	flex: 0 1 auto;
+	max-width: 110px;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	padding: 1px var(--size-2-2);
+	border-radius: var(--radius-s);
+	border: 1px solid var(--background-modifier-border);
+	background: var(--background-secondary);
+	font-size: var(--font-ui-smaller);
+	color: var(--text-muted);
+}
+.pi-switcher-section {
+	padding: var(--size-2-2) var(--size-4-2) var(--size-2-1);
+	font-size: 10px;
+	font-weight: var(--font-semibold);
+	text-transform: uppercase;
+	letter-spacing: 0.05em;
+	color: var(--text-faint);
+}
+.pi-switcher-empty {
+	padding: var(--size-2-2) var(--size-4-3) var(--size-2-3);
+	font-size: var(--font-ui-smaller);
+	color: var(--text-faint);
+}
+.pi-switcher-row.is-other-project {
+	opacity: 0.72;
+}
+.pi-note-chip.is-guarded {
+	border-style: dashed;
+}
+.pi-note-chip-guard {
+	margin-left: var(--size-2-1);
+	font-size: 10px;
+	text-transform: uppercase;
+	letter-spacing: 0.03em;
+	color: var(--text-faint);
 }
 .pi-toolbar-title:hover,
 .pi-toolbar-title.is-active,

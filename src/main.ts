@@ -18,10 +18,20 @@ import {
 	isConversationBrief,
 	listConversationBriefs,
 	normalizeFolderPath,
+	normalizeSessionRef,
 	readConversationBrief,
 	stripFrontmatter,
 } from "./conversationBriefs";
-import { pickOne } from "./view/modals";
+import {
+	listProjectOptions,
+	normalizeProjectKey,
+	projectDisplayName,
+	projectForNote,
+	resolveSessionProject,
+	sameProject,
+	type ProjectOption,
+} from "./projectScope";
+import { pickOne, pickProject } from "./view/modals";
 import { resolveEnv } from "./env";
 import { unusableMcpServers } from "./mcp";
 import { modelsFlagPatterns, readEnabledModels } from "./models";
@@ -88,6 +98,78 @@ export default class PiAgentPlugin extends Plugin {
 		return normalizeFolderPath(this.settings.conversationsFolder);
 	}
 
+	get activeProject(): string | null {
+		return normalizeProjectKey(this.settings.activeProject);
+	}
+
+	async setActiveProject(project: string | null): Promise<void> {
+		const norm = normalizeProjectKey(project);
+		if (sameProject(this.settings.activeProject, norm) && Boolean(this.settings.activeProject) === Boolean(norm)) return;
+		this.settings.activeProject = norm;
+		await this.saveSettings();
+		for (const view of this.chatViews()) view.onProjectScopeChanged();
+	}
+
+	projectOfSession(sessionFile: string | null): string | null {
+		return resolveSessionProject(this.app, sessionFile, this.settings.sessionProjects, this.conversationsFolder);
+	}
+
+	async setSessionProject(sessionFile: string | null, project: string | null): Promise<void> {
+		if (!sessionFile) return;
+		const ref = normalizeSessionRef(sessionFile);
+		if (!ref) return;
+		const norm = normalizeProjectKey(project);
+		if (norm) this.settings.sessionProjects[ref] = norm;
+		else delete this.settings.sessionProjects[ref];
+		await this.saveSettings();
+		for (const view of this.chatViews()) view.onProjectScopeChanged();
+	}
+
+	listProjects(): ProjectOption[] {
+		const options = listProjectOptions(this.app, {
+			conversationsFolder: this.conversationsFolder,
+			sessionProjects: this.settings.sessionProjects,
+			activeProject: this.activeProject,
+		});
+		// Bump the currently open note's project to the top for quick one-click scoping.
+		const activeNoteProj = projectForNote(this.app, this.app.workspace.getActiveFile());
+		if (activeNoteProj) {
+			const idx = options.findIndex((o) => sameProject(o.key, activeNoteProj));
+			if (idx > 0) {
+				const [item] = options.splice(idx, 1);
+				options.unshift(item);
+			}
+		}
+		return options;
+	}
+
+	async pickWorkspaceProject(): Promise<void> {
+		const picked = await pickProject(this.app, {
+			options: this.listProjects(),
+			current: this.activeProject,
+			clearLabel: "All projects",
+			clearNote: "unscoped",
+			placeholder: "Switch Agent Workbench project scope…",
+		});
+		if (picked.cancelled) return;
+		await this.setActiveProject(picked.project);
+		new Notice(
+			picked.project
+				? `Scoped workbench to ${projectDisplayName(picked.project)}.`
+				: "Project scope cleared (showing all projects).",
+		);
+	}
+
+	async pickProjectForSession(current: string | null, placeholder = "Assign project to conversation…"): Promise<{ cancelled: true } | { cancelled: false; project: string | null }> {
+		return pickProject(this.app, {
+			options: this.listProjects(),
+			current,
+			clearLabel: "No project",
+			clearNote: "unassigned",
+			placeholder,
+		});
+	}
+
 	async onload(): Promise<void> {
 		const loaded = ((await this.loadData()) ?? {}) as Record<string, unknown>;
 		const currentSettings = Object.fromEntries(Object.keys(DEFAULT_SETTINGS).filter((key) => key in loaded).map((key) => [key, loaded[key]])) as Partial<PiAgentSettings>;
@@ -96,6 +178,10 @@ export default class PiAgentPlugin extends Plugin {
 			...currentSettings,
 			inherit: { ...DEFAULT_INHERITANCE, ...currentSettings.inherit },
 			frictionLog: Array.isArray(currentSettings.frictionLog) ? currentSettings.frictionLog : [],
+			sessionProjects:
+				currentSettings.sessionProjects && typeof currentSettings.sessionProjects === "object"
+					? { ...currentSettings.sessionProjects }
+					: {},
 		};
 		addIcon("pi", PI_ICON);
 		if (this.hasLocalFs) {
@@ -153,9 +239,39 @@ export default class PiAgentPlugin extends Plugin {
 					menu.addItem((i) => i.setTitle("Continue brief in Pi").setIcon("terminal").onClick(() => void this.continueFromBrief(file, "pi")));
 					menu.addSeparator();
 				}
+				const proj = projectForNote(this.app, file);
+				if (proj) {
+					menu.addItem((i) =>
+						i
+							.setTitle(`Scope workbench to "${projectDisplayName(proj)}"`)
+							.setIcon("folder")
+							.onClick(async () => {
+								await this.activateView();
+								await this.setActiveProject(proj);
+							}),
+					);
+				}
 				menu.addItem((i) => i.setTitle("Open chat for this note").setIcon("pi").onClick(() => void this.openForNote(file)));
 			}),
 		);
+		this.addCommand({
+			id: "switch-project",
+			name: "Switch active project scope",
+			callback: async () => {
+				await this.activateView();
+				await this.pickWorkspaceProject();
+			},
+		});
+		this.addCommand({
+			id: "clear-project",
+			name: "Clear project scope (show all)",
+			callback: () => void this.setActiveProject(null),
+		});
+		this.addCommand({
+			id: "set-session-project",
+			name: "Set project for current tab",
+			callback: async () => (await this.activateView())?.setCurrentTabProject(),
+		});
 		this.addCommand({ id: "save-brief", name: "Save conversation brief", callback: async () => (await this.activateView())?.saveBriefCurrentTab() });
 		this.addCommand({ id: "browse-briefs", name: "Browse conversation briefs", callback: async () => (await this.activateView())?.openBriefsDrawer() });
 		this.addCommand({
@@ -624,11 +740,18 @@ export default class PiAgentPlugin extends Plugin {
 	async openForNote(file: TFile): Promise<void> {
 		const view = await this.activateView();
 		if (!view) return;
+		const noteProj = projectForNote(this.app, file);
+		if (noteProj && this.activeProject && !sameProject(this.activeProject, noteProj)) {
+			await this.setActiveProject(noteProj);
+		}
 		const linked = linkedSession(this.app, file);
 		const path = linked ? await this.resolveLinkedSession(linked).catch(() => null) : null;
-		if (path) return view.openSession(path);
+		if (path) {
+			if (noteProj && !this.projectOfSession(path)) await this.setSessionProject(path, noteProj);
+			return view.openSession(path);
+		}
 		if (linked) new Notice("The session linked to this note isn't on this machine, so a new one starts.");
-		view.newTab();
+		view.newTab(undefined, noteProj ?? this.activeProject);
 		view.current().linkToNote(file);
 	}
 
@@ -636,6 +759,10 @@ export default class PiAgentPlugin extends Plugin {
 		const view = await this.activateView();
 		if (!view) return;
 		const brief = readConversationBrief(this.app, file);
+		const briefProj = normalizeProjectKey(brief.project);
+		if (briefProj && this.activeProject && !sameProject(this.activeProject, briefProj)) {
+			await this.setActiveProject(briefProj);
+		}
 		const raw = await this.app.vault.read(file);
 		const body = stripFrontmatter(raw);
 		const prompt = buildContinuePrompt({
@@ -646,7 +773,12 @@ export default class PiAgentPlugin extends Plugin {
 			tags: brief.tags,
 			body,
 		});
-		await view.openFreshTabWithPrompt(prompt, { backend, autoSend: false, briefFile: file });
+		await view.openFreshTabWithPrompt(prompt, {
+			backend,
+			autoSend: false,
+			briefFile: file,
+			project: briefProj ?? this.activeProject,
+		});
 		new Notice(`Brief loaded in a fresh ${backend === "acp" ? "Agy" : "Pi"} tab. Add your focus and press Enter.`);
 	}
 

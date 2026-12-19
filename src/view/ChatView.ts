@@ -1,6 +1,7 @@
 import { ItemView, Menu, Notice, TFile, setIcon, type ViewStateResult, type WorkspaceLeaf } from "obsidian";
 import type PiAgentPlugin from "../main";
 import { listConversationBriefs, updateBriefStatus, type BriefStatus, type ConversationBrief } from "../conversationBriefs";
+import { projectDisplayName, projectForNote, resolveProjectFile, sameProject } from "../projectScope";
 import { backendLabel, type AgentBackend } from "../rpc/AgentClient";
 import type { SessionSummary } from "../sessions";
 import { ChatSession, type SessionHost } from "./ChatSession";
@@ -22,6 +23,8 @@ export class ChatView extends ItemView {
 	private sessionHost: SessionHost;
 
 	private tabsEl!: HTMLElement;
+	private projectEl!: HTMLElement;
+	private projectSepEl!: HTMLElement;
 	private titleEl!: HTMLElement;
 	private backendEl!: HTMLElement;
 	private nameEl!: HTMLElement;
@@ -95,8 +98,18 @@ export class ChatView extends ItemView {
 
 	async onOpen(): Promise<void> {
 		this.buildDom();
-		this.registerEvent(this.app.workspace.on("active-leaf-change", () => this.active?.renderNoteChip()));
-		this.registerEvent(this.app.workspace.on("file-open", () => this.active?.renderNoteChip()));
+		this.registerEvent(
+			this.app.workspace.on("active-leaf-change", () => {
+				this.active?.renderNoteChip();
+				if (this.drawer.isOpen) void this.drawer.refresh();
+			}),
+		);
+		this.registerEvent(
+			this.app.workspace.on("file-open", () => {
+				this.active?.renderNoteChip();
+				if (this.drawer.isOpen) void this.drawer.refresh();
+			}),
+		);
 		this.watchStatusBar();
 		// Obsidian applies the saved view state right after onOpen resolves; open the tabs once it has.
 		window.setTimeout(() => this.init());
@@ -140,6 +153,20 @@ export class ChatView extends ItemView {
 		menu.addItem((i) => i.setTitle("New Agy tab").setIcon("sparkles").onClick(() => this.newTab("acp")));
 		if (this.tabs.length > 1) menu.addItem((i) => i.setTitle("Close tab").setIcon("x").onClick(() => void this.closeTab(tab)));
 		menu.addSeparator();
+		const activeScope = this.plugin.activeProject;
+		menu.addItem((i) =>
+			i
+				.setTitle(activeScope ? `Project scope: ${projectDisplayName(activeScope)}…` : "Switch project scope…")
+				.setIcon("folder")
+				.onClick(() => void this.plugin.pickWorkspaceProject()),
+		);
+		menu.addItem((i) =>
+			i
+				.setTitle(tab.project ? `Tab project: ${projectDisplayName(tab.project)}…` : "Set project for this tab…")
+				.setIcon("tag")
+				.onClick(() => void tab.pickProject()),
+		);
+		menu.addSeparator();
 		menu.addItem((i) => i.setTitle("Rename session…").setIcon("pencil").onClick(() => void tab.renameCurrent()));
 		menu.addItem((i) => i.setTitle("Save conversation brief…").setIcon("bookmark-plus").onClick(() => void tab.saveBrief()));
 		menu.addItem((i) => i.setTitle("Fork to new tab").setIcon("git-fork").onClick(() => void this.forkCurrentTab()));
@@ -180,6 +207,12 @@ export class ChatView extends ItemView {
 		// Obsidian hides a view's own header (and its addAction buttons) while the view is
 		// docked in a sidebar, so the controls live inside the panel, styled like the file explorer's.
 		const toolbar = root.createDiv({ cls: "pi-toolbar" });
+		this.projectEl = toolbar.createEl("button", {
+			cls: "pi-toolbar-project clickable-icon",
+			attr: { type: "button", "aria-label": "Project scope" },
+		});
+		this.projectEl.addEventListener("click", (evt) => this.onProjectPillClick(evt));
+		this.projectSepEl = toolbar.createSpan({ cls: "pi-toolbar-sep", text: "→" });
 		this.titleEl = toolbar.createDiv({ cls: "pi-toolbar-title", attr: { "aria-label": "Open tabs", role: "button", tabindex: "0" } });
 		this.backendEl = this.titleEl.createSpan({ cls: "pi-backend-badge" });
 		this.nameEl = this.titleEl.createSpan({ cls: "pi-toolbar-name" });
@@ -213,6 +246,7 @@ export class ChatView extends ItemView {
 		this.switcher = new TabSwitcher(toolbar, this.titleEl, {
 			tabs: () => this.tabs,
 			active: () => this.active,
+			activeProject: () => this.plugin.activeProject,
 			select: (tab) => this.activate(tab),
 			close: (tab) => void this.closeTab(tab),
 			reload: (tab) => void (tab === this.active ? this.reload() : tab.reload()),
@@ -224,6 +258,12 @@ export class ChatView extends ItemView {
 			loadSessions: () => this.plugin.loadSessionList(),
 			loadBriefs: () => listConversationBriefs(this.app, this.plugin.conversationsFolder),
 			conversationsFolder: () => this.plugin.conversationsFolder,
+			activeProject: () => this.plugin.activeProject,
+			activeNoteProject: () => projectForNote(this.app, this.app.workspace.getActiveFile()),
+			projectOfSession: (path) => this.plugin.projectOfSession(path),
+			setActiveProject: (project) => void this.plugin.setActiveProject(project),
+			pickWorkspaceProject: () => void this.plugin.pickWorkspaceProject(),
+			setSessionProject: (session) => void this.setSessionProject(session),
 			currentSessionFile: () => this.active?.heldSessionFile ?? null,
 			sessionsOpenElsewhere: () => new Set(this.plugin.heldSessionFiles(this.active)),
 			openSession: (session) => void this.openSession(session.path),
@@ -248,7 +288,72 @@ export class ChatView extends ItemView {
 		this.tabsEl = root.createDiv({ cls: "pi-tabs" });
 	}
 
+	private onProjectPillClick(evt: MouseEvent): void {
+		const workspaceProj = this.plugin.activeProject;
+		const tabProj = this.active?.project ?? null;
+		const shownProj = workspaceProj ?? tabProj;
+		if (!shownProj) {
+			void this.plugin.pickWorkspaceProject();
+			return;
+		}
+		const menu = new Menu();
+		menu.addItem((i) =>
+			i.setTitle("Switch project scope…").setIcon("folder").onClick(() => void this.plugin.pickWorkspaceProject()),
+		);
+		if (!workspaceProj && tabProj) {
+			menu.addItem((i) =>
+				i
+					.setTitle(`Scope workbench to "${projectDisplayName(tabProj)}"`)
+					.setIcon("filter")
+					.onClick(() => void this.plugin.setActiveProject(tabProj)),
+			);
+		}
+		if (workspaceProj) {
+			menu.addItem((i) =>
+				i.setTitle("Show all projects (clear scope)").setIcon("x").onClick(() => void this.plugin.setActiveProject(null)),
+			);
+		}
+		const noteFile = resolveProjectFile(this.app, shownProj);
+		if (noteFile) {
+			menu.addItem((i) =>
+				i
+					.setTitle(`Open "${noteFile.basename}"`)
+					.setIcon("file-text")
+					.onClick(() => void this.app.workspace.getLeaf("tab").openFile(noteFile)),
+			);
+		}
+		menu.addSeparator();
+		menu.addItem((i) =>
+			i.setTitle("Set project for this tab…").setIcon("tag").onClick(() => void this.setCurrentTabProject()),
+		);
+		menu.showAtMouseEvent(evt);
+	}
+
 	private renderTitle(): void {
+		const workspaceProj = this.plugin.activeProject;
+		const tabProj = this.active?.project ?? null;
+		const shownProj = workspaceProj ?? tabProj;
+		this.projectEl.empty();
+		this.projectEl.toggleClass("is-scoped", Boolean(workspaceProj));
+		this.projectEl.toggleClass("is-tab-only", !workspaceProj && Boolean(tabProj));
+		this.projectEl.toggleClass("is-empty", !shownProj);
+		if (shownProj) {
+			const label = projectDisplayName(shownProj);
+			setIcon(this.projectEl.createSpan({ cls: "pi-icon" }), "folder");
+			this.projectEl.createSpan({ cls: "pi-toolbar-project-name", text: label });
+			this.projectEl.setAttr(
+				"aria-label",
+				workspaceProj
+					? `Active project scope: ${label} (unrelated open notes are not auto-shared). Click to change.`
+					: `Tab project: ${label}. Click to scope workbench or change.`,
+			);
+			this.projectSepEl.show();
+		} else {
+			setIcon(this.projectEl.createSpan({ cls: "pi-icon" }), "folder");
+			this.projectEl.setAttr("aria-label", "Scope workbench to a project…");
+			this.projectSepEl.hide();
+		}
+
 		const backend = this.active?.backend ?? this.plugin.settings.backend;
 		const label = backendLabel(backend);
 		this.backendEl.setText(label);
@@ -262,6 +367,19 @@ export class ChatView extends ItemView {
 			this.othersCountEl.setText(others.count > 1 ? String(others.count) : "");
 			this.othersEl.setAttr("aria-label", others.label);
 		}
+	}
+
+	onProjectScopeChanged(): void {
+		if (!this.titleEl) return;
+		const scope = this.plugin.activeProject;
+		if (scope && this.active && !sameProject(this.active.project, scope)) {
+			const matching = this.tabs.find((tab) => sameProject(tab.project, scope));
+			if (matching) this.activate(matching);
+		}
+		this.renderTitle();
+		this.active?.renderNoteChip();
+		this.switcher.update();
+		if (this.drawer.isOpen) void this.drawer.refresh();
 	}
 
 	// ---------------------------------------------------------------- tabs
@@ -290,7 +408,7 @@ export class ChatView extends ItemView {
 		return this.active as ChatSession;
 	}
 
-	private addTab(initial: { sessionFile: string | null; title?: string; backend?: AgentBackend }, activate = true): ChatSession {
+	private addTab(initial: { sessionFile: string | null; title?: string; backend?: AgentBackend; project?: string | null }, activate = true): ChatSession {
 		const tab = new ChatSession(this.tabsEl, this.sessionHost, initial);
 		this.tabs.push(tab);
 		if (activate) this.activate(tab);
@@ -337,13 +455,19 @@ export class ChatView extends ItemView {
 	}
 
 	// A new tab beside the ones that are open. An empty one with the same backend is reused.
-	newTab(backend?: AgentBackend): void {
+	newTab(backend?: AgentBackend, project?: string | null): void {
 		this.init();
 		const targetBackend = backend ?? this.plugin.settings.backend;
+		const targetProject = project !== undefined ? project : this.plugin.activeProject;
 		const empty =
 			(this.active?.isEmpty && this.active.backend === targetBackend ? this.active : null) ??
 			this.tabs.find((tab) => tab.isEmpty && tab.backend === targetBackend);
-		this.activate(empty ?? this.addTab({ sessionFile: null, backend: targetBackend }, false));
+		if (empty) {
+			if (targetProject !== undefined) void empty.setProject(targetProject);
+			this.activate(empty);
+			return;
+		}
+		this.activate(this.addTab({ sessionFile: null, backend: targetBackend, project: targetProject }, false));
 	}
 
 	// Closing stops that tab's pi. The conversation stays in the session history.
@@ -410,6 +534,19 @@ export class ChatView extends ItemView {
 	// Writing the entry into the file by hand could collide with a pi that has it open.
 	private async renameSession(session: SessionSummary): Promise<void> {
 		await (await this.opened(session.path))?.renameCurrent();
+	}
+
+	private async setSessionProject(session: SessionSummary): Promise<void> {
+		const current = this.plugin.projectOfSession(session.path);
+		const picked = await this.plugin.pickProjectForSession(current, `Assign project for "${session.title}"…`);
+		if (picked.cancelled) return;
+		await this.plugin.setSessionProject(session.path, picked.project);
+		new Notice(picked.project ? `Assigned to ${projectDisplayName(picked.project)}.` : "Cleared project assignment.");
+	}
+
+	async setCurrentTabProject(): Promise<void> {
+		this.init();
+		await this.current().pickProject();
 	}
 
 	private async saveBriefForSession(session: SessionSummary): Promise<void> {
@@ -501,11 +638,14 @@ export class ChatView extends ItemView {
 		if (forked) await this.openSession(forked);
 	}
 
-	async openFreshTabWithPrompt(prompt: string, opts?: { backend?: AgentBackend; autoSend?: boolean; briefFile?: TFile }): Promise<void> {
+	async openFreshTabWithPrompt(
+		prompt: string,
+		opts?: { backend?: AgentBackend; autoSend?: boolean; briefFile?: TFile; project?: string | null },
+	): Promise<void> {
 		this.init();
 		this.drawer.close();
 		const targetBackend = opts?.backend ?? this.active?.backend ?? this.plugin.settings.backend;
-		this.newTab(targetBackend);
+		this.newTab(targetBackend, opts?.project);
 		const tab = this.current();
 		if (opts?.briefFile) tab.attachToBrief(opts.briefFile);
 		tab.insertText(prompt);

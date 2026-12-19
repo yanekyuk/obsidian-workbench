@@ -1,5 +1,6 @@
 import { App, FuzzySuggestModal, Modal, Notice, type FuzzyMatch } from "obsidian";
 import type { ScopedModel, ScopedModels } from "../models";
+import { normalizeProjectKey, projectDisplayName, sameProject, type ProjectOption } from "../projectScope";
 import type { Model, ThinkingLevel } from "../rpc/types";
 
 type ModelChoice = ScopedModel | { model?: undefined; unavailable: string };
@@ -164,4 +165,110 @@ export function confirmAction(app: App, title: string, message: string, cta: str
 		modal.onClose = () => resolve(confirmed);
 		modal.open();
 	});
+}
+
+type ProjectChoice =
+	| { kind: "clear"; label: string; note: string }
+	| { kind: "option"; option: ProjectOption }
+	| { kind: "custom" };
+
+class ProjectPickerModal extends FuzzySuggestModal<ProjectChoice> {
+	private choices: ProjectChoice[];
+
+	constructor(
+		app: App,
+		private current: string | null,
+		options: ProjectOption[],
+		clearLabel: string,
+		clearNote: string,
+		placeholder: string,
+		private done: (choice: ProjectChoice | null) => void,
+	) {
+		super(app);
+		this.setPlaceholder(placeholder);
+		this.choices = [
+			{ kind: "clear", label: clearLabel, note: clearNote },
+			...options.map((option): ProjectChoice => ({ kind: "option", option })),
+			{ kind: "custom" },
+		];
+	}
+
+	getItems(): ProjectChoice[] {
+		return this.choices;
+	}
+
+	getItemText(choice: ProjectChoice): string {
+		if (choice.kind === "clear") return choice.label;
+		if (choice.kind === "custom") return "Custom project name…";
+		return choice.option.notePath ? `${choice.option.label} ${choice.option.notePath}` : choice.option.label;
+	}
+
+	renderSuggestion(match: FuzzyMatch<ProjectChoice>, el: HTMLElement): void {
+		const choice = match.item;
+		if (choice.kind === "clear") {
+			el.createDiv({ text: choice.label });
+			const notes: string[] = [];
+			if (!this.current) notes.push("current");
+			if (choice.note) notes.push(choice.note);
+			if (notes.length) el.createSpan({ cls: "pi-model-note", text: notes.join(" · ") });
+			return;
+		}
+		if (choice.kind === "custom") {
+			el.createDiv({ text: "Custom project name…" });
+			el.createSpan({ cls: "pi-model-note", text: "type any name" });
+			return;
+		}
+		el.createDiv({ text: choice.option.label });
+		const meta: string[] = [];
+		if (sameProject(choice.option.key, this.current)) meta.push("current");
+		if (choice.option.count > 0) meta.push(`${choice.option.count}`);
+		if (choice.option.notePath) {
+			const folder = choice.option.notePath.split("/")[0];
+			if (folder && folder !== choice.option.notePath) meta.push(folder);
+		}
+		if (meta.length) el.createSpan({ cls: "pi-model-note", text: meta.join(" · ") });
+	}
+
+	onChooseItem(choice: ProjectChoice): void {
+		this.done(choice);
+	}
+
+	onClose(): void {
+		window.setTimeout(() => this.done(null));
+	}
+}
+
+export async function pickProject(
+	app: App,
+	opts: {
+		options: ProjectOption[];
+		current: string | null;
+		clearLabel: string;
+		clearNote?: string;
+		placeholder: string;
+	},
+): Promise<{ cancelled: true } | { cancelled: false; project: string | null }> {
+	const choice = await new Promise<ProjectChoice | null>((resolve) => {
+		let settled = false;
+		const modal = new ProjectPickerModal(
+			app,
+			opts.current,
+			opts.options,
+			opts.clearLabel,
+			opts.clearNote ?? "",
+			opts.placeholder,
+			(picked) => {
+				if (settled) return;
+				settled = true;
+				resolve(picked);
+			},
+		);
+		modal.open();
+	});
+	if (!choice) return { cancelled: true };
+	if (choice.kind === "clear") return { cancelled: false, project: null };
+	if (choice.kind === "option") return { cancelled: false, project: choice.option.key };
+	const custom = await promptText(app, "Custom project name", opts.current ? projectDisplayName(opts.current) : "", "Set project");
+	if (custom === null) return { cancelled: true };
+	return { cancelled: false, project: normalizeProjectKey(custom) };
 }

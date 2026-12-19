@@ -5,7 +5,7 @@ import { BROWSER_CHANNEL } from "../browser";
 import { OBSIDIAN_CHANNEL } from "../obsidianControl";
 import type PiAgentPlugin from "../main";
 import { hasLegacyMcpCommand, probeMcp, vaultMcpServers } from "../mcp";
-import { readActiveContext, rewordMessage, splitContext, withContext } from "../prompt";
+import { readActiveContext, rewordMessage, splitContext, withContext, type PromptContext } from "../prompt";
 import { findRequired, manualInstallCommands, OBSIDIAN_SKILLS, SKILLS_PACKAGE } from "../requirements";
 import { AcpClient } from "../rpc/AcpClient";
 import { backendLabel, type AgentBackend, type AgentClient } from "../rpc/AgentClient";
@@ -33,6 +33,7 @@ import {
 	inferBriefDraft,
 	updateConversationBriefMeta,
 } from "../conversationBriefs";
+import { isNoteInProjectScope, normalizeProjectKey, projectDisplayName } from "../projectScope";
 import { promptConversationBrief } from "./BriefModal";
 import { EDITING_TOOLS, type FileSnapshot } from "./revert";
 import { activeBranchesOf, activePathOf, branchTurnsOf, cleanBranchSummary, editInPlace, entryIdOf, TREE_COMMAND, type ActiveBranch } from "./editMessage";
@@ -58,6 +59,7 @@ const PANEL_COMMANDS: SlashCommand[] = [
 	{ name: "reload", description: "Reload extensions, skills, prompt templates, context files and settings. The conversation stays.", source: "panel" },
 	{ name: "handoff", description: "Create a structured clean-context handoff contract in a fresh tab.", source: "panel" },
 	{ name: "brief", description: "Save or update a portable Agy/Pi conversation brief note in the Conversations folder.", source: "panel" },
+	{ name: "project", description: "Assign or switch this conversation's project scope. Optional: project name or 'clear'.", source: "panel" },
 	{ name: "evaluate", description: "Open a blind evaluator in a fresh tab (cross-backend) to audit recent changes.", source: "panel" },
 	{ name: "retro", description: "Inspect recorded friction events and propose permanent mechanical harness fixes.", source: "panel" },
 ];
@@ -139,6 +141,8 @@ export class ChatSession {
 	private stickToBottom = true;
 	private scrollTop = 0;
 	private shareNote: boolean;
+	private noteOverridePath: string | null = null;
+	private noteOverrideValue: boolean | null = null;
 
 	// The session this tab should hold. Comes from the saved workspace layout before
 	// pi starts, and tracks pi's actual session file afterwards.
@@ -149,6 +153,8 @@ export class ChatSession {
 	private pendingLink: TFile | null = null;
 	// A conversation brief waiting to record this tab's session ID once assigned.
 	private pendingBrief: TFile | null = null;
+	// A project waiting to be saved once this tab gets a session file/ID.
+	private pendingProject: string | null = null;
 
 	private live: LiveAssistant | null = null;
 	private toolCards = new Map<string, ToolCard>();
@@ -215,12 +221,13 @@ export class ChatSession {
 	constructor(
 		parent: HTMLElement,
 		private host: SessionHost,
-		initial: { sessionFile: string | null; title?: string; backend?: AgentBackend },
+		initial: { sessionFile: string | null; title?: string; backend?: AgentBackend; project?: string | null },
 	) {
 		this.backend = initial.backend ?? (initial.sessionFile?.startsWith("acp:") ? "acp" : host.plugin.settings.backend);
 		this.client = this.backend === "acp" && !host.plugin.isRemote ? new AcpClient() : new PiRpcClient(this.backend);
 		this.sessionFile = initial.sessionFile;
 		this.savedTitle = initial.title ?? "";
+		this.pendingProject = normalizeProjectKey(initial.project);
 		this.shareNote = host.plugin.settings.includeActiveNote;
 		this.el = parent.createDiv({ cls: "pi-tab" });
 		this.el.hide();
@@ -263,6 +270,28 @@ export class ChatSession {
 
 	get backendLabel(): string {
 		return backendLabel(this.backend);
+	}
+
+	get project(): string | null {
+		return this.plugin.projectOfSession(this.heldSessionFile) ?? this.pendingProject;
+	}
+
+	async setProject(project: string | null): Promise<void> {
+		const norm = normalizeProjectKey(project);
+		this.pendingProject = norm;
+		if (this.heldSessionFile) {
+			await this.plugin.setSessionProject(this.heldSessionFile, norm);
+		} else {
+			this.host.changed(this);
+		}
+		this.renderNoteChip();
+	}
+
+	async pickProject(): Promise<void> {
+		const picked = await this.plugin.pickProjectForSession(this.project, `Assign project for "${this.title}"…`);
+		if (picked.cancelled) return;
+		await this.setProject(picked.project);
+		new Notice(picked.project ? `Assigned tab to ${projectDisplayName(picked.project)}.` : "Cleared project on this tab.");
 	}
 
 	get heldSessionFile(): string | null {
@@ -439,7 +468,17 @@ export class ChatSession {
 		const composer = dock.createDiv({ cls: "pi-composer" });
 		this.noteChipEl = composer.createDiv({ cls: "pi-note-chip" });
 		this.noteChipEl.addEventListener("click", () => {
-			this.shareNote = !this.shareNote;
+			const file = this.app.workspace.getActiveFile();
+			if (!file) return;
+			const state = this.shouldShareActiveNote(file);
+			if (state.guarded) {
+				this.noteOverridePath = file.path;
+				this.noteOverrideValue = true;
+			} else if (this.noteOverridePath === file.path && this.noteOverrideValue !== null) {
+				this.noteOverrideValue = !this.noteOverrideValue;
+			} else {
+				this.shareNote = !this.shareNote;
+			}
 			this.renderNoteChip();
 		});
 
@@ -531,15 +570,52 @@ export class ChatSession {
 		});
 	}
 
+	private effectiveProjectScope(): string | null {
+		return this.project ?? this.plugin.activeProject;
+	}
+
+	private shouldShareActiveNote(file: TFile | null): { shared: boolean; guarded: boolean } {
+		if (!file) return { shared: false, guarded: false };
+		if (this.noteOverridePath === file.path && this.noteOverrideValue !== null) {
+			return { shared: this.noteOverrideValue, guarded: false };
+		}
+		if (!this.shareNote) return { shared: false, guarded: false };
+		const scope = this.effectiveProjectScope();
+		if (scope && !isNoteInProjectScope(this.app, file, scope)) {
+			return { shared: false, guarded: true };
+		}
+		return { shared: true, guarded: false };
+	}
+
+	private buildPromptContext(): PromptContext | null {
+		const file = this.app.workspace.getActiveFile();
+		const { shared } = this.shouldShareActiveNote(file);
+		const note = shared ? readActiveContext(this.app) : null;
+		const project = this.effectiveProjectScope();
+		if (!project && !note) return null;
+		return { project, note };
+	}
+
 	renderNoteChip(): void {
 		const file = this.app.workspace.getActiveFile();
 		this.noteChipEl.empty();
 		this.noteChipEl.toggle(file !== null);
 		if (!file) return;
-		this.noteChipEl.toggleClass("is-off", !this.shareNote);
-		this.noteChipEl.setAttr("aria-label", this.shareNote ? `Shared with ${this.backendLabel}, along with your selection. Click to stop sharing.` : `Not shared with ${this.backendLabel}. Click to share.`);
-		setIcon(this.noteChipEl.createSpan({ cls: "pi-icon" }), this.shareNote ? "file-text" : "file-x");
+		const { shared, guarded } = this.shouldShareActiveNote(file);
+		const scope = this.effectiveProjectScope();
+		this.noteChipEl.toggleClass("is-off", !shared);
+		this.noteChipEl.toggleClass("is-guarded", guarded);
+		const ariaLabel = guarded && scope
+			? `Outside project scope (${projectDisplayName(scope)}) — not shared with ${this.backendLabel}. Click to share anyway.`
+			: shared
+				? `Shared with ${this.backendLabel}, along with your selection. Click to stop sharing.`
+				: `Not shared with ${this.backendLabel}. Click to share.`;
+		this.noteChipEl.setAttr("aria-label", ariaLabel);
+		setIcon(this.noteChipEl.createSpan({ cls: "pi-icon" }), shared ? "file-text" : "file-x");
 		this.noteChipEl.createSpan({ text: file.basename });
+		if (guarded) {
+			this.noteChipEl.createSpan({ cls: "pi-note-chip-guard", text: "out of scope" });
+		}
 	}
 
 	private renderControls(): void {
@@ -1033,6 +1109,8 @@ export class ChatSession {
 			activeNotePath,
 			conversationsFolder: folder,
 		});
+		const scopedProj = this.effectiveProjectScope();
+		if (scopedProj) draft.project = scopedProj;
 		const chosen = await promptConversationBrief(this.app, {
 			draft,
 			existing,
@@ -1065,6 +1143,7 @@ export class ChatSession {
 					});
 
 		if (!this.heldSessionFile) this.pendingBrief = file;
+		if (chosen.project) await this.setProject(chosen.project);
 		this.host.sessionsChanged();
 		new Notice(existing && !chosen.createNew ? `Updated brief: ${file.basename}` : `Saved brief: ${file.basename}`);
 
@@ -1212,6 +1291,11 @@ export class ChatSession {
 
 	private flushPendingBrief(): void {
 		const sessionFile = this.state?.sessionFile ?? this.sessionFile;
+		if (this.pendingProject && sessionFile) {
+			const proj = this.pendingProject;
+			this.pendingProject = null;
+			void this.plugin.setSessionProject(sessionFile, proj);
+		}
 		if (!this.pendingBrief || !sessionFile) return;
 		const brief = this.pendingBrief;
 		this.pendingBrief = null;
@@ -1338,7 +1422,7 @@ export class ChatSession {
 			return;
 		}
 		this.host.closeDrawer();
-		const message = withContext(text, this.shareNote ? readActiveContext(this.app) : null);
+		const message = withContext(text, this.buildPromptContext());
 		const images = this.attachments.take();
 		this.inputEl.value = "";
 		this.autoGrow();
@@ -1395,6 +1479,14 @@ export class ChatSession {
 		}
 		if (/^\/brief\s*$/.test(text)) {
 			void this.saveBrief();
+			return true;
+		}
+		const projectCmd = text.match(/^\/project(?:\s+([\s\S]*))?$/);
+		if (projectCmd) {
+			const arg = projectCmd[1]?.trim() ?? "";
+			if (!arg) void this.pickProject();
+			else if (/^(clear|none|all)$/i.test(arg)) void this.setProject(null).then(() => new Notice("Cleared project on this tab."));
+			else void this.setProject(arg).then(() => new Notice(`Assigned tab to ${projectDisplayName(arg)}.`));
 			return true;
 		}
 		const evalMatch = text.match(/^\/evaluate(?:\s+(pi|agy|acp))?\s*$/i);
@@ -1552,7 +1644,7 @@ export class ChatSession {
 			return;
 		}
 		this.host.closeDrawer();
-		const message = withContext(text, this.shareNote ? readActiveContext(this.app) : null);
+		const message = withContext(text, this.buildPromptContext());
 		const images = this.attachments.take();
 		this.inputEl.value = "";
 		this.autoGrow();

@@ -33,6 +33,8 @@ export interface PiAgentSettings {
 	hiddenTodos: Record<string, string[]>;
 	acpSessionTitles: Record<string, string>;
 	conversationsFolder: string;
+	activeProject: string | null;
+	sessionProjects: Record<string, string>;
 	connectMcpOnStart: boolean;
 	browserControl: boolean;
 	// pi's obsidian_* tools: metadata cache, properties, commands.
@@ -82,6 +84,8 @@ export const DEFAULT_SETTINGS: PiAgentSettings = {
 	hiddenTodos: {},
 	acpSessionTitles: {},
 	conversationsFolder: DEFAULT_CONVERSATIONS_FOLDER,
+	activeProject: null,
+	sessionProjects: {},
 	connectMcpOnStart: true,
 	browserControl: false,
 	obsidianControl: true,

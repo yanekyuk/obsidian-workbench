@@ -1,5 +1,6 @@
 import { Menu, moment, prepareFuzzySearch, setIcon } from "obsidian";
 import type { BriefStatus, ConversationBrief } from "../conversationBriefs";
+import { projectDisplayName, sameProject } from "../projectScope";
 import type { AgentBackend } from "../rpc/AgentClient";
 import { listSessions, type SessionSummary } from "../sessions";
 
@@ -10,6 +11,12 @@ export interface SessionsHost {
 	loadSessions?(): Promise<{ sessions: SessionSummary[]; openElsewhere?: Iterable<string> }>;
 	loadBriefs(): ConversationBrief[];
 	conversationsFolder(): string;
+	activeProject(): string | null;
+	activeNoteProject(): string | null;
+	projectOfSession(path: string): string | null;
+	setActiveProject(project: string | null): void;
+	pickWorkspaceProject(): void;
+	setSessionProject(session: SessionSummary): void;
 	currentSessionFile(): string | null;
 	// Session files held by other chat panels; two pi processes must never share one.
 	sessionsOpenElsewhere(): Set<string>;
@@ -41,17 +48,13 @@ function statusHeading(status: BriefStatus): string {
 	return "Done";
 }
 
-function shortProjectLabel(project: string): string {
-	const inner = project.replace(/^\[\[|\]\]$/g, "").split("|").pop() ?? project;
-	return inner.split("/").pop() ?? inner;
-}
-
 // The session & conversation-brief browser that takes over the transcript area while it is open.
 export class SessionsDrawer {
 	readonly el: HTMLElement;
 	private modeTabsEl: HTMLElement;
 	private briefsTabBtn: HTMLButtonElement;
 	private historyTabBtn: HTMLButtonElement;
+	private scopeBarEl: HTMLElement;
 	private searchEl: HTMLInputElement;
 	private filtersEl: HTMLElement;
 	private listEl: HTMLElement;
@@ -82,6 +85,8 @@ export class SessionsDrawer {
 		this.historyTabBtn = this.modeTabsEl.createEl("button", { cls: "pi-sessions-mode", attr: { type: "button" }, text: "History" });
 		this.briefsTabBtn.addEventListener("click", () => this.setMode("briefs"));
 		this.historyTabBtn.addEventListener("click", () => this.setMode("history"));
+
+		this.scopeBarEl = this.el.createDiv({ cls: "pi-sessions-scope" });
 
 		const top = this.el.createDiv({ cls: "pi-sessions-top" });
 		this.searchEl = top.createEl("input", { type: "search", cls: "pi-sessions-search", attr: { placeholder: "Search sessions…" } });
@@ -136,13 +141,60 @@ export class SessionsDrawer {
 		this.searchEl.focus();
 	}
 
+	private scopedBriefs(): ConversationBrief[] {
+		const scope = this.host.activeProject();
+		if (!scope) return this.briefs;
+		return this.briefs.filter((b) => sameProject(b.project, scope));
+	}
+
+	private scopedSessions(): SessionSummary[] {
+		const scope = this.host.activeProject();
+		if (!scope) return this.sessions;
+		return this.sessions.filter((s) => sameProject(this.host.projectOfSession(s.path), scope));
+	}
+
+	private renderScopeBar(): void {
+		this.scopeBarEl.empty();
+		const scope = this.host.activeProject();
+		const chip = this.scopeBarEl.createEl("button", {
+			cls: `pi-scope-chip${scope ? " is-scoped" : ""}`,
+			attr: { type: "button", "aria-label": "Switch active project scope" },
+		});
+		setIcon(chip.createSpan({ cls: "pi-icon" }), "folder");
+		chip.createSpan({ cls: "pi-scope-chip-label", text: scope ? projectDisplayName(scope) : "All projects" });
+		setIcon(chip.createSpan({ cls: "pi-icon" }), "chevron-down");
+		chip.addEventListener("click", () => this.host.pickWorkspaceProject());
+
+		if (scope) {
+			const clearBtn = this.scopeBarEl.createEl("button", {
+				cls: "clickable-icon pi-scope-clear",
+				attr: { type: "button", "aria-label": "Show all projects" },
+			});
+			setIcon(clearBtn, "x");
+			clearBtn.addEventListener("click", () => this.host.setActiveProject(null));
+		} else {
+			const noteProj = this.host.activeNoteProject();
+			if (noteProj) {
+				const quick = this.scopeBarEl.createEl("button", {
+					cls: "pi-sessions-pill",
+					attr: { type: "button", title: `Scope to active note's project: ${projectDisplayName(noteProj)}` },
+					text: `Scope: ${projectDisplayName(noteProj)}`,
+				});
+				quick.addEventListener("click", () => this.host.setActiveProject(noteProj));
+			}
+		}
+	}
+
 	private updateModeChrome(): void {
-		this.briefsTabBtn.setText(this.briefs.length ? `Briefs (${this.briefs.length})` : "Briefs");
-		this.historyTabBtn.setText(this.sessions.length ? `History (${this.sessions.length})` : "History");
+		const briefCount = this.scopedBriefs().length;
+		const histCount = this.scopedSessions().length;
+		this.briefsTabBtn.setText(briefCount ? `Briefs (${briefCount})` : "Briefs");
+		this.historyTabBtn.setText(histCount ? `History (${histCount})` : "History");
 		this.briefsTabBtn.toggleClass("is-active", this.mode === "briefs");
 		this.historyTabBtn.toggleClass("is-active", this.mode === "history");
 		this.searchEl.placeholder = this.mode === "briefs" ? "Search briefs by title, goal, #tag, project…" : "Search sessions…";
 		this.filtersEl.toggle(this.mode === "briefs");
+		this.renderScopeBar();
 	}
 
 	async refresh(): Promise<void> {
@@ -193,18 +245,23 @@ export class SessionsDrawer {
 	}
 
 	private filteredSessions(): SessionSummary[] {
+		const base = this.scopedSessions();
 		const query = this.searchEl.value.trim();
-		if (!query) return this.sessions;
+		if (!query) return base;
 		const match = prepareFuzzySearch(query);
-		return this.sessions
-			.map((session) => ({ session, score: match(session.title)?.score }))
+		return base
+			.map((session) => {
+				const proj = projectDisplayName(this.host.projectOfSession(session.path));
+				const haystack = proj ? `${session.title} ${proj}` : session.title;
+				return { session, score: match(haystack)?.score };
+			})
 			.filter((r): r is { session: SessionSummary; score: number } => r.score !== undefined)
 			.sort((a, b) => b.score - a.score)
 			.map((r) => r.session);
 	}
 
 	private filteredBriefs(): ConversationBrief[] {
-		let items = this.briefs;
+		let items = this.scopedBriefs();
 		if (this.statusFilter !== "all") {
 			items = items.filter((b) => b.status === this.statusFilter);
 		}
@@ -226,6 +283,7 @@ export class SessionsDrawer {
 	}
 
 	private render(placeholder?: string): void {
+		this.updateModeChrome();
 		if (this.mode === "briefs") this.renderBriefs();
 		else this.renderHistory(placeholder);
 	}
@@ -252,9 +310,9 @@ export class SessionsDrawer {
 			});
 		}
 
-		// Surface top tags across briefs as quick one-click topic filters.
+		// Surface top tags across scoped briefs as quick one-click topic filters.
 		const tagCounts = new Map<string, number>();
-		for (const brief of this.briefs) {
+		for (const brief of this.scopedBriefs()) {
 			for (const tag of brief.tags) {
 				tagCounts.set(tag, (tagCounts.get(tag) ?? 0) + 1);
 			}
@@ -289,9 +347,17 @@ export class SessionsDrawer {
 		this.visibleBriefs = this.filteredBriefs();
 		if (this.selected >= this.visibleBriefs.length) this.selected = Math.max(0, this.visibleBriefs.length - 1);
 
+		const scope = this.host.activeProject();
 		if (!this.visibleBriefs.length) {
 			const empty = this.listEl.createDiv({ cls: "pi-sessions-empty" });
-			if (this.briefs.length) {
+			if (scope && this.briefs.length) {
+				empty.createDiv({ text: `No briefs in "${projectDisplayName(scope)}" yet.` });
+				const actions = empty.createDiv({ cls: "pi-brief-empty-actions" });
+				const cta = actions.createEl("button", { cls: "mod-cta pi-brief-empty-cta", text: "Save current tab as brief" });
+				cta.addEventListener("click", () => this.host.saveBriefCurrent());
+				const allBtn = actions.createEl("button", { cls: "pi-brief-empty-cta", text: `Show all (${this.briefs.length})` });
+				allBtn.addEventListener("click", () => this.host.setActiveProject(null));
+			} else if (this.briefs.length) {
 				empty.setText("No briefs match this filter.");
 			} else {
 				empty.createDiv({
@@ -324,7 +390,7 @@ export class SessionsDrawer {
 				main.createDiv({ cls: "pi-brief-goal", text: brief.goal });
 			}
 			const meta: string[] = [moment(brief.mtime).fromNow()];
-			if (brief.project) meta.push(shortProjectLabel(brief.project));
+			if (brief.project && !scope) meta.push(projectDisplayName(brief.project));
 			if (brief.sessions.length) meta.push(`${brief.sessions.length} ${brief.sessions.length === 1 ? "session" : "sessions"}`);
 			if (brief.tags.length) meta.push(brief.tags.slice(0, 3).map((t) => `#${t}`).join(" "));
 			main.createDiv({ cls: "pi-session-meta", text: meta.join(" · ") });
@@ -360,6 +426,11 @@ export class SessionsDrawer {
 		menu.addItem((i) => i.setTitle("Continue in new Agy tab").setIcon("sparkles").onClick(() => this.host.continueBrief(brief, "acp")));
 		menu.addItem((i) => i.setTitle("Continue in new Pi tab").setIcon("terminal").onClick(() => this.host.continueBrief(brief, "pi")));
 		menu.addItem((i) => i.setTitle("Open brief note").setIcon("file-text").onClick(() => this.host.openBriefNote(brief)));
+		if (brief.project) {
+			menu.addItem((i) =>
+				i.setTitle(`Scope to "${projectDisplayName(brief.project)}"`).setIcon("folder").onClick(() => this.host.setActiveProject(brief.project)),
+			);
+		}
 		if (brief.sessions.length) {
 			menu.addItem((i) => i.setTitle("Resume latest raw session").setIcon("history").onClick(() => this.host.resumeBriefSession(brief)));
 		}
@@ -383,8 +454,18 @@ export class SessionsDrawer {
 	private renderHistory(placeholder?: string): void {
 		this.listEl.empty();
 		this.visibleSessions = placeholder ? [] : this.filteredSessions();
+		const scope = this.host.activeProject();
 		if (!this.visibleSessions.length) {
-			this.listEl.createDiv({ cls: "pi-sessions-empty", text: placeholder ?? (this.sessions.length ? "No sessions match." : "No saved sessions yet.") });
+			const empty = this.listEl.createDiv({ cls: "pi-sessions-empty" });
+			if (placeholder) {
+				empty.setText(placeholder);
+			} else if (scope && this.sessions.length) {
+				empty.createDiv({ text: `No sessions tagged with "${projectDisplayName(scope)}" yet.` });
+				const btn = empty.createEl("button", { cls: "pi-brief-empty-cta", text: `Show all ${this.sessions.length} sessions` });
+				btn.addEventListener("click", () => this.host.setActiveProject(null));
+			} else {
+				empty.setText(this.sessions.length ? "No sessions match." : "No saved sessions yet.");
+			}
 			return;
 		}
 
@@ -410,6 +491,8 @@ export class SessionsDrawer {
 			main.createDiv({ cls: "pi-session-title", text: session.title });
 			const meta = [moment(session.mtime).fromNow()];
 			if (session.path.startsWith("acp:")) meta.push("Agy");
+			const proj = this.host.projectOfSession(session.path);
+			if (proj && !scope) meta.push(projectDisplayName(proj));
 			if (isCurrent) meta.push("current");
 			else if (elsewhere.has(session.path)) meta.push("open in another tab");
 			main.createDiv({ cls: "pi-session-meta", text: meta.join(" · ") });
@@ -426,12 +509,23 @@ export class SessionsDrawer {
 				this.showSessionMenu(session, evt);
 			});
 		});
+
+		if (scope && this.sessions.length > this.visibleSessions.length) {
+			const footer = this.listEl.createDiv({ cls: "pi-sessions-scope-footer" });
+			const btn = footer.createEl("button", {
+				cls: "pi-sessions-pill",
+				attr: { type: "button" },
+				text: `Show all ${this.sessions.length} sessions`,
+			});
+			btn.addEventListener("click", () => this.host.setActiveProject(null));
+		}
 	}
 
 	private showSessionMenu(session: SessionSummary, evt: MouseEvent): void {
 		const menu = new Menu();
 		menu.addItem((i) => i.setTitle("Open").setIcon("message-square").onClick(() => this.host.openSession(session)));
 		menu.addItem((i) => i.setTitle("Save as brief…").setIcon("bookmark-plus").onClick(() => this.host.saveBriefForSession(session)));
+		menu.addItem((i) => i.setTitle("Set project…").setIcon("folder").onClick(() => this.host.setSessionProject(session)));
 		menu.addSeparator();
 		menu.addItem((i) => i.setTitle("Rename…").setIcon("pencil").onClick(() => this.host.renameSession(session)));
 		if (!session.path.startsWith("acp:")) {
