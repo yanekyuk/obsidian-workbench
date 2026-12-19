@@ -1268,13 +1268,19 @@ rl.on("line", (line) => {
 	check(
 		acpEvents.some((e) => e.type === "extension_ui_request" && e.method === "select") &&
 			acpEvents.some((e) => e.type === "extension_ui_request" && e.method === "form" && e.schema?.properties?.q1?.oneOf?.length === 2) &&
+			!acpEvents.some((e) => e.type === "extension_ui_request" && e.method === "setTitle") &&
 			acpAskEnd?.result?.details?.answers?.length === 2 &&
 			acpAskEnd?.result?.details?.answers?.[0]?.answer === "Blue" &&
 			acpStepsEnd?.result?.details?.tasks?.length === 2 &&
 			acpStats.contextUsage?.percent === 5 &&
-			acpStateAfterPrompt.sessionName === "Agy Auto Title" &&
+			!acpStateAfterPrompt.sessionName &&
 			acpReplyText === "Remote Agy reply",
-		"remote Agy: forwards native elicitation/create forms, records ask_question answers, maps update_steps, tracks usage & auto-title",
+		"remote Agy: forwards native elicitation/create forms, records ask_question answers, maps update_steps, tracks usage & ignores auto-title",
+	);
+	await acpRpc.setSessionName("Manual Agy Title");
+	check(
+		(await acpRpc.getState()).sessionName === "Manual Agy Title",
+		"remote Agy: manual setSessionName still sets sessionName",
 	);
 
 	let acpUnexpectedExit = false;

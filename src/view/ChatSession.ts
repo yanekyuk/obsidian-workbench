@@ -2245,7 +2245,7 @@ export class ChatSession {
 				this.showNotification(stripAnsi(req.message ?? ""), req.notifyType ?? "info");
 				break;
 			case "setTitle":
-				if (req.title && this.state) {
+				if (this.backend !== "acp" && req.title && this.state) {
 					this.state = { ...this.state, sessionName: req.title };
 					this.host.changed(this);
 				}

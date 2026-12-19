@@ -368,7 +368,6 @@ export class AcpClient implements AgentClient {
 
 	private sessionId: string | null = null;
 	private sessionName: string | undefined = undefined;
-	private customSessionName = false;
 	private availableModels: Model[] = [];
 	private currentModel: Model | null = null;
 	private currentBaseModelId: string | null = null;
@@ -501,7 +500,6 @@ export class AcpClient implements AgentClient {
 		this.replayUserSeq = 0;
 		this.lastReplayRole = null;
 		this.sessionName = undefined;
-		this.customSessionName = false;
 		this.currentBaseModelId = null;
 		this.availableThinkingLevels = [];
 		this.currentThinkingLevel = "off";
@@ -836,16 +834,7 @@ export class AcpClient implements AgentClient {
 		}
 
 		if (kind === "session_info_update") {
-			const title = typeof update.title === "string" ? update.title.trim() : "";
-			if (title && !this.customSessionName) {
-				this.sessionName = title;
-				this.emit({
-					type: "extension_ui_request",
-					id: `acp-title-${Date.now()}`,
-					method: "setTitle",
-					title,
-				});
-			}
+			// Intentionally ignore ACP auto-generated titles so tabs keep their first prompt or user-set name.
 			return;
 		}
 
@@ -1464,7 +1453,6 @@ export class AcpClient implements AgentClient {
 	async setSessionName(name: string): Promise<void> {
 		const trimmed = name.trim();
 		this.sessionName = trimmed || undefined;
-		this.customSessionName = Boolean(trimmed);
 	}
 
 	async cloneSession(): Promise<{ cancelled: boolean }> {
@@ -1494,7 +1482,7 @@ export class AcpClient implements AgentClient {
 		const kept = this.messages.slice(0, idx);
 		const prevModelId = this.currentModel?.id ?? null;
 		const prevThinking = this.currentThinkingLevel;
-		const prevName = this.customSessionName ? this.sessionName : undefined;
+		const prevName = this.sessionName;
 		const priorContext = buildPriorConversationContext(kept);
 
 		this.settleUnsolicitedTurn("aborted");
@@ -1522,7 +1510,6 @@ export class AcpClient implements AgentClient {
 
 		this.messages = kept;
 		this.sessionName = prevName;
-		this.customSessionName = Boolean(prevName);
 
 		if (prevModelId && this.currentModel?.id !== prevModelId) {
 			await this.setModel("antigravity", prevModelId).catch(() => {});
