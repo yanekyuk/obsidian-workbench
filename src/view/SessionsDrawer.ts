@@ -1,9 +1,15 @@
 import { Menu, moment, prepareFuzzySearch, setIcon } from "obsidian";
+import type { BriefStatus, ConversationBrief } from "../conversationBriefs";
+import type { AgentBackend } from "../rpc/AgentClient";
 import { listSessions, type SessionSummary } from "../sessions";
+
+export type DrawerMode = "briefs" | "history";
 
 export interface SessionsHost {
 	sessionDirs(): string[];
 	loadSessions?(): Promise<{ sessions: SessionSummary[]; openElsewhere?: Iterable<string> }>;
+	loadBriefs(): ConversationBrief[];
+	conversationsFolder(): string;
 	currentSessionFile(): string | null;
 	// Session files held by other chat panels; two pi processes must never share one.
 	sessionsOpenElsewhere(): Set<string>;
@@ -11,6 +17,12 @@ export interface SessionsHost {
 	renameSession(session: SessionSummary): void;
 	duplicateSession(session: SessionSummary): void;
 	deleteSession(session: SessionSummary): void;
+	saveBriefForSession(session: SessionSummary): void;
+	saveBriefCurrent(): void;
+	openBriefNote(brief: ConversationBrief): void;
+	continueBrief(brief: ConversationBrief, backend: AgentBackend): void;
+	resumeBriefSession(brief: ConversationBrief): void;
+	setBriefStatus(brief: ConversationBrief, status: BriefStatus): void;
 	newSession(): void;
 }
 
@@ -23,13 +35,36 @@ function groupOf(mtime: number): string {
 	return "Older";
 }
 
-// The session browser that takes over the transcript area while it is open.
+function statusHeading(status: BriefStatus): string {
+	if (status === "active") return "Active";
+	if (status === "parked") return "Parked";
+	return "Done";
+}
+
+function shortProjectLabel(project: string): string {
+	const inner = project.replace(/^\[\[|\]\]$/g, "").split("|").pop() ?? project;
+	return inner.split("/").pop() ?? inner;
+}
+
+// The session & conversation-brief browser that takes over the transcript area while it is open.
 export class SessionsDrawer {
 	readonly el: HTMLElement;
+	private modeTabsEl: HTMLElement;
+	private briefsTabBtn: HTMLButtonElement;
+	private historyTabBtn: HTMLButtonElement;
 	private searchEl: HTMLInputElement;
+	private filtersEl: HTMLElement;
 	private listEl: HTMLElement;
+
+	private mode: DrawerMode = "history";
+	private modeChosen = false;
+	private statusFilter: BriefStatus | "all" = "all";
+	private tagFilter: string | null = null;
+
 	private sessions: SessionSummary[] = [];
-	private visible: SessionSummary[] = [];
+	private visibleSessions: SessionSummary[] = [];
+	private briefs: ConversationBrief[] = [];
+	private visibleBriefs: ConversationBrief[] = [];
 	private remoteOpenElsewhere = new Set<string>();
 	private selected = 0;
 	private loadId = 0;
@@ -42,6 +77,12 @@ export class SessionsDrawer {
 		this.el = parent.createDiv({ cls: "pi-sessions" });
 		this.el.hide();
 
+		this.modeTabsEl = this.el.createDiv({ cls: "pi-sessions-modes" });
+		this.briefsTabBtn = this.modeTabsEl.createEl("button", { cls: "pi-sessions-mode", attr: { type: "button" }, text: "Briefs" });
+		this.historyTabBtn = this.modeTabsEl.createEl("button", { cls: "pi-sessions-mode", attr: { type: "button" }, text: "History" });
+		this.briefsTabBtn.addEventListener("click", () => this.setMode("briefs"));
+		this.historyTabBtn.addEventListener("click", () => this.setMode("history"));
+
 		const top = this.el.createDiv({ cls: "pi-sessions-top" });
 		this.searchEl = top.createEl("input", { type: "search", cls: "pi-sessions-search", attr: { placeholder: "Search sessions…" } });
 		this.searchEl.addEventListener("input", () => {
@@ -49,10 +90,14 @@ export class SessionsDrawer {
 			this.render();
 		});
 		this.searchEl.addEventListener("keydown", (evt) => this.onKey(evt));
+		const saveBriefBtn = top.createEl("button", { cls: "clickable-icon", attr: { "aria-label": "Save current tab as brief" } });
+		setIcon(saveBriefBtn, "bookmark-plus");
+		saveBriefBtn.addEventListener("click", () => this.host.saveBriefCurrent());
 		const newBtn = top.createEl("button", { cls: "clickable-icon", attr: { "aria-label": "New session" } });
 		setIcon(newBtn, "plus");
 		newBtn.addEventListener("click", () => this.host.newSession());
 
+		this.filtersEl = this.el.createDiv({ cls: "pi-sessions-filters" });
 		this.listEl = this.el.createDiv({ cls: "pi-sessions-list" });
 	}
 
@@ -60,10 +105,18 @@ export class SessionsDrawer {
 		return this.el.isShown();
 	}
 
-	open(): void {
+	open(initialMode?: DrawerMode): void {
 		this.el.show();
+		this.briefs = this.host.loadBriefs();
+		if (initialMode) {
+			this.mode = initialMode;
+			this.modeChosen = true;
+		} else if (!this.modeChosen) {
+			this.mode = this.briefs.length > 0 ? "briefs" : "history";
+		}
 		this.searchEl.value = "";
 		this.selected = 0;
+		this.updateModeChrome();
 		this.searchEl.focus();
 		void this.refresh();
 	}
@@ -74,10 +127,32 @@ export class SessionsDrawer {
 		this.onClose();
 	}
 
+	setMode(mode: DrawerMode): void {
+		this.mode = mode;
+		this.modeChosen = true;
+		this.selected = 0;
+		this.updateModeChrome();
+		this.render();
+		this.searchEl.focus();
+	}
+
+	private updateModeChrome(): void {
+		this.briefsTabBtn.setText(this.briefs.length ? `Briefs (${this.briefs.length})` : "Briefs");
+		this.historyTabBtn.setText(this.sessions.length ? `History (${this.sessions.length})` : "History");
+		this.briefsTabBtn.toggleClass("is-active", this.mode === "briefs");
+		this.historyTabBtn.toggleClass("is-active", this.mode === "history");
+		this.searchEl.placeholder = this.mode === "briefs" ? "Search briefs by title, goal, #tag, project…" : "Search sessions…";
+		this.filtersEl.toggle(this.mode === "briefs");
+	}
+
 	async refresh(): Promise<void> {
 		if (!this.isOpen) return;
+		this.briefs = this.host.loadBriefs();
+		this.updateModeChrome();
+		if (this.mode === "briefs") this.render();
+
 		const id = ++this.loadId;
-		if (!this.sessions.length) this.render("Loading…");
+		if (this.mode === "history" && !this.sessions.length) this.render("Loading…");
 		try {
 			const loaded = this.host.loadSessions
 				? await this.host.loadSessions()
@@ -85,11 +160,12 @@ export class SessionsDrawer {
 			if (id !== this.loadId) return; // a newer refresh superseded this one
 			this.sessions = loaded.sessions;
 			this.remoteOpenElsewhere = new Set(loaded.openElsewhere ?? []);
-			this.render();
+			this.updateModeChrome();
+			if (this.mode === "history") this.render();
 		} catch (err) {
 			if (id !== this.loadId) return;
 			this.sessions = [];
-			this.render(`Couldn't read sessions: ${(err as Error).message}`);
+			if (this.mode === "history") this.render(`Couldn't read sessions: ${(err as Error).message}`);
 		}
 	}
 
@@ -99,18 +175,24 @@ export class SessionsDrawer {
 			this.close();
 		} else if (evt.key === "ArrowDown" || evt.key === "ArrowUp") {
 			evt.preventDefault();
-			if (!this.visible.length) return;
-			this.selected = (this.selected + (evt.key === "ArrowDown" ? 1 : -1) + this.visible.length) % this.visible.length;
+			const count = this.mode === "briefs" ? this.visibleBriefs.length : this.visibleSessions.length;
+			if (!count) return;
+			this.selected = (this.selected + (evt.key === "ArrowDown" ? 1 : -1) + count) % count;
 			this.render();
 			this.listEl.querySelector(".is-selected")?.scrollIntoView({ block: "nearest" });
 		} else if (evt.key === "Enter" && !evt.isComposing) {
 			evt.preventDefault();
-			const session = this.visible[this.selected];
-			if (session) this.host.openSession(session);
+			if (this.mode === "briefs") {
+				const brief = this.visibleBriefs[this.selected];
+				if (brief) this.host.openBriefNote(brief);
+			} else {
+				const session = this.visibleSessions[this.selected];
+				if (session) this.host.openSession(session);
+			}
 		}
 	}
 
-	private filtered(): SessionSummary[] {
+	private filteredSessions(): SessionSummary[] {
 		const query = this.searchEl.value.trim();
 		if (!query) return this.sessions;
 		const match = prepareFuzzySearch(query);
@@ -121,10 +203,187 @@ export class SessionsDrawer {
 			.map((r) => r.session);
 	}
 
+	private filteredBriefs(): ConversationBrief[] {
+		let items = this.briefs;
+		if (this.statusFilter !== "all") {
+			items = items.filter((b) => b.status === this.statusFilter);
+		}
+		if (this.tagFilter) {
+			const wanted = this.tagFilter.toLowerCase();
+			items = items.filter((b) => b.tags.some((t) => t.toLowerCase() === wanted));
+		}
+		const query = this.searchEl.value.trim();
+		if (!query) return items;
+		const match = prepareFuzzySearch(query);
+		return items
+			.map((brief) => {
+				const haystack = [brief.title, brief.goal, brief.project ?? "", brief.tags.map((t) => `#${t}`).join(" "), brief.status].join(" ");
+				return { brief, score: match(haystack)?.score };
+			})
+			.filter((r): r is { brief: ConversationBrief; score: number } => r.score !== undefined)
+			.sort((a, b) => b.score - a.score)
+			.map((r) => r.brief);
+	}
+
 	private render(placeholder?: string): void {
+		if (this.mode === "briefs") this.renderBriefs();
+		else this.renderHistory(placeholder);
+	}
+
+	private renderBriefFilters(): void {
+		this.filtersEl.empty();
+		const statuses: Array<[BriefStatus | "all", string]> = [
+			["all", "All"],
+			["active", "Active"],
+			["parked", "Parked"],
+			["done", "Done"],
+		];
+		for (const [value, label] of statuses) {
+			const pill = this.filtersEl.createEl("button", {
+				cls: "pi-sessions-pill",
+				attr: { type: "button" },
+				text: label,
+			});
+			pill.toggleClass("is-active", this.statusFilter === value);
+			pill.addEventListener("click", () => {
+				this.statusFilter = value;
+				this.selected = 0;
+				this.renderBriefs();
+			});
+		}
+
+		// Surface top tags across briefs as quick one-click topic filters.
+		const tagCounts = new Map<string, number>();
+		for (const brief of this.briefs) {
+			for (const tag of brief.tags) {
+				tagCounts.set(tag, (tagCounts.get(tag) ?? 0) + 1);
+			}
+		}
+		const topTags = [...tagCounts.entries()]
+			.sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+			.slice(0, 8)
+			.map(([tag]) => tag);
+
+		if (this.tagFilter && !topTags.some((t) => t.toLowerCase() === this.tagFilter!.toLowerCase())) {
+			topTags.unshift(this.tagFilter);
+		}
+		for (const tag of topTags) {
+			const active = this.tagFilter?.toLowerCase() === tag.toLowerCase();
+			const pill = this.filtersEl.createEl("button", {
+				cls: "pi-sessions-pill is-tag",
+				attr: { type: "button" },
+				text: `#${tag}`,
+			});
+			pill.toggleClass("is-active", active);
+			pill.addEventListener("click", () => {
+				this.tagFilter = active ? null : tag;
+				this.selected = 0;
+				this.renderBriefs();
+			});
+		}
+	}
+
+	private renderBriefs(): void {
+		this.renderBriefFilters();
 		this.listEl.empty();
-		this.visible = placeholder ? [] : this.filtered();
-		if (!this.visible.length) {
+		this.visibleBriefs = this.filteredBriefs();
+		if (this.selected >= this.visibleBriefs.length) this.selected = Math.max(0, this.visibleBriefs.length - 1);
+
+		if (!this.visibleBriefs.length) {
+			const empty = this.listEl.createDiv({ cls: "pi-sessions-empty" });
+			if (this.briefs.length) {
+				empty.setText("No briefs match this filter.");
+			} else {
+				empty.createDiv({
+					text: `No conversation briefs yet in ${this.host.conversationsFolder()}/. Save a brief from any Agy or Pi chat to build a portable goal index.`,
+				});
+				const cta = empty.createEl("button", { cls: "mod-cta pi-brief-empty-cta", text: "Save current tab as brief" });
+				cta.addEventListener("click", () => this.host.saveBriefCurrent());
+			}
+			return;
+		}
+
+		const grouped = !this.searchEl.value.trim() && this.statusFilter === "all";
+		let lastGroup = "";
+
+		this.visibleBriefs.forEach((brief, i) => {
+			if (grouped && brief.status !== lastGroup) {
+				this.listEl.createDiv({ cls: "pi-sessions-group", text: statusHeading(brief.status) });
+				lastGroup = brief.status;
+			}
+			const row = this.listEl.createDiv({ cls: "pi-session pi-brief-row" });
+			row.toggleClass("is-selected", i === this.selected);
+
+			const main = row.createDiv({ cls: "pi-session-main" });
+			const titleLine = main.createDiv({ cls: "pi-brief-title-line" });
+			titleLine.createDiv({ cls: "pi-session-title", text: brief.title });
+			if (!grouped) {
+				titleLine.createSpan({ cls: `pi-brief-status is-${brief.status}`, text: brief.status });
+			}
+			if (brief.goal) {
+				main.createDiv({ cls: "pi-brief-goal", text: brief.goal });
+			}
+			const meta: string[] = [moment(brief.mtime).fromNow()];
+			if (brief.project) meta.push(shortProjectLabel(brief.project));
+			if (brief.sessions.length) meta.push(`${brief.sessions.length} ${brief.sessions.length === 1 ? "session" : "sessions"}`);
+			if (brief.tags.length) meta.push(brief.tags.slice(0, 3).map((t) => `#${t}`).join(" "));
+			main.createDiv({ cls: "pi-session-meta", text: meta.join(" · ") });
+
+			const actions = row.createDiv({ cls: "pi-brief-actions" });
+			const addBtn = (icon: string, label: string, run: () => void) => {
+				const btn = actions.createEl("button", { cls: "clickable-icon pi-brief-action", attr: { "aria-label": label, type: "button" } });
+				setIcon(btn, icon);
+				btn.addEventListener("click", (evt) => {
+					evt.stopPropagation();
+					run();
+				});
+			};
+			addBtn("sparkles", "Continue in new Agy tab", () => this.host.continueBrief(brief, "acp"));
+			addBtn("terminal", "Continue in new Pi tab", () => this.host.continueBrief(brief, "pi"));
+			const more = actions.createEl("button", { cls: "clickable-icon pi-brief-action", attr: { "aria-label": "More", type: "button" } });
+			setIcon(more, "more-horizontal");
+			more.addEventListener("click", (evt) => {
+				evt.stopPropagation();
+				this.showBriefMenu(brief, evt);
+			});
+
+			row.addEventListener("click", () => this.host.openBriefNote(brief));
+			row.addEventListener("contextmenu", (evt) => {
+				evt.preventDefault();
+				this.showBriefMenu(brief, evt);
+			});
+		});
+	}
+
+	private showBriefMenu(brief: ConversationBrief, evt: MouseEvent): void {
+		const menu = new Menu();
+		menu.addItem((i) => i.setTitle("Continue in new Agy tab").setIcon("sparkles").onClick(() => this.host.continueBrief(brief, "acp")));
+		menu.addItem((i) => i.setTitle("Continue in new Pi tab").setIcon("terminal").onClick(() => this.host.continueBrief(brief, "pi")));
+		menu.addItem((i) => i.setTitle("Open brief note").setIcon("file-text").onClick(() => this.host.openBriefNote(brief)));
+		if (brief.sessions.length) {
+			menu.addItem((i) => i.setTitle("Resume latest raw session").setIcon("history").onClick(() => this.host.resumeBriefSession(brief)));
+		}
+		menu.addSeparator();
+		const statuses: Array<[BriefStatus, string]> = [
+			["active", "Mark active"],
+			["parked", "Mark parked"],
+			["done", "Mark done"],
+		];
+		for (const [status, label] of statuses) {
+			menu.addItem((i) =>
+				i
+					.setTitle(label)
+					.setChecked(brief.status === status)
+					.onClick(() => this.host.setBriefStatus(brief, status)),
+			);
+		}
+		menu.showAtMouseEvent(evt);
+	}
+
+	private renderHistory(placeholder?: string): void {
+		this.listEl.empty();
+		this.visibleSessions = placeholder ? [] : this.filteredSessions();
+		if (!this.visibleSessions.length) {
 			this.listEl.createDiv({ cls: "pi-sessions-empty", text: placeholder ?? (this.sessions.length ? "No sessions match." : "No saved sessions yet.") });
 			return;
 		}
@@ -136,7 +395,7 @@ export class SessionsDrawer {
 		const grouped = !this.searchEl.value.trim();
 		let lastGroup = "";
 
-		this.visible.forEach((session, i) => {
+		this.visibleSessions.forEach((session, i) => {
 			const group = groupOf(session.mtime);
 			if (grouped && group !== lastGroup) {
 				this.listEl.createDiv({ cls: "pi-sessions-group", text: group });
@@ -159,19 +418,20 @@ export class SessionsDrawer {
 			setIcon(more, "more-horizontal");
 			more.addEventListener("click", (evt) => {
 				evt.stopPropagation();
-				this.showMenu(session, evt);
+				this.showSessionMenu(session, evt);
 			});
 			row.addEventListener("click", () => this.host.openSession(session));
 			row.addEventListener("contextmenu", (evt) => {
 				evt.preventDefault();
-				this.showMenu(session, evt);
+				this.showSessionMenu(session, evt);
 			});
 		});
 	}
 
-	private showMenu(session: SessionSummary, evt: MouseEvent): void {
+	private showSessionMenu(session: SessionSummary, evt: MouseEvent): void {
 		const menu = new Menu();
 		menu.addItem((i) => i.setTitle("Open").setIcon("message-square").onClick(() => this.host.openSession(session)));
+		menu.addItem((i) => i.setTitle("Save as brief…").setIcon("bookmark-plus").onClick(() => this.host.saveBriefForSession(session)));
 		menu.addSeparator();
 		menu.addItem((i) => i.setTitle("Rename…").setIcon("pencil").onClick(() => this.host.renameSession(session)));
 		if (!session.path.startsWith("acp:")) {

@@ -12,8 +12,13 @@ export function linkedSession(app: App, file: TFile): string | null {
 	return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
+export function sessionLinkValue(sessionFile: string): string {
+	return sessionFile.startsWith("acp:") ? sessionFile : basename(sessionFile);
+}
+
 // Where a stored value points on this machine, trying the folders a session could be in.
 export function resolveLinked(value: string, dirs: (string | null)[]): string | null {
+	if (value.startsWith("acp:")) return value;
 	if (isAbsolute(value)) return existsSync(value) ? value : null;
 	for (const dir of dirs) {
 		if (!dir) continue;
@@ -25,7 +30,7 @@ export function resolveLinked(value: string, dirs: (string | null)[]): string | 
 
 export async function writeLink(app: App, file: TFile, sessionFile: string | null): Promise<void> {
 	await app.fileManager.processFrontMatter(file, (frontmatter: Record<string, unknown>) => {
-		if (sessionFile) frontmatter[SESSION_PROPERTY] = basename(sessionFile);
+		if (sessionFile) frontmatter[SESSION_PROPERTY] = sessionLinkValue(sessionFile);
 		else delete frontmatter[SESSION_PROPERTY];
 	});
 }

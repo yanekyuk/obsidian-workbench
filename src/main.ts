@@ -13,6 +13,15 @@ import { VaultSearch } from "./search/VaultSearch";
 import { extractBundledFiles } from "./bundled";
 import { StatusBar } from "./statusBar";
 import { linkedSession, resolveLinked, sessionDirs } from "./noteLink";
+import {
+	buildContinuePrompt,
+	isConversationBrief,
+	listConversationBriefs,
+	normalizeFolderPath,
+	readConversationBrief,
+	stripFrontmatter,
+} from "./conversationBriefs";
+import { pickOne } from "./view/modals";
 import { resolveEnv } from "./env";
 import { unusableMcpServers } from "./mcp";
 import { modelsFlagPatterns, readEnabledModels } from "./models";
@@ -75,6 +84,10 @@ export default class PiAgentPlugin extends Plugin {
 		return this.remoteClient.vaultPath || "/";
 	}
 
+	get conversationsFolder(): string {
+		return normalizeFolderPath(this.settings.conversationsFolder);
+	}
+
 	async onload(): Promise<void> {
 		const loaded = ((await this.loadData()) ?? {}) as Record<string, unknown>;
 		const currentSettings = Object.fromEntries(Object.keys(DEFAULT_SETTINGS).filter((key) => key in loaded).map((key) => [key, loaded[key]])) as Partial<PiAgentSettings>;
@@ -135,9 +148,26 @@ export default class PiAgentPlugin extends Plugin {
 		this.registerEvent(
 			this.app.workspace.on("file-menu", (menu, file) => {
 				if (!(file instanceof TFile) || file.extension !== "md") return;
+				if (isConversationBrief(this.app, file, this.conversationsFolder)) {
+					menu.addItem((i) => i.setTitle("Continue brief in Agy").setIcon("sparkles").onClick(() => void this.continueFromBrief(file, "acp")));
+					menu.addItem((i) => i.setTitle("Continue brief in Pi").setIcon("terminal").onClick(() => void this.continueFromBrief(file, "pi")));
+					menu.addSeparator();
+				}
 				menu.addItem((i) => i.setTitle("Open chat for this note").setIcon("pi").onClick(() => void this.openForNote(file)));
 			}),
 		);
+		this.addCommand({ id: "save-brief", name: "Save conversation brief", callback: async () => (await this.activateView())?.saveBriefCurrentTab() });
+		this.addCommand({ id: "browse-briefs", name: "Browse conversation briefs", callback: async () => (await this.activateView())?.openBriefsDrawer() });
+		this.addCommand({
+			id: "continue-brief-agy",
+			name: "Continue from conversation brief (Agy)",
+			callback: () => void this.pickAndContinueBrief("acp"),
+		});
+		this.addCommand({
+			id: "continue-brief-pi",
+			name: "Continue from conversation brief (Pi)",
+			callback: () => void this.pickAndContinueBrief("pi"),
+		});
 		this.addCommand({ id: "export-session", name: "Export conversation to a note", callback: async () => (await this.activateView())?.current().exportToNote() });
 		this.addCommand({ id: "handoff-tab", name: "Handoff to fresh tab", callback: async () => (await this.activateView())?.handoffCurrentTab() });
 		this.addCommand({ id: "blind-evaluate", name: "Blind review in fresh tab", callback: async () => (await this.activateView())?.blindEvaluateCurrentTab() });
@@ -600,6 +630,44 @@ export default class PiAgentPlugin extends Plugin {
 		if (linked) new Notice("The session linked to this note isn't on this machine, so a new one starts.");
 		view.newTab();
 		view.current().linkToNote(file);
+	}
+
+	async continueFromBrief(file: TFile, backend: AgentBackend): Promise<void> {
+		const view = await this.activateView();
+		if (!view) return;
+		const brief = readConversationBrief(this.app, file);
+		const raw = await this.app.vault.read(file);
+		const body = stripFrontmatter(raw);
+		const prompt = buildContinuePrompt({
+			briefPath: file.path,
+			title: brief.title,
+			goal: brief.goal || undefined,
+			project: brief.project,
+			tags: brief.tags,
+			body,
+		});
+		await view.openFreshTabWithPrompt(prompt, { backend, autoSend: false, briefFile: file });
+		new Notice(`Brief loaded in a fresh ${backend === "acp" ? "Agy" : "Pi"} tab. Add your focus and press Enter.`);
+	}
+
+	async pickAndContinueBrief(backend: AgentBackend): Promise<void> {
+		const active = this.app.workspace.getActiveFile();
+		if (active instanceof TFile && isConversationBrief(this.app, active, this.conversationsFolder)) {
+			await this.continueFromBrief(active, backend);
+			return;
+		}
+		const briefs = listConversationBriefs(this.app, this.conversationsFolder);
+		if (!briefs.length) {
+			new Notice(`No conversation briefs yet in ${this.conversationsFolder}/. Save one from any chat tab first.`);
+			return;
+		}
+		const picked = await pickOne(
+			this.app,
+			briefs,
+			(b) => [b.title, b.goal ? `— ${b.goal}` : "", b.tags.length ? b.tags.map((t) => `#${t}`).join(" ") : ""].filter(Boolean).join(" "),
+			`Continue brief in ${backend === "acp" ? "Agy" : "Pi"}…`,
+		);
+		if (picked) await this.continueFromBrief(picked.file, backend);
 	}
 
 	async activateView(): Promise<ChatView | null> {

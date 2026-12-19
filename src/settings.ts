@@ -7,6 +7,7 @@ import { DEFAULT_SERVER_PORT, discoverServerUrls, generateServerToken } from "./
 import { findRequired, manualInstallCommands, REQUIRED_PACKAGES, SKILLS_PACKAGE } from "./requirements";
 import type { AgentBackend } from "./rpc/AgentClient";
 import type { FrictionEntry } from "./harness";
+import { DEFAULT_CONVERSATIONS_FOLDER } from "./conversationBriefs";
 
 export interface PiAgentSettings {
 	backend: AgentBackend;
@@ -31,6 +32,7 @@ export interface PiAgentSettings {
 	adoptedLegacyPanels: string[];
 	hiddenTodos: Record<string, string[]>;
 	acpSessionTitles: Record<string, string>;
+	conversationsFolder: string;
 	connectMcpOnStart: boolean;
 	browserControl: boolean;
 	// pi's obsidian_* tools: metadata cache, properties, commands.
@@ -79,6 +81,7 @@ export const DEFAULT_SETTINGS: PiAgentSettings = {
 	adoptedLegacyPanels: [],
 	hiddenTodos: {},
 	acpSessionTitles: {},
+	conversationsFolder: DEFAULT_CONVERSATIONS_FOLDER,
 	connectMcpOnStart: true,
 	browserControl: false,
 	obsidianControl: true,
@@ -148,6 +151,16 @@ export class PiAgentSettingTab extends PluginSettingTab {
 			.addToggle((t) =>
 				t.setValue(s.resumeLastSession).onChange(async (v) => {
 					s.resumeLastSession = v;
+					await save();
+				}),
+			);
+
+		new Setting(containerEl)
+			.setName("Conversations folder")
+			.setDesc("Vault folder where summarized conversation briefs are saved and indexed so you can spin up new Agy or Pi tabs from past goals and ideas.")
+			.addText((t) =>
+				t.setPlaceholder(DEFAULT_CONVERSATIONS_FOLDER).setValue(s.conversationsFolder).onChange(async (v) => {
+					s.conversationsFolder = v.trim() || DEFAULT_CONVERSATIONS_FOLDER;
 					await save();
 				}),
 			);

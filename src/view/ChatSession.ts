@@ -24,7 +24,16 @@ import { SideQuestions } from "./SideQuestion";
 import { TodoPanel, tasksFrom } from "./TodoPanel";
 import { appendToNote, createNote, createNoteFrom, insertIntoNote, markdownOf } from "./writeBack";
 import { transcriptMarkdown } from "../exportNote";
-import { linkedSession, writeLink } from "../noteLink";
+import { linkedSession, sessionLinkValue, writeLink } from "../noteLink";
+import {
+	appendSessionToBrief,
+	buildPolishBriefPrompt,
+	createConversationBriefFile,
+	findBriefForSession,
+	inferBriefDraft,
+	updateConversationBriefMeta,
+} from "../conversationBriefs";
+import { promptConversationBrief } from "./BriefModal";
 import { EDITING_TOOLS, type FileSnapshot } from "./revert";
 import { activeBranchesOf, activePathOf, branchTurnsOf, cleanBranchSummary, editInPlace, entryIdOf, TREE_COMMAND, type ActiveBranch } from "./editMessage";
 import {
@@ -48,6 +57,7 @@ const PANEL_COMMANDS: SlashCommand[] = [
 	{ name: "compact", description: "Summarize the conversation to free up context. Optional: what to focus on.", source: "panel" },
 	{ name: "reload", description: "Reload extensions, skills, prompt templates, context files and settings. The conversation stays.", source: "panel" },
 	{ name: "handoff", description: "Create a structured clean-context handoff contract in a fresh tab.", source: "panel" },
+	{ name: "brief", description: "Save or update a portable Agy/Pi conversation brief note in the Conversations folder.", source: "panel" },
 	{ name: "evaluate", description: "Open a blind evaluator in a fresh tab (cross-backend) to audit recent changes.", source: "panel" },
 	{ name: "retro", description: "Inspect recorded friction events and propose permanent mechanical harness fixes.", source: "panel" },
 ];
@@ -137,6 +147,8 @@ export class ChatSession {
 	private firstPrompt = "";
 	// A note waiting to be given this tab's session, once pi has said which file that is.
 	private pendingLink: TFile | null = null;
+	// A conversation brief waiting to record this tab's session ID once assigned.
+	private pendingBrief: TFile | null = null;
 
 	private live: LiveAssistant | null = null;
 	private toolCards = new Map<string, ToolCard>();
@@ -1001,6 +1013,68 @@ export class ChatSession {
 		new Notice(`Exported to ${file.basename}.`);
 	}
 
+	async saveBrief(): Promise<TFile | null> {
+		const messages = this.client.running
+			? await this.client.getMessages().catch(() => [] as AgentMessage[])
+			: ([] as AgentMessage[]);
+		if (!messages.length && !this.editedFilesSession.size) {
+			new Notice("Nothing in this conversation to summarize into a brief yet.");
+			return null;
+		}
+		const folder = this.plugin.conversationsFolder;
+		const existing = findBriefForSession(this.app, folder, this.heldSessionFile);
+		const activeNotePath = this.app.workspace.getActiveFile()?.path ?? null;
+		const draft = inferBriefDraft({
+			title: this.title,
+			messages,
+			editedFiles: [...this.editedFilesSession],
+			todos: this.todos.summary,
+			friction: this.sessionFriction,
+			activeNotePath,
+			conversationsFolder: folder,
+		});
+		const chosen = await promptConversationBrief(this.app, {
+			draft,
+			existing,
+			canPolish: this.client.running && !this.busy,
+			folder,
+		});
+		if (!chosen) return null;
+
+		const file =
+			existing && !chosen.createNew
+				? await updateConversationBriefMeta(this.app, existing.file, {
+						goal: chosen.goal,
+						project: chosen.project,
+						tags: chosen.tags,
+						status: chosen.status,
+						backend: this.backend,
+						sessionFile: this.heldSessionFile,
+						open: true,
+					})
+				: await createConversationBriefFile(this.app, folder, {
+						title: chosen.title,
+						goal: chosen.goal,
+						project: chosen.project,
+						tags: chosen.tags,
+						status: chosen.status,
+						backend: this.backend,
+						sessionFile: this.heldSessionFile,
+						draft,
+						open: true,
+					});
+
+		if (!this.heldSessionFile) this.pendingBrief = file;
+		this.host.sessionsChanged();
+		new Notice(existing && !chosen.createNew ? `Updated brief: ${file.basename}` : `Saved brief: ${file.basename}`);
+
+		if (chosen.polishWithAgent && this.client.running && !this.busy) {
+			this.insertText(buildPolishBriefPrompt(file.path));
+			await this.sendDraft();
+		}
+		return file;
+	}
+
 	private recordSessionFriction(kind: FrictionKind, detail: string, tool?: string): void {
 		const entry: FrictionEntry = {
 			ts: Date.now(),
@@ -1125,6 +1199,25 @@ export class ChatSession {
 		}
 	}
 
+	// Records this tab's session in a conversation brief's `sessions` lineage, now or once assigned.
+	attachToBrief(brief: TFile): void {
+		const sessionFile = this.state?.sessionFile ?? this.sessionFile;
+		if (!sessionFile) {
+			this.pendingBrief = brief;
+			return;
+		}
+		this.pendingBrief = null;
+		void appendSessionToBrief(this.app, brief, sessionFile, this.backend).then(() => this.host.sessionsChanged());
+	}
+
+	private flushPendingBrief(): void {
+		const sessionFile = this.state?.sessionFile ?? this.sessionFile;
+		if (!this.pendingBrief || !sessionFile) return;
+		const brief = this.pendingBrief;
+		this.pendingBrief = null;
+		void appendSessionToBrief(this.app, brief, sessionFile, this.backend).then(() => this.host.sessionsChanged());
+	}
+
 	// Records this tab's session in the note's properties, now or as soon as pi names the file.
 	linkToNote(note: TFile): void {
 		const sessionFile = this.state?.sessionFile;
@@ -1143,7 +1236,7 @@ export class ChatSession {
 	isLinkedTo(note: TFile): boolean {
 		if (this.pendingLink === note) return true;
 		const held = this.heldSessionFile;
-		return held !== null && linkedSession(this.app, note) === basename(held);
+		return held !== null && linkedSession(this.app, note) === sessionLinkValue(held);
 	}
 
 	private async syncSession(opts?: { preserveDialogs?: boolean }): Promise<void> {
@@ -1162,6 +1255,7 @@ export class ChatSession {
 			this.pendingLink = null;
 			this.linkToNote(note);
 		}
+		this.flushPendingBrief();
 		if (this.state.sessionFile && this.state.sessionFile !== this.plugin.settings.lastSessionFile) {
 			this.plugin.settings.lastSessionFile = this.state.sessionFile;
 			await this.plugin.saveSettings();
@@ -1297,6 +1391,10 @@ export class ChatSession {
 		}
 		if (/^\/handoff\s*$/.test(text)) {
 			void this.handoffToFreshTab();
+			return true;
+		}
+		if (/^\/brief\s*$/.test(text)) {
+			void this.saveBrief();
 			return true;
 		}
 		const evalMatch = text.match(/^\/evaluate(?:\s+(pi|agy|acp))?\s*$/i);

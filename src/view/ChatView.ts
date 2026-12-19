@@ -1,11 +1,12 @@
-import { ItemView, Menu, Notice, setIcon, type ViewStateResult, type WorkspaceLeaf } from "obsidian";
+import { ItemView, Menu, Notice, TFile, setIcon, type ViewStateResult, type WorkspaceLeaf } from "obsidian";
 import type PiAgentPlugin from "../main";
+import { listConversationBriefs, updateBriefStatus, type BriefStatus, type ConversationBrief } from "../conversationBriefs";
 import { backendLabel, type AgentBackend } from "../rpc/AgentClient";
 import type { SessionSummary } from "../sessions";
 import { ChatSession, type SessionHost } from "./ChatSession";
 import { confirmAction } from "./modals";
 import { savedTabsFrom, type SavedTab } from "./savedTabs";
-import { SessionsDrawer } from "./SessionsDrawer";
+import { SessionsDrawer, type DrawerMode } from "./SessionsDrawer";
 import { TabSwitcher, renderStatus, summarize } from "./TabSwitcher";
 
 export const VIEW_TYPE_PI = "pi-workbench-chat";
@@ -140,6 +141,7 @@ export class ChatView extends ItemView {
 		if (this.tabs.length > 1) menu.addItem((i) => i.setTitle("Close tab").setIcon("x").onClick(() => void this.closeTab(tab)));
 		menu.addSeparator();
 		menu.addItem((i) => i.setTitle("Rename session…").setIcon("pencil").onClick(() => void tab.renameCurrent()));
+		menu.addItem((i) => i.setTitle("Save conversation brief…").setIcon("bookmark-plus").onClick(() => void tab.saveBrief()));
 		menu.addItem((i) => i.setTitle("Fork to new tab").setIcon("git-fork").onClick(() => void this.forkCurrentTab()));
 		menu.addItem((i) => i.setTitle("Handoff to fresh tab").setIcon("arrow-right-circle").onClick(() => void tab.handoffToFreshTab()));
 		const otherBackend: AgentBackend = tab.backend === "pi" ? "acp" : "pi";
@@ -200,7 +202,7 @@ export class ChatView extends ItemView {
 			return el;
 		};
 		button("plus", "New session", () => void this.newSession());
-		this.sessionsBtn = button("history", "Sessions", () => this.toggleSessions());
+		this.sessionsBtn = button("history", "Sessions & briefs", () => this.toggleSessions());
 		this.reloadBtn = button("refresh-cw", "Reload agent (/reload)", () => void this.reload());
 		button("more-vertical", "More", (evt) => {
 			const menu = new Menu();
@@ -220,12 +222,20 @@ export class ChatView extends ItemView {
 		this.drawer = new SessionsDrawer(root, {
 			sessionDirs: () => this.plugin.sessionDirectories(),
 			loadSessions: () => this.plugin.loadSessionList(),
+			loadBriefs: () => listConversationBriefs(this.app, this.plugin.conversationsFolder),
+			conversationsFolder: () => this.plugin.conversationsFolder,
 			currentSessionFile: () => this.active?.heldSessionFile ?? null,
 			sessionsOpenElsewhere: () => new Set(this.plugin.heldSessionFiles(this.active)),
 			openSession: (session) => void this.openSession(session.path),
 			renameSession: (session) => void this.renameSession(session),
 			duplicateSession: (session) => void this.duplicateSession(session),
 			deleteSession: (session) => void this.deleteSession(session),
+			saveBriefForSession: (session) => void this.saveBriefForSession(session),
+			saveBriefCurrent: () => void this.saveBriefCurrentTab(),
+			openBriefNote: (brief) => void this.openBriefNote(brief),
+			continueBrief: (brief, backend) => void this.plugin.continueFromBrief(brief.file, backend),
+			resumeBriefSession: (brief) => void this.resumeBriefSession(brief),
+			setBriefStatus: (brief, status) => void this.setBriefStatus(brief, status),
 			newSession: () => void this.newSession(),
 		});
 		this.drawer.onClose = () => {
@@ -382,20 +392,52 @@ export class ChatView extends ItemView {
 		await empty.load(path);
 	}
 
-	toggleSessions(): void {
+	toggleSessions(mode?: DrawerMode): void {
 		this.init();
-		if (this.drawer.isOpen) return this.drawer.close();
+		if (this.drawer.isOpen && !mode) return this.drawer.close();
 		this.switcher.close();
 		this.active?.hide();
 		this.contentEl.addClass("is-showing-sessions");
 		this.sessionsBtn.addClass("is-active");
-		this.drawer.open();
+		this.drawer.open(mode);
+	}
+
+	openBriefsDrawer(): void {
+		this.toggleSessions("briefs");
 	}
 
 	// pi can only name the session it has loaded, so renaming another one opens it first.
 	// Writing the entry into the file by hand could collide with a pi that has it open.
 	private async renameSession(session: SessionSummary): Promise<void> {
 		await (await this.opened(session.path))?.renameCurrent();
+	}
+
+	private async saveBriefForSession(session: SessionSummary): Promise<void> {
+		const tab = await this.opened(session.path);
+		if (tab) await tab.saveBrief();
+	}
+
+	private async openBriefNote(brief: ConversationBrief): Promise<void> {
+		await this.app.workspace.getLeaf("tab").openFile(brief.file);
+	}
+
+	private async resumeBriefSession(brief: ConversationBrief): Promise<void> {
+		const latest = brief.sessions[brief.sessions.length - 1];
+		if (!latest) {
+			new Notice("This brief doesn't have a linked raw session yet.");
+			return;
+		}
+		const resolved = await this.plugin.resolveLinkedSession(latest).catch(() => null);
+		if (!resolved) {
+			new Notice("That raw session isn't on this machine—use Continue in Agy or Pi instead.");
+			return;
+		}
+		await this.openSession(resolved);
+	}
+
+	private async setBriefStatus(brief: ConversationBrief, status: BriefStatus): Promise<void> {
+		await updateBriefStatus(this.app, brief.file, status);
+		window.setTimeout(() => void this.drawer.refresh(), 100);
 	}
 
 	private async duplicateSession(session: SessionSummary): Promise<void> {
@@ -459,14 +501,21 @@ export class ChatView extends ItemView {
 		if (forked) await this.openSession(forked);
 	}
 
-	async openFreshTabWithPrompt(prompt: string, opts?: { backend?: AgentBackend; autoSend?: boolean }): Promise<void> {
+	async openFreshTabWithPrompt(prompt: string, opts?: { backend?: AgentBackend; autoSend?: boolean; briefFile?: TFile }): Promise<void> {
 		this.init();
 		this.drawer.close();
 		const targetBackend = opts?.backend ?? this.active?.backend ?? this.plugin.settings.backend;
 		this.newTab(targetBackend);
 		const tab = this.current();
+		if (opts?.briefFile) tab.attachToBrief(opts.briefFile);
 		tab.insertText(prompt);
 		if (opts?.autoSend) await tab.sendDraft();
+	}
+
+	async saveBriefCurrentTab(): Promise<void> {
+		this.init();
+		this.drawer.close();
+		await this.current().saveBrief();
 	}
 
 	handoffCurrentTab(): Promise<void> {

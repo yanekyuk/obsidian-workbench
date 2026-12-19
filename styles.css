@@ -1583,7 +1583,126 @@ textarea.pi-input:active {
 	display: flex;
 	align-items: center;
 	gap: var(--size-2-3);
-	padding: var(--size-4-3) var(--size-4-3) var(--size-4-2);
+	padding: var(--size-4-2) var(--size-4-3) var(--size-4-2);
+}
+.pi-sessions-modes {
+	display: flex;
+	gap: var(--size-2-1);
+	padding: var(--size-4-2) var(--size-4-3) 0;
+}
+.pi-sessions-mode {
+	flex: 1;
+	padding: var(--size-2-1) var(--size-4-2);
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--radius-s);
+	background: transparent;
+	color: var(--text-muted);
+	font-size: var(--font-ui-smaller);
+	font-weight: var(--font-medium);
+	cursor: pointer;
+	box-shadow: none;
+}
+.pi-sessions-mode:hover {
+	background: var(--background-modifier-hover);
+	color: var(--text-normal);
+}
+.pi-sessions-mode.is-active {
+	background: var(--background-modifier-active-hover);
+	border-color: var(--interactive-accent);
+	color: var(--text-normal);
+}
+.pi-sessions-filters {
+	display: flex;
+	flex-wrap: wrap;
+	gap: var(--size-2-1);
+	padding: 0 var(--size-4-3) var(--size-4-2);
+}
+.pi-sessions-pill {
+	height: auto;
+	padding: 2px var(--size-2-3);
+	border: 1px solid var(--background-modifier-border);
+	border-radius: 999px;
+	background: transparent;
+	color: var(--text-muted);
+	font-size: var(--font-ui-smaller);
+	line-height: 1.4;
+	cursor: pointer;
+	box-shadow: none;
+}
+.pi-sessions-pill:hover {
+	background: var(--background-modifier-hover);
+	color: var(--text-normal);
+}
+.pi-sessions-pill.is-active {
+	background: var(--interactive-accent);
+	border-color: var(--interactive-accent);
+	color: var(--text-on-accent);
+}
+.pi-sessions-pill.is-tag {
+	color: var(--tag-color, var(--text-accent));
+}
+.pi-sessions-pill.is-tag.is-active {
+	color: var(--text-on-accent);
+}
+.pi-brief-row {
+	align-items: flex-start;
+}
+.pi-brief-title-line {
+	display: flex;
+	align-items: center;
+	gap: var(--size-2-2);
+	min-width: 0;
+}
+.pi-brief-status {
+	flex: none;
+	font-size: 10px;
+	text-transform: uppercase;
+	letter-spacing: 0.04em;
+	padding: 1px 5px;
+	border-radius: var(--radius-s);
+	background: var(--background-modifier-hover);
+	color: var(--text-muted);
+}
+.pi-brief-status.is-active {
+	color: var(--text-accent);
+}
+.pi-brief-status.is-done {
+	opacity: 0.7;
+}
+.pi-brief-goal {
+	margin-top: 2px;
+	font-size: var(--font-ui-smaller);
+	color: var(--text-muted);
+	display: -webkit-box;
+	-webkit-line-clamp: 2;
+	-webkit-box-orient: vertical;
+	overflow: hidden;
+}
+.pi-brief-actions {
+	flex: none;
+	display: flex;
+	align-items: center;
+	gap: 2px;
+	opacity: 0.55;
+}
+.pi-brief-row:hover .pi-brief-actions,
+.pi-brief-row.is-selected .pi-brief-actions,
+.pi-brief-actions:focus-within {
+	opacity: 1;
+}
+.pi-brief-action {
+	padding: 3px;
+}
+.pi-brief-empty-cta {
+	margin-top: var(--size-4-3);
+}
+.pi-brief-modal-sub {
+	margin: -4px 0 var(--size-4-3);
+	font-size: var(--font-ui-smaller);
+	color: var(--text-muted);
+}
+.pi-brief-modal .setting-item-control input[type="text"] {
+	width: 100%;
 }
 .pi-sessions-search {
 	flex: 1;
