@@ -4,15 +4,67 @@ import { formatWikilink, listConversationBriefs, normalizeSessionRef } from "./c
 
 export const DEFAULT_PROJECT_FOLDERS = ["Projects", "Works", "Research"];
 
+export interface ProjectGroup {
+	name: string;
+	projects: string[];
+}
+
+export interface ProjectCatalogConfig {
+	/** Canonical keys of projects currently loaded in the workbench (pronounced in left dropdown). */
+	loaded: string[];
+	/** Virtual/custom projects explicitly created in workbench (persisted even with 0 sessions). */
+	custom: string[];
+	/** Optional named groups for organizing projects in display order. */
+	groups: ProjectGroup[];
+	/** Canonical keys of projects hidden from the default unloaded list (still searchable). */
+	hidden: string[];
+	/** Optional custom display labels (canonical key -> short label). */
+	labels: Record<string, string>;
+	/** Optional child->parent merges (child key -> parent key) so sub-notes collapse into one project. */
+	merges: Record<string, string>;
+}
+
+export const DEFAULT_PROJECT_CATALOG: ProjectCatalogConfig = {
+	loaded: [],
+	custom: [],
+	groups: [],
+	hidden: [],
+	labels: {},
+	merges: {},
+};
+
+export interface ProjectCatalogPatch {
+	loaded?: string[];
+	custom?: string[];
+	groups?: ProjectGroup[];
+	hidden?: string[];
+	labels?: Record<string, string>;
+	merges?: Record<string, string>;
+	/** When true, resets unspecified fields to empty defaults instead of preserving them. */
+	replace?: boolean;
+}
+
 export interface ProjectOption {
 	/** Canonical stored key: wikilink like "[[Projects/Agent Workbench for Obsidian]]" for notes, or plain string for custom projects. */
 	key: string;
-	/** Short display name for badges & menus. */
+	/** Short display name for badges & menus (honoring custom catalog labels). */
 	label: string;
 	/** Vault note path if backed by a markdown note, else null. */
 	notePath: string | null;
-	/** Number of briefs/sessions currently tagged with this project. */
+	/** Top-level folder name if note-backed (e.g. "Projects", "Works", "Research"), else null. */
+	folder: string | null;
+	/** Optional frontmatter `status` on the project note (e.g. "active", "archived", "done"). */
+	status: string | null;
+	/** Number of briefs/sessions currently tagged with this project (including merged children). */
 	count: number;
+	/** Whether this project is currently loaded in the workbench. */
+	loaded: boolean;
+	/** Whether this project is hidden from the default unloaded list. */
+	hidden: boolean;
+	/** Assigned organization group name, if any. */
+	group: string | null;
+	/** Number of child project notes merged into this project via catalog.merges. */
+	mergedCount: number;
 }
 
 /** Normalize a stored project string into a consistent canonical key (trimmed wikilink if note-like, or plain name). */
@@ -37,9 +89,11 @@ export function projectMatchKey(raw: string | null | undefined): string {
 	return inner.toLowerCase();
 }
 
-export function sameProject(a: string | null | undefined, b: string | null | undefined): boolean {
-	const ka = projectMatchKey(a);
-	const kb = projectMatchKey(b);
+export function sameProject(a: string | null | undefined, b: string | null | undefined, catalog?: ProjectCatalogConfig): boolean {
+	const ra = catalog ? canonicalProjectKey(a, catalog) : normalizeProjectKey(a);
+	const rb = catalog ? canonicalProjectKey(b, catalog) : normalizeProjectKey(b);
+	const ka = projectMatchKey(ra);
+	const kb = projectMatchKey(rb);
 	if (!ka || !kb) return false;
 	if (ka === kb) return true;
 	// Also match short basename against full path wikilink (e.g. "[[Agent Workbench]]" vs "[[Projects/Agent Workbench]]")
@@ -48,10 +102,136 @@ export function sameProject(a: string | null | undefined, b: string | null | und
 	return ba === bb;
 }
 
+function dedupeProjectKeys(keys: unknown): string[] {
+	if (!Array.isArray(keys)) return [];
+	const out: string[] = [];
+	for (const raw of keys) {
+		if (typeof raw !== "string") continue;
+		const norm = normalizeProjectKey(raw);
+		if (!norm) continue;
+		if (!out.some((k) => sameProject(k, norm))) out.push(norm);
+	}
+	return out;
+}
+
+export function normalizeProjectCatalog(raw: unknown): ProjectCatalogConfig {
+	const obj = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+	const loaded = dedupeProjectKeys(obj.loaded);
+	const custom = dedupeProjectKeys(obj.custom);
+	const hidden = dedupeProjectKeys(obj.hidden).filter((k) => !loaded.some((l) => sameProject(l, k)));
+
+	const groups: ProjectGroup[] = [];
+	if (Array.isArray(obj.groups)) {
+		const seenNames = new Set<string>();
+		for (const entry of obj.groups) {
+			if (!entry || typeof entry !== "object") continue;
+			const name = String((entry as Record<string, unknown>).name ?? "").trim();
+			if (!name) continue;
+			const lower = name.toLowerCase();
+			if (seenNames.has(lower)) continue;
+			seenNames.add(lower);
+			const projects = dedupeProjectKeys((entry as Record<string, unknown>).projects);
+			if (projects.length) groups.push({ name, projects });
+		}
+	}
+
+	const labels: Record<string, string> = {};
+	if (obj.labels && typeof obj.labels === "object") {
+		for (const [k, v] of Object.entries(obj.labels as Record<string, unknown>)) {
+			const normKey = normalizeProjectKey(k);
+			const label = typeof v === "string" ? v.trim() : "";
+			if (normKey && label) labels[normKey] = label;
+		}
+	}
+
+	const merges: Record<string, string> = {};
+	if (obj.merges && typeof obj.merges === "object") {
+		for (const [child, parent] of Object.entries(obj.merges as Record<string, unknown>)) {
+			const normChild = normalizeProjectKey(child);
+			const normParent = typeof parent === "string" ? normalizeProjectKey(parent) : null;
+			if (normChild && normParent && !sameProject(normChild, normParent)) {
+				merges[normChild] = normParent;
+			}
+		}
+	}
+
+	return { loaded, custom, groups, hidden, labels, merges };
+}
+
+/** Merge a partial or full patch onto an existing project catalog, returning a normalized copy. */
+export function applyProjectCatalogPatch(current: ProjectCatalogConfig, patch: ProjectCatalogPatch): ProjectCatalogConfig {
+	const base = patch.replace ? DEFAULT_PROJECT_CATALOG : current;
+	const nextLoaded = patch.loaded !== undefined ? dedupeProjectKeys(patch.loaded) : [...base.loaded];
+	const nextCustom = patch.custom !== undefined ? dedupeProjectKeys(patch.custom) : [...base.custom];
+	const nextHidden =
+		patch.hidden !== undefined
+			? dedupeProjectKeys(patch.hidden)
+			: base.hidden.filter((k) => !nextLoaded.some((l) => sameProject(l, k)));
+	const nextGroups = patch.groups !== undefined ? patch.groups : base.groups;
+	const nextLabels = patch.labels !== undefined ? patch.labels : base.labels;
+	const nextMerges = patch.merges !== undefined ? patch.merges : base.merges;
+	return normalizeProjectCatalog({
+		loaded: nextLoaded,
+		custom: nextCustom,
+		groups: nextGroups,
+		hidden: nextHidden,
+		labels: nextLabels,
+		merges: nextMerges,
+	});
+}
+
+/** Resolve any child->parent merge chain to the canonical parent project key. */
+export function canonicalProjectKey(raw: string | null | undefined, catalog?: ProjectCatalogConfig): string | null {
+	let current = normalizeProjectKey(raw);
+	if (!current || !catalog) return current;
+	const visited = new Set<string>();
+	for (let depth = 0; depth < 6; depth++) {
+		const mk = projectMatchKey(current);
+		if (visited.has(mk)) break;
+		visited.add(mk);
+		let mapped: string | null = null;
+		for (const [child, parent] of Object.entries(catalog.merges)) {
+			if (sameProject(child, current)) {
+				mapped = normalizeProjectKey(parent);
+				break;
+			}
+		}
+		if (!mapped || sameProject(mapped, current)) break;
+		current = mapped;
+	}
+	return current;
+}
+
+export function isProjectLoaded(key: string | null | undefined, catalog: ProjectCatalogConfig): boolean {
+	const norm = canonicalProjectKey(key, catalog);
+	if (!norm) return false;
+	return catalog.loaded.some((k) => sameProject(k, norm));
+}
+
+export function isProjectHidden(key: string | null | undefined, catalog: ProjectCatalogConfig): boolean {
+	const norm = canonicalProjectKey(key, catalog);
+	if (!norm) return false;
+	return catalog.hidden.some((k) => sameProject(k, norm));
+}
+
+export function projectGroupOf(key: string | null | undefined, catalog: ProjectCatalogConfig): string | null {
+	const norm = canonicalProjectKey(key, catalog);
+	if (!norm) return null;
+	for (const group of catalog.groups) {
+		if (group.projects.some((k) => sameProject(k, norm))) return group.name;
+	}
+	return null;
+}
+
 /** Short human-readable label for a project key (never includes [[ ]] or folder prefix). */
-export function projectDisplayName(raw: string | null | undefined): string {
-	const norm = normalizeProjectKey(raw);
+export function projectDisplayName(raw: string | null | undefined, catalog?: ProjectCatalogConfig): string {
+	const norm = catalog ? canonicalProjectKey(raw, catalog) : normalizeProjectKey(raw);
 	if (!norm) return "";
+	if (catalog) {
+		for (const [k, label] of Object.entries(catalog.labels)) {
+			if (sameProject(k, norm) && label.trim()) return label.trim();
+		}
+	}
 	const inner = norm.replace(/^\[\[|\]\]$/g, "");
 	const parts = inner.split("|");
 	const display = (parts.length > 1 ? parts[parts.length - 1] : parts[0]) ?? inner;
@@ -77,15 +257,20 @@ export function resolveProjectFile(app: App, projectKey: string | null | undefin
 }
 
 /** Infer a project key from a vault note if it lives in one of the project folders (or declares a `project:` frontmatter field). */
-export function projectForNote(app: App, file: TFile | null, projectFolders = DEFAULT_PROJECT_FOLDERS): string | null {
+export function projectForNote(
+	app: App,
+	file: TFile | null,
+	projectFolders = DEFAULT_PROJECT_FOLDERS,
+	catalog?: ProjectCatalogConfig,
+): string | null {
 	if (!file || file.extension !== "md") return null;
 	const fm = app.metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown> | undefined;
 	if (typeof fm?.project === "string" && fm.project.trim()) {
-		return normalizeProjectKey(fm.project);
+		return canonicalProjectKey(fm.project, catalog);
 	}
 	const topFolder = file.path.split("/")[0];
 	if (projectFolders.includes(topFolder)) {
-		return `[[${file.path.replace(/\.md$/i, "")}]]`;
+		return canonicalProjectKey(`[[${file.path.replace(/\.md$/i, "")}]]`, catalog);
 	}
 	return null;
 }
@@ -94,18 +279,25 @@ export function projectForNote(app: App, file: TFile | null, projectFolders = DE
  * Determine whether `file` belongs to `projectKey` so we only auto-inject relevant active notes
  * into `<obsidian-context>` when a project scope is active.
  */
-export function isNoteInProjectScope(app: App, file: TFile | null, projectKey: string | null): boolean {
+export function isNoteInProjectScope(
+	app: App,
+	file: TFile | null,
+	projectKey: string | null,
+	catalog?: ProjectCatalogConfig,
+): boolean {
 	if (!file || !projectKey) return true;
-	const projectFile = resolveProjectFile(app, projectKey);
+	const canonicalScope = canonicalProjectKey(projectKey, catalog) ?? projectKey;
+	const projectFile = resolveProjectFile(app, canonicalScope);
+	const fileLink = `[[${file.path.replace(/\.md$/i, "")}]]`;
 
-	// 1. Exact match with the project note itself
+	// 1. Exact match with the project note itself (or merged into it via catalog.merges)
 	if (projectFile && file.path === projectFile.path) return true;
-	if (sameProject(`[[${file.path.replace(/\.md$/i, "")}]]`, projectKey)) return true;
+	if (sameProject(fileLink, canonicalScope, catalog)) return true;
 
 	// 2. Frontmatter `project:` or `up:` points to this project
 	const fm = app.metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown> | undefined;
-	if (typeof fm?.project === "string" && sameProject(fm.project, projectKey)) return true;
-	if (typeof fm?.up === "string" && sameProject(fm.up, projectKey)) return true;
+	if (typeof fm?.project === "string" && sameProject(fm.project, canonicalScope, catalog)) return true;
+	if (typeof fm?.up === "string" && sameProject(fm.up, canonicalScope, catalog)) return true;
 
 	// 3. Direct link between this file and the project note (either direction)
 	if (projectFile) {
@@ -114,7 +306,7 @@ export function isNoteInProjectScope(app: App, file: TFile | null, projectKey: s
 	}
 
 	// 4. Folder match for custom folder-named projects (e.g. project key "Nemara" and file under "Nemara/")
-	const label = projectDisplayName(projectKey).toLowerCase();
+	const label = projectDisplayName(canonicalScope, catalog).toLowerCase();
 	if (label) {
 		const lowerPath = file.path.toLowerCase();
 		if (lowerPath.startsWith(`${label}/`)) return true;
@@ -130,7 +322,13 @@ export function isNoteInProjectScope(app: App, file: TFile | null, projectKey: s
 	return false;
 }
 
-/** Discover all selectable projects: projects already referenced by sessions/briefs + notes in Projects/Works/Research. */
+function noteStatus(app: App, file: TFile | null): string | null {
+	if (!file) return null;
+	const fm = app.metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown> | undefined;
+	return typeof fm?.status === "string" && fm.status.trim() ? fm.status.trim() : null;
+}
+
+/** Discover all selectable projects: projects already referenced by sessions/briefs + custom/loaded + notes in Projects/Works/Research. */
 export function listProjectOptions(
 	app: App,
 	opts: {
@@ -138,29 +336,56 @@ export function listProjectOptions(
 		sessionProjects: Record<string, string>;
 		activeProject?: string | null;
 		projectFolders?: string[];
+		catalog?: ProjectCatalogConfig;
 	},
 ): ProjectOption[] {
 	const folders = opts.projectFolders ?? DEFAULT_PROJECT_FOLDERS;
+	const catalog = opts.catalog ?? DEFAULT_PROJECT_CATALOG;
 	const byMatch = new Map<string, ProjectOption>();
+	const mergedSources = new Map<string, Set<string>>();
 
 	const upsert = (rawKey: string, notePath: string | null, bumpCount = 0) => {
-		const key = normalizeProjectKey(rawKey);
-		if (!key) return;
+		const orig = normalizeProjectKey(rawKey);
+		if (!orig) return;
+		const key = canonicalProjectKey(orig, catalog) ?? orig;
+		const wasMerged = !sameProject(orig, key);
 		const mk = projectMatchKey(key);
+		if (wasMerged) {
+			let set = mergedSources.get(mk);
+			if (!set) {
+				set = new Set<string>();
+				mergedSources.set(mk, set);
+			}
+			set.add(projectMatchKey(orig));
+		}
+		const resolvedPath = wasMerged ? (resolveProjectFile(app, key)?.path ?? null) : (notePath ?? resolveProjectFile(app, key)?.path ?? null);
+		const resolvedFile = resolvedPath ? app.vault.getAbstractFileByPath(resolvedPath) : null;
+		const file = resolvedFile instanceof TFile ? resolvedFile : null;
+		const folder = resolvedPath && resolvedPath.includes("/") ? resolvedPath.split("/")[0] : null;
+		const status = noteStatus(app, file);
 		const existing = byMatch.get(mk);
 		if (existing) {
 			existing.count += bumpCount;
-			if (!existing.notePath && notePath) {
-				existing.notePath = notePath;
-				existing.key = `[[${notePath.replace(/\.md$/i, "")}]]`;
+			if (!existing.notePath && resolvedPath) {
+				existing.notePath = resolvedPath;
+				existing.key = `[[${resolvedPath.replace(/\.md$/i, "")}]]`;
+				existing.folder = folder;
+				existing.status = existing.status ?? status;
 			}
 			return;
 		}
+		const loaded = isProjectLoaded(key, catalog) || (Boolean(opts.activeProject) && sameProject(key, opts.activeProject, catalog));
 		byMatch.set(mk, {
 			key,
-			label: projectDisplayName(key),
-			notePath,
+			label: projectDisplayName(key, catalog),
+			notePath: resolvedPath,
+			folder,
+			status,
 			count: bumpCount,
+			loaded,
+			hidden: !loaded && isProjectHidden(key, catalog),
+			group: projectGroupOf(key, catalog),
+			mergedCount: 0,
 		});
 	};
 
@@ -179,10 +404,20 @@ export function listProjectOptions(
 		upsert(proj, file?.path ?? null, 1);
 	}
 
-	// 3. Currently active project (ensure it stays listed even if count === 0)
+	// 3. Currently active, loaded, custom, and grouped projects (stay listed even with 0 sessions)
 	if (opts.activeProject) {
 		const file = resolveProjectFile(app, opts.activeProject);
 		upsert(opts.activeProject, file?.path ?? null, 0);
+	}
+	for (const proj of [...catalog.loaded, ...catalog.custom]) {
+		const file = resolveProjectFile(app, proj);
+		upsert(proj, file?.path ?? null, 0);
+	}
+	for (const group of catalog.groups) {
+		for (const proj of group.projects) {
+			const file = resolveProjectFile(app, proj);
+			upsert(proj, file?.path ?? null, 0);
+		}
 	}
 
 	// 4. Vault notes inside Projects/ (and Works/ Research/)
@@ -192,7 +427,16 @@ export function listProjectOptions(
 		upsert(`[[${file.path.replace(/\.md$/i, "")}]]`, file.path, 0);
 	}
 
-	return [...byMatch.values()].sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+	// Attach merged counts
+	for (const [mk, option] of byMatch) {
+		option.mergedCount = mergedSources.get(mk)?.size ?? 0;
+	}
+
+	return [...byMatch.values()].sort((a, b) => {
+		if (a.loaded !== b.loaded) return a.loaded ? -1 : 1;
+		if (b.count !== a.count) return b.count - a.count;
+		return a.label.localeCompare(b.label);
+	});
 }
 
 /** Lookup helper for a session's project: explicit session map first, then any linked brief's project. */
@@ -201,12 +445,60 @@ export function resolveSessionProject(
 	sessionFile: string | null,
 	sessionProjects: Record<string, string>,
 	conversationsFolder: string,
+	catalog?: ProjectCatalogConfig,
 ): string | null {
 	if (!sessionFile) return null;
 	const ref = normalizeSessionRef(sessionFile);
 	if (!ref) return null;
 	const explicit = sessionProjects[ref] ?? sessionProjects[basename(sessionFile)];
-	if (explicit) return normalizeProjectKey(explicit);
+	if (explicit) return canonicalProjectKey(explicit, catalog);
 	const brief = listConversationBriefs(app, conversationsFolder).find((b) => b.sessions.includes(ref));
-	return brief?.project ? normalizeProjectKey(brief.project) : null;
+	return brief?.project ? canonicalProjectKey(brief.project, catalog) : null;
+}
+
+/** Build a structured prompt that asks an agent to organize the workbench's project catalog via `obsidian_projects`. */
+export function buildOrganizeProjectsPrompt(opts: {
+	userInstruction: string;
+	projects: ProjectOption[];
+	catalog: ProjectCatalogConfig;
+	activeProject: string | null;
+}): string {
+	const lines = opts.projects.map((p) => {
+		const flags: string[] = [];
+		if (opts.activeProject && sameProject(p.key, opts.activeProject, opts.catalog)) flags.push("ACTIVE");
+		flags.push(p.loaded ? "loaded" : "unloaded");
+		if (p.hidden) flags.push("hidden");
+		if (p.group) flags.push(`group:${p.group}`);
+		if (p.folder) flags.push(`folder:${p.folder}`);
+		if (p.status) flags.push(`status:${p.status}`);
+		if (p.count > 0) flags.push(`refs:${p.count}`);
+		if (p.mergedCount > 0) flags.push(`merged:${p.mergedCount}`);
+		const labelPart = p.label !== projectDisplayName(p.key) ? ` (label: "${p.label}")` : "";
+		return `- ${p.key}${labelPart} [${flags.join(", ")}]`;
+	});
+
+	const existingMerges = Object.entries(opts.catalog.merges);
+	const mergesSection = existingMerges.length
+		? `\nCurrent merges (child -> parent):\n${existingMerges.map(([c, p]) => `- ${c} -> ${p}`).join("\n")}\n`
+		: "";
+
+	return [
+		`Organize my Agent Workbench projects according to this instruction:`,
+		``,
+		`> ${opts.userInstruction.trim()}`,
+		``,
+		`Current project catalog (${opts.projects.length} projects, ${opts.projects.filter((p) => p.loaded).length} loaded, ${opts.projects.filter((p) => p.hidden).length} hidden):`,
+		...lines,
+		mergesSection,
+		`Apply the organization directly using the \`obsidian_projects\` tool with \`mode: "organize"\`.`,
+		`Guidelines:`,
+		`- Use the exact project keys listed above (e.g. \`[[Projects/...]]\` or plain custom names).`,
+		`- \`loaded\`: projects that should stay loaded and pronounced at the top of the project dropdown.`,
+		`- \`groups\`: ordered array of \`{ name, projects }\` for organizing projects cleanly into categories.`,
+		`- \`hidden\`: projects to hide from the default unloaded list (e.g. archives, logs, finished/reference notes). Never put loaded projects in \`hidden\`.`,
+		`- \`merges\`: optional map of \`{ childKey: parentKey }\` to collapse related sub-notes/logs into one parent project.`,
+		`- \`labels\`: optional map of \`{ key: "Short Name" }\` for cleaner display names.`,
+		`- Inspect note frontmatter/contents with \`obsidian_note_info\` only if genuinely ambiguous.`,
+		`- After calling \`obsidian_projects\`, give a brief, clear summary of the changes (loaded projects, groups, merged notes, hidden count).`,
+	].join("\n");
 }

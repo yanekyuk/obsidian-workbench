@@ -120,6 +120,35 @@ const OBSIDIAN_TOOLS: McpToolDef[] = [
 			required: ["id"],
 		},
 	},
+	{
+		name: "obsidian_projects",
+		description: "List or organize Agent Workbench projects (loaded/unloaded state, named groups, hidden projects, custom labels, and child-to-parent merges).",
+		inputSchema: {
+			type: "object",
+			properties: {
+				mode: { type: "string", enum: ["list", "organize"], description: '"list" to inspect projects and current organization, or "organize" to update the catalog.' },
+				loaded: { type: "array", items: { type: "string" }, description: "Project keys to keep loaded and prominent at the top of the project dropdown." },
+				groups: {
+					type: "array",
+					items: {
+						type: "object",
+						properties: {
+							name: { type: "string" },
+							projects: { type: "array", items: { type: "string" } },
+						},
+						required: ["name", "projects"],
+					},
+					description: "Ordered list of named project groups.",
+				},
+				hidden: { type: "array", items: { type: "string" }, description: "Project keys to hide from the default unloaded list (still searchable)." },
+				labels: { type: "object", additionalProperties: { type: "string" }, description: "Optional custom short display labels keyed by project key." },
+				merges: { type: "object", additionalProperties: { type: "string" }, description: "Optional childKey -> parentKey map to collapse related sub-notes into one project." },
+				custom: { type: "array", items: { type: "string" }, description: "Optional virtual/custom project names to preserve." },
+				activeProject: { type: ["string", "null"], description: "Optional project key to activate, or null for All projects." },
+				replace: { type: "boolean", description: "If true, reset unspecified catalog fields instead of preserving them." },
+			},
+		},
+	},
 ];
 
 const BROWSER_TOOLS: McpToolDef[] = [

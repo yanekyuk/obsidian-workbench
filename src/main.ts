@@ -23,15 +23,23 @@ import {
 	stripFrontmatter,
 } from "./conversationBriefs";
 import {
+	DEFAULT_PROJECT_CATALOG,
+	applyProjectCatalogPatch,
+	buildOrganizeProjectsPrompt,
+	canonicalProjectKey,
 	listProjectOptions,
+	normalizeProjectCatalog,
 	normalizeProjectKey,
 	projectDisplayName,
 	projectForNote,
 	resolveSessionProject,
 	sameProject,
+	type ProjectCatalogConfig,
+	type ProjectCatalogPatch,
 	type ProjectOption,
 } from "./projectScope";
 import { pickOne, pickProject } from "./view/modals";
+import { promptCreateProject, promptOrganizeProjects } from "./view/ProjectModals";
 import { resolveEnv } from "./env";
 import { unusableMcpServers } from "./mcp";
 import { modelsFlagPatterns, readEnabledModels } from "./models";
@@ -65,7 +73,14 @@ export default class PiAgentPlugin extends Plugin {
 	settings: PiAgentSettings = DEFAULT_SETTINGS;
 	browser = new BrowserControl(this.app);
 	vaultSearch = new VaultSearch(this.app);
-	obsidian = new ObsidianControl(this.app, () => this.settings.commandAllowlist, this.vaultSearch);
+	obsidian = new ObsidianControl(this.app, () => this.settings.commandAllowlist, this.vaultSearch, {
+		list: () => ({
+			activeProject: this.activeProject,
+			catalog: this.projectCatalog,
+			projects: this.listProjects(),
+		}),
+		organize: (patch) => this.applyProjectOrganization(patch),
+	});
 	mcpBridge = new ObsidianMcpBridge(this.obsidian, this.browser, () => ({
 		obsidianControl: this.settings.obsidianControl,
 		browserControl: this.settings.browserControl,
@@ -98,27 +113,200 @@ export default class PiAgentPlugin extends Plugin {
 		return normalizeFolderPath(this.settings.conversationsFolder);
 	}
 
+	get projectCatalog(): ProjectCatalogConfig {
+		return normalizeProjectCatalog(this.settings.projectCatalog);
+	}
+
 	get activeProject(): string | null {
-		return normalizeProjectKey(this.settings.activeProject);
+		return canonicalProjectKey(this.settings.activeProject, this.projectCatalog);
 	}
 
 	async setActiveProject(project: string | null): Promise<void> {
-		const norm = normalizeProjectKey(project);
-		if (sameProject(this.settings.activeProject, norm) && Boolean(this.settings.activeProject) === Boolean(norm)) return;
+		const catalog = this.projectCatalog;
+		const norm = canonicalProjectKey(project, catalog);
+		const alreadyLoaded = !norm || catalog.loaded.some((k) => sameProject(k, norm, catalog));
+		if (
+			alreadyLoaded &&
+			sameProject(this.settings.activeProject, norm, catalog) &&
+			Boolean(this.settings.activeProject) === Boolean(norm)
+		) {
+			return;
+		}
+		if (norm && !alreadyLoaded) {
+			this.settings.projectCatalog = normalizeProjectCatalog({
+				...catalog,
+				loaded: [...catalog.loaded, norm],
+				hidden: catalog.hidden.filter((k) => !sameProject(k, norm, catalog)),
+			});
+		}
 		this.settings.activeProject = norm;
 		await this.saveSettings();
 		for (const view of this.chatViews()) view.onProjectScopeChanged();
 	}
 
+	async unloadProject(project: string): Promise<void> {
+		const catalog = this.projectCatalog;
+		const norm = canonicalProjectKey(project, catalog);
+		if (!norm) return;
+		for (const view of this.chatViews()) {
+			const ok = await view.unloadTabsForProject(norm);
+			if (!ok) return;
+		}
+		const remainingLoaded = catalog.loaded.filter((k) => !sameProject(k, norm, catalog));
+		this.settings.projectCatalog = normalizeProjectCatalog({
+			...catalog,
+			loaded: remainingLoaded,
+		});
+		if (this.activeProject && sameProject(this.activeProject, norm, catalog)) {
+			this.settings.activeProject = remainingLoaded[0] ?? null;
+		}
+		await this.saveSettings();
+		for (const view of this.chatViews()) view.onProjectScopeChanged();
+		new Notice(`Unloaded ${projectDisplayName(norm, this.projectCatalog)}.`);
+	}
+
+	async createProjectInteractive(initialName?: string): Promise<void> {
+		const catalog = this.projectCatalog;
+		const res = await promptCreateProject(this.app, {
+			initialName,
+			existingGroups: catalog.groups.map((g) => g.name),
+		});
+		if (!res) return;
+
+		let projectKey: string | null = null;
+		const custom = [...catalog.custom];
+
+		if (res.folder) {
+			const safeName = res.name.replace(/[\\/:*?"<>|]/g, "-").replace(/\s+/g, " ").trim();
+			if (!safeName) return;
+			const folder = normalizeFolderPath(res.folder);
+			if (folder && !this.app.vault.getAbstractFileByPath(folder)) {
+				await this.app.vault.createFolder(folder).catch(() => {});
+			}
+			const notePath = folder ? `${folder}/${safeName}.md` : `${safeName}.md`;
+			const existing = this.app.vault.getAbstractFileByPath(notePath);
+			if (!(existing instanceof TFile)) {
+				const today = new Date().toISOString().slice(0, 10);
+				const content = `---\ndate: ${today}\ntags:\n  - project\nstatus: active\n---\n\n`;
+				await this.app.vault.create(notePath, content);
+			}
+			projectKey = `[[${notePath.replace(/\.md$/i, "")}]]`;
+		} else {
+			projectKey = normalizeProjectKey(res.name);
+			if (projectKey && !custom.some((k) => sameProject(k, projectKey, catalog))) {
+				custom.push(projectKey);
+			}
+		}
+
+		if (!projectKey) return;
+
+		const groups = catalog.groups.map((g) => ({ name: g.name, projects: [...g.projects] }));
+		if (res.group) {
+			const existingGroup = groups.find((g) => g.name.toLowerCase() === res.group!.toLowerCase());
+			if (existingGroup) {
+				if (!existingGroup.projects.some((k) => sameProject(k, projectKey, catalog))) {
+					existingGroup.projects.push(projectKey);
+				}
+			} else {
+				groups.push({ name: res.group, projects: [projectKey] });
+			}
+		}
+
+		this.settings.projectCatalog = normalizeProjectCatalog({
+			...catalog,
+			loaded: [...catalog.loaded, projectKey],
+			custom,
+			groups,
+			hidden: catalog.hidden.filter((k) => !sameProject(k, projectKey, catalog)),
+		});
+		this.settings.activeProject = projectKey;
+		await this.saveSettings();
+		for (const view of this.chatViews()) view.onProjectScopeChanged();
+		new Notice(`Created and loaded project "${projectDisplayName(projectKey, this.projectCatalog)}".`);
+	}
+
+	async organizeProjectsInteractive(defaultBackend?: AgentBackend): Promise<void> {
+		const projects = this.listProjects();
+		const catalog = this.projectCatalog;
+		const action = await promptOrganizeProjects(this.app, {
+			projects,
+			catalog,
+			defaultBackend: defaultBackend ?? this.settings.backend,
+		});
+		if (!action) return;
+
+		if (action.kind === "unload-inactive") {
+			const active = this.activeProject;
+			const toUnload = catalog.loaded.filter((k) => !active || !sameProject(k, active, catalog));
+			for (const proj of toUnload) {
+				await this.unloadProject(proj);
+			}
+			if (!toUnload.length) new Notice("No other loaded projects to unload.");
+			return;
+		}
+
+		if (action.kind === "reset") {
+			const active = this.activeProject;
+			this.settings.projectCatalog = normalizeProjectCatalog({
+				...DEFAULT_PROJECT_CATALOG,
+				loaded: active ? [active] : [],
+				custom: catalog.custom,
+			});
+			await this.saveSettings();
+			for (const view of this.chatViews()) view.onProjectScopeChanged();
+			new Notice("Reset project groups, labels, merges, and hidden list.");
+			return;
+		}
+
+		const prompt = buildOrganizeProjectsPrompt({
+			userInstruction: action.instruction,
+			projects,
+			catalog,
+			activeProject: this.activeProject,
+		});
+		const view = await this.activateView();
+		if (!view) return;
+		await view.openFreshTabWithPrompt(prompt, {
+			backend: action.backend,
+			autoSend: true,
+			project: this.activeProject,
+		});
+	}
+
+	async applyProjectOrganization(
+		patch: ProjectCatalogPatch & { activeProject?: string | null; setActiveProject?: boolean },
+	): Promise<{ activeProject: string | null; catalog: ProjectCatalogConfig; projects: ProjectOption[] }> {
+		let next = applyProjectCatalogPatch(this.projectCatalog, patch);
+		let nextActive = patch.setActiveProject
+			? canonicalProjectKey(patch.activeProject, next)
+			: canonicalProjectKey(this.settings.activeProject, next);
+		if (nextActive && !next.loaded.some((k) => sameProject(k, nextActive, next))) {
+			next = normalizeProjectCatalog({
+				...next,
+				loaded: [...next.loaded, nextActive],
+				hidden: next.hidden.filter((k) => !sameProject(k, nextActive, next)),
+			});
+		}
+		this.settings.projectCatalog = next;
+		this.settings.activeProject = nextActive;
+		await this.saveSettings();
+		for (const view of this.chatViews()) view.onProjectScopeChanged();
+		return {
+			activeProject: this.activeProject,
+			catalog: this.projectCatalog,
+			projects: this.listProjects(),
+		};
+	}
+
 	projectOfSession(sessionFile: string | null): string | null {
-		return resolveSessionProject(this.app, sessionFile, this.settings.sessionProjects, this.conversationsFolder);
+		return resolveSessionProject(this.app, sessionFile, this.settings.sessionProjects, this.conversationsFolder, this.projectCatalog);
 	}
 
 	async setSessionProject(sessionFile: string | null, project: string | null): Promise<void> {
 		if (!sessionFile) return;
 		const ref = normalizeSessionRef(sessionFile);
 		if (!ref) return;
-		const norm = normalizeProjectKey(project);
+		const norm = canonicalProjectKey(project, this.projectCatalog);
 		if (norm) this.settings.sessionProjects[ref] = norm;
 		else delete this.settings.sessionProjects[ref];
 		await this.saveSettings();
@@ -126,15 +314,17 @@ export default class PiAgentPlugin extends Plugin {
 	}
 
 	listProjects(): ProjectOption[] {
+		const catalog = this.projectCatalog;
 		const options = listProjectOptions(this.app, {
 			conversationsFolder: this.conversationsFolder,
 			sessionProjects: this.settings.sessionProjects,
 			activeProject: this.activeProject,
+			catalog,
 		});
-		// Bump the currently open note's project to the top for quick one-click scoping.
-		const activeNoteProj = projectForNote(this.app, this.app.workspace.getActiveFile());
-		if (activeNoteProj) {
-			const idx = options.findIndex((o) => sameProject(o.key, activeNoteProj));
+		// Bump the active project to the very top of loaded projects.
+		const active = this.activeProject;
+		if (active) {
+			const idx = options.findIndex((o) => sameProject(o.key, active, catalog));
 			if (idx > 0) {
 				const [item] = options.splice(idx, 1);
 				options.unshift(item);
@@ -155,7 +345,7 @@ export default class PiAgentPlugin extends Plugin {
 		await this.setActiveProject(picked.project);
 		new Notice(
 			picked.project
-				? `Scoped workbench to ${projectDisplayName(picked.project)}.`
+				? `Scoped workbench to ${projectDisplayName(picked.project, this.projectCatalog)}.`
 				: "Project scope cleared (showing all projects).",
 		);
 	}
@@ -182,7 +372,17 @@ export default class PiAgentPlugin extends Plugin {
 				currentSettings.sessionProjects && typeof currentSettings.sessionProjects === "object"
 					? { ...currentSettings.sessionProjects }
 					: {},
+			projectCatalog: normalizeProjectCatalog(currentSettings.projectCatalog),
 		};
+		if (this.settings.activeProject) {
+			const normActive = canonicalProjectKey(this.settings.activeProject, this.settings.projectCatalog);
+			if (normActive && !this.settings.projectCatalog.loaded.some((k) => sameProject(k, normActive, this.settings.projectCatalog))) {
+				this.settings.projectCatalog = normalizeProjectCatalog({
+					...this.settings.projectCatalog,
+					loaded: [...this.settings.projectCatalog.loaded, normActive],
+				});
+			}
+		}
 		addIcon("pi", PI_ICON);
 		if (this.hasLocalFs) {
 			void resolveEnv(); // warm the shell PATH lookup before the first spawn
@@ -256,10 +456,23 @@ export default class PiAgentPlugin extends Plugin {
 		);
 		this.addCommand({
 			id: "switch-project",
-			name: "Switch active project scope",
+			name: "Switch project",
+			callback: async () => (await this.activateView())?.showProjects(),
+		});
+		this.addCommand({
+			id: "new-project",
+			name: "Create new project",
 			callback: async () => {
 				await this.activateView();
-				await this.pickWorkspaceProject();
+				await this.createProjectInteractive();
+			},
+		});
+		this.addCommand({
+			id: "organize-projects",
+			name: "Organize projects with prompt",
+			callback: async () => {
+				await this.activateView();
+				await this.organizeProjectsInteractive();
 			},
 		});
 		this.addCommand({

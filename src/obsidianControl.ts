@@ -1,5 +1,13 @@
 import { TFile, getAllTags, type App, type CachedMetadata } from "obsidian";
+import type { ProjectCatalogConfig, ProjectCatalogPatch, ProjectOption } from "./projectScope";
 import type { VaultSearch } from "./search/VaultSearch";
+
+export interface ProjectsBridge {
+	list(): { activeProject: string | null; catalog: ProjectCatalogConfig; projects: ProjectOption[] };
+	organize(
+		patch: ProjectCatalogPatch & { activeProject?: string | null; setActiveProject?: boolean },
+	): Promise<{ activeProject: string | null; catalog: ProjectCatalogConfig; projects: ProjectOption[] }>;
+}
 
 // The Obsidian end of pi's obsidian_* tools (pi-extension/obsidian.ts): search, the metadata
 // cache, property edits, the command palette. Requests arrive as a dialog request with this title
@@ -23,6 +31,15 @@ interface ObsidianRequest {
 	id?: string;
 	folder?: string;
 	limit?: number;
+	mode?: string;
+	loaded?: string[];
+	custom?: string[];
+	groups?: Array<{ name: string; projects: string[] }>;
+	hidden?: string[];
+	labels?: Record<string, string>;
+	merges?: Record<string, string>;
+	activeProject?: string | null;
+	replace?: boolean;
 }
 
 interface Command {
@@ -47,6 +64,7 @@ export class ObsidianControl {
 		private app: App,
 		private allowedCommands: () => string,
 		private vaultSearch: VaultSearch,
+		private projectsBridge?: ProjectsBridge,
 	) {}
 
 	// Always answers, with `{ error }` when something went wrong: pi is blocked on the reply.
@@ -75,6 +93,8 @@ export class ObsidianControl {
 				return this.commands(request.query ?? "");
 			case "run_command":
 				return this.runCommand(request.id ?? "");
+			case "projects":
+				return this.projects(request);
 			default:
 				throw new Error(`Unknown Obsidian action: ${String(request.action)}`);
 		}
@@ -198,5 +218,37 @@ export class ObsidianControl {
 		const registry = (this.app as CommandsApp).commands;
 		if (!registry?.executeCommandById?.(id)) throw new Error(`${command.name} can't run right now; it may need an editor or a selection.`);
 		return { ran: `${command.name} (${id})` };
+	}
+
+	private async projects(request: ObsidianRequest): Promise<Record<string, unknown>> {
+		if (!this.projectsBridge) throw new Error("Project organization is not available in this context.");
+		const mode = request.mode ?? "list";
+		if (mode === "list") {
+			return this.projectsBridge.list() as unknown as Record<string, unknown>;
+		}
+		if (mode === "organize") {
+			const hasActive = Object.prototype.hasOwnProperty.call(request, "activeProject");
+			const updated = await this.projectsBridge.organize({
+				loaded: request.loaded,
+				custom: request.custom,
+				groups: request.groups,
+				hidden: request.hidden,
+				labels: request.labels,
+				merges: request.merges,
+				replace: Boolean(request.replace),
+				setActiveProject: hasActive,
+				activeProject: request.activeProject,
+			});
+			return {
+				ok: true,
+				activeProject: updated.activeProject,
+				loadedCount: updated.catalog.loaded.length,
+				groupCount: updated.catalog.groups.length,
+				hiddenCount: updated.catalog.hidden.length,
+				mergeCount: Object.keys(updated.catalog.merges).length,
+				catalog: updated.catalog,
+			};
+		}
+		throw new Error(`Unknown projects mode: ${String(mode)}. Use "list" or "organize".`);
 	}
 }

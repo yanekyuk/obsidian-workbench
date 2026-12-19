@@ -1,11 +1,12 @@
 import { ItemView, Menu, Notice, TFile, setIcon, type ViewStateResult, type WorkspaceLeaf } from "obsidian";
 import type PiAgentPlugin from "../main";
 import { listConversationBriefs, updateBriefStatus, type BriefStatus, type ConversationBrief } from "../conversationBriefs";
-import { projectDisplayName, projectForNote, resolveProjectFile, sameProject } from "../projectScope";
+import { projectDisplayName, projectForNote, resolveProjectFile, sameProject, type ProjectOption } from "../projectScope";
 import { backendLabel, type AgentBackend } from "../rpc/AgentClient";
 import type { SessionSummary } from "../sessions";
 import { ChatSession, type SessionHost } from "./ChatSession";
 import { confirmAction } from "./modals";
+import { ProjectSwitcher } from "./ProjectSwitcher";
 import { savedTabsFrom, type SavedTab } from "./savedTabs";
 import { SessionsDrawer, type DrawerMode } from "./SessionsDrawer";
 import { TabSwitcher, renderStatus, summarize } from "./TabSwitcher";
@@ -33,6 +34,7 @@ export class ChatView extends ItemView {
 	private sessionsBtn!: HTMLElement;
 	private reloadBtn!: HTMLElement;
 	private drawer!: SessionsDrawer;
+	private projectSwitcher!: ProjectSwitcher;
 	private switcher!: TabSwitcher;
 
 	constructor(
@@ -116,6 +118,7 @@ export class ChatView extends ItemView {
 	}
 
 	async onClose(): Promise<void> {
+		this.projectSwitcher.close();
 		this.switcher.close();
 		await Promise.all(this.tabs.map((tab) => tab.dispose()));
 	}
@@ -153,16 +156,11 @@ export class ChatView extends ItemView {
 		menu.addItem((i) => i.setTitle("New Agy tab").setIcon("sparkles").onClick(() => this.newTab("acp")));
 		if (this.tabs.length > 1) menu.addItem((i) => i.setTitle("Close tab").setIcon("x").onClick(() => void this.closeTab(tab)));
 		menu.addSeparator();
-		const activeScope = this.plugin.activeProject;
+		menu.addItem((i) => i.setTitle("New project…").setIcon("folder-plus").onClick(() => void this.plugin.createProjectInteractive()));
+		menu.addItem((i) => i.setTitle("Organize projects…").setIcon("sparkles").onClick(() => void this.plugin.organizeProjectsInteractive(tab.backend)));
 		menu.addItem((i) =>
 			i
-				.setTitle(activeScope ? `Project scope: ${projectDisplayName(activeScope)}…` : "Switch project scope…")
-				.setIcon("folder")
-				.onClick(() => void this.plugin.pickWorkspaceProject()),
-		);
-		menu.addItem((i) =>
-			i
-				.setTitle(tab.project ? `Tab project: ${projectDisplayName(tab.project)}…` : "Set project for this tab…")
+				.setTitle(tab.project ? `Move tab to project (${projectDisplayName(tab.project, this.plugin.projectCatalog)})…` : "Assign tab to project…")
 				.setIcon("tag")
 				.onClick(() => void tab.pickProject()),
 		);
@@ -209,21 +207,34 @@ export class ChatView extends ItemView {
 		const toolbar = root.createDiv({ cls: "pi-toolbar" });
 		this.projectEl = toolbar.createEl("button", {
 			cls: "pi-toolbar-project clickable-icon",
-			attr: { type: "button", "aria-label": "Project scope" },
+			attr: { type: "button", "aria-label": "Select project" },
 		});
-		this.projectEl.addEventListener("click", (evt) => this.onProjectPillClick(evt));
+		this.projectEl.addEventListener("click", () => {
+			this.switcher.close();
+			this.projectSwitcher.toggle();
+		});
+		this.projectEl.addEventListener("keydown", (evt) => {
+			if (evt.key !== "Enter" && evt.key !== " " && evt.key !== "ArrowDown") return;
+			evt.preventDefault();
+			this.switcher.close();
+			this.projectSwitcher.open();
+		});
 		this.projectSepEl = toolbar.createSpan({ cls: "pi-toolbar-sep", text: "→" });
-		this.titleEl = toolbar.createDiv({ cls: "pi-toolbar-title", attr: { "aria-label": "Open tabs", role: "button", tabindex: "0" } });
+		this.titleEl = toolbar.createDiv({ cls: "pi-toolbar-title", attr: { "aria-label": "Conversations", role: "button", tabindex: "0" } });
 		this.backendEl = this.titleEl.createSpan({ cls: "pi-backend-badge" });
 		this.nameEl = this.titleEl.createSpan({ cls: "pi-toolbar-name" });
 		setIcon(this.titleEl.createSpan({ cls: "pi-icon" }), "chevron-down");
 		this.othersEl = this.titleEl.createSpan({ cls: "pi-toolbar-others" });
 		renderStatus(this.othersEl.createSpan({ cls: "pi-tab-status" }), "idle");
 		this.othersCountEl = this.othersEl.createSpan();
-		this.titleEl.addEventListener("click", () => this.switcher.toggle());
+		this.titleEl.addEventListener("click", () => {
+			this.projectSwitcher.close();
+			this.switcher.toggle();
+		});
 		this.titleEl.addEventListener("keydown", (evt) => {
 			if (evt.key !== "Enter" && evt.key !== " " && evt.key !== "ArrowDown") return;
 			evt.preventDefault();
+			this.projectSwitcher.close();
 			this.switcher.open();
 		});
 
@@ -243,10 +254,26 @@ export class ChatView extends ItemView {
 			menu.showAtMouseEvent(evt);
 		});
 
+		this.projectSwitcher = new ProjectSwitcher(toolbar, this.projectEl, {
+			projects: () => this.plugin.listProjects(),
+			catalog: () => this.plugin.projectCatalog,
+			activeProject: () => this.plugin.activeProject,
+			tabs: () => this.tabs,
+			selectProject: (project) => this.plugin.setActiveProject(project),
+			unloadProject: (project) => this.plugin.unloadProject(project),
+			openProjectNote: (option: ProjectOption) => {
+				const file = resolveProjectFile(this.app, option.key);
+				if (file) void this.app.workspace.getLeaf("tab").openFile(file);
+			},
+			createProject: (initialName) => void this.plugin.createProjectInteractive(initialName),
+			organizeProjects: () => void this.plugin.organizeProjectsInteractive(this.active?.backend),
+		});
+
 		this.switcher = new TabSwitcher(toolbar, this.titleEl, {
 			tabs: () => this.tabs,
 			active: () => this.active,
 			activeProject: () => this.plugin.activeProject,
+			projectCatalog: () => this.plugin.projectCatalog,
 			select: (tab) => this.activate(tab),
 			close: (tab) => void this.closeTab(tab),
 			reload: (tab) => void (tab === this.active ? this.reload() : tab.reload()),
@@ -259,7 +286,8 @@ export class ChatView extends ItemView {
 			loadBriefs: () => listConversationBriefs(this.app, this.plugin.conversationsFolder),
 			conversationsFolder: () => this.plugin.conversationsFolder,
 			activeProject: () => this.plugin.activeProject,
-			activeNoteProject: () => projectForNote(this.app, this.app.workspace.getActiveFile()),
+			projectCatalog: () => this.plugin.projectCatalog,
+			activeNoteProject: () => projectForNote(this.app, this.app.workspace.getActiveFile(), undefined, this.plugin.projectCatalog),
 			projectOfSession: (path) => this.plugin.projectOfSession(path),
 			setActiveProject: (project) => void this.plugin.setActiveProject(project),
 			pickWorkspaceProject: () => void this.plugin.pickWorkspaceProject(),
@@ -288,71 +316,38 @@ export class ChatView extends ItemView {
 		this.tabsEl = root.createDiv({ cls: "pi-tabs" });
 	}
 
-	private onProjectPillClick(evt: MouseEvent): void {
-		const workspaceProj = this.plugin.activeProject;
-		const tabProj = this.active?.project ?? null;
-		const shownProj = workspaceProj ?? tabProj;
-		if (!shownProj) {
-			void this.plugin.pickWorkspaceProject();
-			return;
-		}
-		const menu = new Menu();
-		menu.addItem((i) =>
-			i.setTitle("Switch project scope…").setIcon("folder").onClick(() => void this.plugin.pickWorkspaceProject()),
-		);
-		if (!workspaceProj && tabProj) {
-			menu.addItem((i) =>
-				i
-					.setTitle(`Scope workbench to "${projectDisplayName(tabProj)}"`)
-					.setIcon("filter")
-					.onClick(() => void this.plugin.setActiveProject(tabProj)),
-			);
-		}
-		if (workspaceProj) {
-			menu.addItem((i) =>
-				i.setTitle("Show all projects (clear scope)").setIcon("x").onClick(() => void this.plugin.setActiveProject(null)),
-			);
-		}
-		const noteFile = resolveProjectFile(this.app, shownProj);
-		if (noteFile) {
-			menu.addItem((i) =>
-				i
-					.setTitle(`Open "${noteFile.basename}"`)
-					.setIcon("file-text")
-					.onClick(() => void this.app.workspace.getLeaf("tab").openFile(noteFile)),
-			);
-		}
-		menu.addSeparator();
-		menu.addItem((i) =>
-			i.setTitle("Set project for this tab…").setIcon("tag").onClick(() => void this.setCurrentTabProject()),
-		);
-		menu.showAtMouseEvent(evt);
-	}
-
 	private renderTitle(): void {
 		const workspaceProj = this.plugin.activeProject;
-		const tabProj = this.active?.project ?? null;
-		const shownProj = workspaceProj ?? tabProj;
+		const catalog = this.plugin.projectCatalog;
 		this.projectEl.empty();
 		this.projectEl.toggleClass("is-scoped", Boolean(workspaceProj));
-		this.projectEl.toggleClass("is-tab-only", !workspaceProj && Boolean(tabProj));
-		this.projectEl.toggleClass("is-empty", !shownProj);
-		if (shownProj) {
-			const label = projectDisplayName(shownProj);
-			setIcon(this.projectEl.createSpan({ cls: "pi-icon" }), "folder");
+		this.projectEl.toggleClass("is-all", !workspaceProj);
+
+		const otherProjectTabs = workspaceProj
+			? this.tabs.filter((tab) => !sameProject(tab.project, workspaceProj, catalog))
+			: [];
+		const otherProjAttention = summarize(otherProjectTabs);
+
+		if (workspaceProj) {
+			const label = projectDisplayName(workspaceProj, catalog);
+			setIcon(this.projectEl.createSpan({ cls: "pi-icon" }), "folder-open");
 			this.projectEl.createSpan({ cls: "pi-toolbar-project-name", text: label });
+			setIcon(this.projectEl.createSpan({ cls: "pi-icon pi-toolbar-chevron" }), "chevron-down");
+			if (otherProjAttention) {
+				const mark = this.projectEl.createSpan({ cls: "pi-tab-status pi-toolbar-project-status" });
+				renderStatus(mark, otherProjAttention.status);
+			}
 			this.projectEl.setAttr(
 				"aria-label",
-				workspaceProj
-					? `Active project scope: ${label} (unrelated open notes are not auto-shared). Click to change.`
-					: `Tab project: ${label}. Click to scope workbench or change.`,
+				`Project: ${label}${otherProjAttention ? ` (${otherProjAttention.label})` : ""}. Click to switch, load/unload, create, or organize projects.`,
 			);
-			this.projectSepEl.show();
 		} else {
-			setIcon(this.projectEl.createSpan({ cls: "pi-icon" }), "folder");
-			this.projectEl.setAttr("aria-label", "Scope workbench to a project…");
-			this.projectSepEl.hide();
+			setIcon(this.projectEl.createSpan({ cls: "pi-icon" }), "layers");
+			this.projectEl.createSpan({ cls: "pi-toolbar-project-name", text: "All projects" });
+			setIcon(this.projectEl.createSpan({ cls: "pi-icon pi-toolbar-chevron" }), "chevron-down");
+			this.projectEl.setAttr("aria-label", "All projects. Click to select, load, create, or organize projects.");
 		}
+		this.projectSepEl.show();
 
 		const backend = this.active?.backend ?? this.plugin.settings.backend;
 		const label = backendLabel(backend);
@@ -360,7 +355,11 @@ export class ChatView extends ItemView {
 		this.backendEl.dataset.backend = backend;
 		this.nameEl.setText(this.active?.title ?? "New session");
 		this.reloadBtn.setAttr("aria-label", `Reload ${label} (/reload)`);
-		const others = summarize(this.tabs.filter((tab) => tab !== this.active));
+
+		const scopedOtherTabs = this.tabs.filter(
+			(tab) => tab !== this.active && (!workspaceProj || sameProject(tab.project, workspaceProj, catalog)),
+		);
+		const others = summarize(scopedOtherTabs);
 		this.othersEl.toggle(others !== null);
 		if (others) {
 			renderStatus(this.othersEl.firstElementChild as HTMLElement, others.status);
@@ -372,14 +371,71 @@ export class ChatView extends ItemView {
 	onProjectScopeChanged(): void {
 		if (!this.titleEl) return;
 		const scope = this.plugin.activeProject;
-		if (scope && this.active && !sameProject(this.active.project, scope)) {
-			const matching = this.tabs.find((tab) => sameProject(tab.project, scope));
-			if (matching) this.activate(matching);
+		const catalog = this.plugin.projectCatalog;
+		if (this.ready && scope && (!this.active || !sameProject(this.active.project, scope, catalog))) {
+			const matching = this.tabs.find((tab) => sameProject(tab.project, scope, catalog));
+			if (matching) {
+				this.activate(matching);
+			} else {
+				this.newTab(this.active?.backend, scope);
+			}
+		} else if (this.ready && !this.active) {
+			const fallback = this.tabs[0] ?? this.addTab({ sessionFile: null, project: scope }, false);
+			this.activate(fallback);
 		}
 		this.renderTitle();
 		this.active?.renderNoteChip();
 		this.switcher.update();
+		this.projectSwitcher.update();
 		if (this.drawer.isOpen) void this.drawer.refresh();
+	}
+
+	/** Unload every open tab belonging to `project` (disposing empty ones, sleeping saved ones). Returns false if user cancelled on a busy tab. */
+	async unloadTabsForProject(project: string): Promise<boolean> {
+		const catalog = this.plugin.projectCatalog;
+		const matching = this.tabs.filter((tab) => sameProject(tab.project, project, catalog));
+		if (!matching.length) return true;
+		const busy = matching.filter((tab) => tab.isBusy);
+		if (busy.length) {
+			const ok = await confirmAction(
+				this.app,
+				`Unload "${projectDisplayName(project, catalog)}"?`,
+				`${busy.length === 1 ? `An agent is still working in "${busy[0].title}".` : `${busy.length} conversations are still working in this project.`} Unloading will stop ${busy.length === 1 ? "it" : "them"}.`,
+				"Stop and unload",
+			);
+			if (!ok) return false;
+		}
+		let hidActive = false;
+		for (const tab of matching) {
+			if (tab.heldSessionFile === null && tab.isEmpty) {
+				const idx = this.tabs.indexOf(tab);
+				if (idx !== -1) this.tabs.splice(idx, 1);
+				if (tab === this.active) {
+					this.active = null;
+					hidActive = true;
+				}
+				await tab.dispose();
+			} else {
+				if (tab === this.active) {
+					tab.hide();
+					this.active = null;
+					hidActive = true;
+				}
+				await tab.unload();
+			}
+		}
+		if (hidActive) {
+			const next =
+				this.tabs.find((t) => !sameProject(t.project, project, catalog)) ??
+				this.tabs[0] ??
+				this.addTab({ sessionFile: null, project: null }, false);
+			if (next) this.activate(next);
+		}
+		this.app.workspace.requestSaveLayout();
+		this.renderTitle();
+		this.switcher.update();
+		this.projectSwitcher.update();
+		return true;
 	}
 
 	// ---------------------------------------------------------------- tabs
@@ -395,7 +451,14 @@ export class ChatView extends ItemView {
 		// Each session file gets one pi, whichever panel asks first.
 		for (const tab of wanted) if (this.plugin.canRestoreTab(tab.sessionFile)) this.addTab(tab, false);
 		const lastActive = this.saved?.tabs[this.saved.active]?.sessionFile;
-		this.activate(this.tabs.find((tab) => tab.heldSessionFile === lastActive) ?? this.tabs[0] ?? this.addTab({ sessionFile: null }, false));
+		const scope = this.plugin.activeProject;
+		const catalog = this.plugin.projectCatalog;
+		const scoped = scope ? this.tabs.filter((tab) => sameProject(tab.project, scope, catalog)) : this.tabs;
+		const initial =
+			scoped.find((tab) => tab.heldSessionFile === lastActive) ??
+			scoped[0] ??
+			this.addTab({ sessionFile: null, project: scope }, false);
+		this.activate(initial);
 	}
 
 	refreshSessions(): void {
@@ -432,6 +495,7 @@ export class ChatView extends ItemView {
 		if (!this.titleEl) return;
 		this.renderTitle();
 		this.switcher.update();
+		this.projectSwitcher.update();
 		this.plugin.statusBar.refresh();
 		// Refreshes the workspace tab's title, which shows the session name.
 		(this.leaf as WorkspaceLeaf & { updateHeader?: () => void }).updateHeader?.();
@@ -454,14 +518,20 @@ export class ChatView extends ItemView {
 		this.activate(tab);
 	}
 
-	// A new tab beside the ones that are open. An empty one with the same backend is reused.
+	// A new tab beside the ones that are open. An empty one with the same backend and compatible project is reused.
 	newTab(backend?: AgentBackend, project?: string | null): void {
 		this.init();
 		const targetBackend = backend ?? this.plugin.settings.backend;
 		const targetProject = project !== undefined ? project : this.plugin.activeProject;
-		const empty =
-			(this.active?.isEmpty && this.active.backend === targetBackend ? this.active : null) ??
-			this.tabs.find((tab) => tab.isEmpty && tab.backend === targetBackend);
+		const catalog = this.plugin.projectCatalog;
+		const reusable = (tab: ChatSession | null): tab is ChatSession =>
+			Boolean(
+				tab &&
+					tab.isEmpty &&
+					tab.backend === targetBackend &&
+					(targetProject ? !tab.project || sameProject(tab.project, targetProject, catalog) : !tab.project),
+			);
+		const empty = (reusable(this.active) ? this.active : null) ?? this.tabs.find((tab) => reusable(tab));
 		if (empty) {
 			if (targetProject !== undefined) void empty.setProject(targetProject);
 			this.activate(empty);
@@ -479,7 +549,12 @@ export class ChatView extends ItemView {
 		this.tabs.splice(index, 1);
 		if (tab === this.active) {
 			this.active = null;
-			this.activate(this.tabs[Math.min(index, this.tabs.length - 1)] ?? this.addTab({ sessionFile: null }, false));
+			const scope = this.plugin.activeProject;
+			const catalog = this.plugin.projectCatalog;
+			const nextInScope = scope
+				? this.tabs.find((t) => sameProject(t.project, scope, catalog)) ?? this.addTab({ sessionFile: null, project: scope }, false)
+				: this.tabs[Math.min(index, this.tabs.length - 1)] ?? this.addTab({ sessionFile: null }, false);
+			this.activate(nextInScope);
 		}
 		this.onTabChanged(tab);
 		this.app.workspace.requestSaveLayout();
@@ -508,10 +583,17 @@ export class ChatView extends ItemView {
 		const holderAfterCheck = this.plugin.holderOf(path);
 		if (holderAfterCheck) return holderAfterCheck.view.revealTab(holderAfterCheck.tab);
 		const targetBackend: AgentBackend = path.startsWith("acp:") ? "acp" : "pi";
+		const sessionProj = this.plugin.projectOfSession(path);
+		const scope = this.plugin.activeProject;
+		const catalog = this.plugin.projectCatalog;
+		if (scope && !sameProject(sessionProj, scope, catalog)) {
+			// Ensure the opened conversation is visible in the active project's dropdown.
+			await this.plugin.setActiveProject(sessionProj);
+		}
 		const empty =
 			(this.active?.isEmpty && this.active.backend === targetBackend ? this.active : null) ??
 			this.tabs.find((tab) => tab.isEmpty && tab.backend === targetBackend);
-		if (!empty) return void this.addTab({ sessionFile: path, backend: targetBackend });
+		if (!empty) return void this.addTab({ sessionFile: path, backend: targetBackend, project: sessionProj });
 		this.activate(empty);
 		await empty.load(path);
 	}
@@ -519,6 +601,7 @@ export class ChatView extends ItemView {
 	toggleSessions(mode?: DrawerMode): void {
 		this.init();
 		if (this.drawer.isOpen && !mode) return this.drawer.close();
+		this.projectSwitcher.close();
 		this.switcher.close();
 		this.active?.hide();
 		this.contentEl.addClass("is-showing-sessions");
@@ -622,7 +705,15 @@ export class ChatView extends ItemView {
 	showTabs(): void {
 		this.init();
 		this.drawer.close();
+		this.projectSwitcher.close();
 		this.switcher.open();
+	}
+
+	showProjects(): void {
+		this.init();
+		this.drawer.close();
+		this.switcher.close();
+		this.projectSwitcher.open();
 	}
 
 	closeCurrentTab(): Promise<void> {

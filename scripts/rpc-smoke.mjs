@@ -58,7 +58,8 @@ export { parseTranscript, isTranscriptFinished, parentTranscriptReceivedFrom, fi
 export { formatUnifiedDiff, buildPriorConversationContext } from ${JSON.stringify(join(root, "src/rpc/AcpClient.ts"))};
 export { PiRemoteServer } from ${JSON.stringify(join(root, "src/remote/server.ts"))};
 export { PiRemoteClient } from ${JSON.stringify(join(root, "src/remote/client.ts"))};
-export { DEFAULT_SERVER_PORT, generateServerToken, tokensMatch, normalizeHttpUrl, normalizeWsUrl } from ${JSON.stringify(join(root, "src/remote/ws.ts"))};`,
+export { DEFAULT_SERVER_PORT, generateServerToken, tokensMatch, normalizeHttpUrl, normalizeWsUrl } from ${JSON.stringify(join(root, "src/remote/ws.ts"))};
+export { DEFAULT_PROJECT_CATALOG, normalizeProjectCatalog, applyProjectCatalogPatch, canonicalProjectKey, sameProject, projectDisplayName, isProjectLoaded, isProjectHidden, projectGroupOf, buildOrganizeProjectsPrompt } from ${JSON.stringify(join(root, "src/projectScope.ts"))};`,
 );
 // sessions.ts reaches prompt.ts, which imports the Obsidian API; outside the app a stub will do.
 const obsidianStub = {
@@ -74,7 +75,7 @@ const obsidianStub = {
 };
 const outfile = join(work, "bundle.mjs");
 await esbuild.build({ entryPoints: [entry], bundle: true, platform: "node", format: "esm", outfile, logLevel: "error", plugins: [obsidianStub, bundledFiles] });
-const { PiRpcClient, Requirements, resolveEnv, sharedPiEnvironment, environmentForShell, DEFAULT_SETTINGS, listSessions, splitHeader, splitPreviews, parseOptions, parseMultiSelect, parseElicitationFields, parsePiList, findRequired, manualInstallCommands, REQUIRED_PACKAGES, SKILLS_PACKAGE, OBSIDIAN_SKILLS, tasksFrom, TOOL_RENDERERS, vaultMcpServers, probeMcp, unusableMcpServers, hasLegacyMcpCommand, summarize, scopeModels, backendLabel, savedTabsFrom, panelsIn, extractBundledFiles, USER_AGENT_DIR, HARNESS_AGENT_DIR, prepareAgentDir, sessionDirFor, disabled, enabled, isDisabled, loadsAllSkills, readPackageEntries, replacePackageEntry, splitTitle, markdownOf, commandAllowed, snapshotBefore, snapshotAfter, unchangedSince, transcriptMarkdown, resolveLinked, sessionDirs, activeBranchesOf, activePathOf, branchTurnsOf, cleanBranchSummary, entryIdOf, BRANCH_ANCHOR_TYPE, BRANCH_START_TYPE, buildSystemPrompt, DEFAULT_SHELL_TIMEOUT_SECONDS, TREE_COMMAND, rewordMessage, withContext, SearchIndex, trimToolOutput, lineHash, formatHashlines, applyHashlineEdits, capMcpText, extractTouchedPath, runVerifyCommand, formatVerifyRetryPrompt, LoopGuard, appendFriction, buildRetroPrompt, buildHandoffPrompt, buildEvaluatorPrompt, parseTranscript, isTranscriptFinished, parentTranscriptReceivedFrom, findSubagentConversationIdInParent, resolveSubagentTranscriptPath, checkSubagentFinished, formatUnifiedDiff, buildPriorConversationContext, PiRemoteServer, PiRemoteClient, DEFAULT_SERVER_PORT, generateServerToken, tokensMatch, normalizeHttpUrl, normalizeWsUrl } =
+const { PiRpcClient, Requirements, resolveEnv, sharedPiEnvironment, environmentForShell, DEFAULT_SETTINGS, listSessions, splitHeader, splitPreviews, parseOptions, parseMultiSelect, parseElicitationFields, parsePiList, findRequired, manualInstallCommands, REQUIRED_PACKAGES, SKILLS_PACKAGE, OBSIDIAN_SKILLS, tasksFrom, TOOL_RENDERERS, vaultMcpServers, probeMcp, unusableMcpServers, hasLegacyMcpCommand, summarize, scopeModels, backendLabel, savedTabsFrom, panelsIn, extractBundledFiles, USER_AGENT_DIR, HARNESS_AGENT_DIR, prepareAgentDir, sessionDirFor, disabled, enabled, isDisabled, loadsAllSkills, readPackageEntries, replacePackageEntry, splitTitle, markdownOf, commandAllowed, snapshotBefore, snapshotAfter, unchangedSince, transcriptMarkdown, resolveLinked, sessionDirs, activeBranchesOf, activePathOf, branchTurnsOf, cleanBranchSummary, entryIdOf, BRANCH_ANCHOR_TYPE, BRANCH_START_TYPE, buildSystemPrompt, DEFAULT_SHELL_TIMEOUT_SECONDS, TREE_COMMAND, rewordMessage, withContext, SearchIndex, trimToolOutput, lineHash, formatHashlines, applyHashlineEdits, capMcpText, extractTouchedPath, runVerifyCommand, formatVerifyRetryPrompt, LoopGuard, appendFriction, buildRetroPrompt, buildHandoffPrompt, buildEvaluatorPrompt, parseTranscript, isTranscriptFinished, parentTranscriptReceivedFrom, findSubagentConversationIdInParent, resolveSubagentTranscriptPath, checkSubagentFinished, formatUnifiedDiff, buildPriorConversationContext, PiRemoteServer, PiRemoteClient, DEFAULT_SERVER_PORT, generateServerToken, tokensMatch, normalizeHttpUrl, normalizeWsUrl, DEFAULT_PROJECT_CATALOG, normalizeProjectCatalog, applyProjectCatalogPatch, canonicalProjectKey, sameProject, projectDisplayName, isProjectLoaded, isProjectHidden, projectGroupOf, buildOrganizeProjectsPrompt } =
 	await import(pathToFileURL(outfile).href);
 
 const withPrompt = process.argv.includes("--prompt");
@@ -651,6 +652,34 @@ const check = (ok, label, detail = "") => {
 	const old = panelsIn(layout, "pi-agent-chat");
 	check(old.length === 1 && old[0].id === "old1" && old[0].tabs.map((t) => t.title).join() === "A,B", "old panels are found in a saved layout by view type; a pane whose state isn't ours is left out");
 	check(savedTabsFrom({ fresh: true })?.tabs.length === 0 && savedTabsFrom({}) === null && savedTabsFrom(null) === null, "saved tabs: fresh panel vs. no saved state");
+}
+
+// ---- projects: loaded/unloaded catalog, merges, labels, groups, organize prompt
+{
+	const cat = normalizeProjectCatalog({
+		loaded: ["[[Projects/Agent Workbench]]", "Projects/Agent Workbench.md"],
+		hidden: ["[[Projects/Agent Workbench]]", "[[Projects/Old Archive]]"],
+		groups: [{ name: "Coding", projects: ["[[Projects/Agent Workbench]]", "[[Projects/Engram]]"] }],
+		labels: { "[[Projects/GTA VI larp runbook]]": "GTA VI" },
+		merges: { "[[Projects/GTA VI logs]]": "[[Projects/GTA VI larp runbook]]" },
+	});
+	check(cat.loaded.length === 1 && cat.loaded[0] === "[[Projects/Agent Workbench]]", "projects: loaded list deduplicates equivalent paths and wikilinks");
+	check(!isProjectHidden("[[Projects/Agent Workbench]]", cat) && isProjectHidden("[[Projects/Old Archive]]", cat), "projects: loaded project is never hidden");
+	check(canonicalProjectKey("[[Projects/GTA VI logs]]", cat) === "[[Projects/GTA VI larp runbook]]", "projects: merges map child note to parent project");
+	check(sameProject("[[Projects/GTA VI logs]]", "[[Projects/GTA VI larp runbook]]", cat), "projects: sameProject honors catalog merges");
+	check(projectDisplayName("[[Projects/GTA VI logs]]", cat) === "GTA VI", "projects: display name resolves through merge to custom label");
+	check(projectGroupOf("[[Projects/Engram]]", cat) === "Coding" && isProjectLoaded("[[Projects/Agent Workbench]]", cat), "projects: group and loaded lookup work");
+	const patched = applyProjectCatalogPatch(cat, { loaded: ["[[Projects/Engram]]"] });
+	check(isProjectLoaded("[[Projects/Engram]]", patched) && !isProjectLoaded("[[Projects/Agent Workbench]]", patched) && patched.groups.length === 1, "projects: partial patch updates loaded while preserving groups");
+	const reset = applyProjectCatalogPatch(cat, { loaded: [], replace: true });
+	check(reset.loaded.length === 0 && reset.groups.length === 0 && Object.keys(reset.merges).length === 0, "projects: replace patch resets unspecified catalog fields");
+	const prompt = buildOrganizeProjectsPrompt({
+		userInstruction: "Group by theme",
+		projects: [{ key: "[[Projects/Engram]]", label: "Engram", notePath: "Projects/Engram.md", folder: "Projects", status: "active", count: 2, loaded: true, hidden: false, group: "Coding", mergedCount: 0 }],
+		catalog: cat,
+		activeProject: "[[Projects/Engram]]",
+	});
+	check(prompt.includes("obsidian_projects") && prompt.includes("Group by theme") && prompt.includes("[[Projects/Engram]]"), "projects: organize prompt includes instruction, catalog, and obsidian_projects tool guidance");
 }
 
 // ---- question cards: the panel's decoder against the real encoder in rpiv-ask-user-question

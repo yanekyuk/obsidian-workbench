@@ -1,5 +1,5 @@
 import { setIcon } from "obsidian";
-import { projectDisplayName, sameProject } from "../projectScope";
+import { projectDisplayName, sameProject, type ProjectCatalogConfig } from "../projectScope";
 import type { AgentBackend } from "../rpc/AgentClient";
 import type { ChatSession, TabStatus } from "./ChatSession";
 
@@ -37,6 +37,7 @@ export interface SwitcherHost {
 	tabs(): ChatSession[];
 	active(): ChatSession | null;
 	activeProject(): string | null;
+	projectCatalog(): ProjectCatalogConfig;
 	select(tab: ChatSession): void;
 	close(tab: ChatSession): void;
 	reload(tab: ChatSession): void;
@@ -102,35 +103,33 @@ export class TabSwitcher {
 		this.el.hide();
 	}
 
-	private orderedTabs(): { inScope: ChatSession[]; other: ChatSession[]; scope: string | null } {
+	private scopedTabs(): { visible: ChatSession[]; scope: string | null } {
 		const tabs = this.host.tabs();
 		const scope = this.host.activeProject();
-		if (!scope) return { inScope: tabs, other: [], scope: null };
-		const inScope: ChatSession[] = [];
-		const other: ChatSession[] = [];
-		for (const tab of tabs) {
-			if (sameProject(tab.project, scope)) inScope.push(tab);
-			else other.push(tab);
-		}
-		return { inScope, other, scope };
+		if (!scope) return { visible: tabs, scope: null };
+		const catalog = this.host.projectCatalog();
+		return {
+			visible: tabs.filter((tab) => sameProject(tab.project, scope, catalog)),
+			scope,
+		};
 	}
 
 	// Tabs keep working while the list is open. Rows are patched in place rather than rebuilt,
 	// so a status change can't pull a row out from under a click.
 	update(): void {
 		if (!this.isOpen) return;
-		const { inScope, other, scope } = this.orderedTabs();
-		const ordered = [...inScope, ...other];
-		if (scope !== this.builtScope || ordered.length !== this.rows.length || ordered.some((tab, i) => this.rows[i].tab !== tab)) {
+		const { visible, scope } = this.scopedTabs();
+		if (scope !== this.builtScope || visible.length !== this.rows.length || visible.some((tab, i) => this.rows[i].tab !== tab)) {
 			return this.build();
 		}
 		const active = this.host.active();
+		const catalog = this.host.projectCatalog();
 		this.rows.forEach((row, i) => {
 			renderStatus(row.statusEl, row.tab.status);
 			row.backendEl.setText(row.tab.backendLabel);
 			row.backendEl.dataset.backend = row.tab.backend;
-			const projLabel = projectDisplayName(row.tab.project);
-			const showProj = Boolean(projLabel) && (!scope || !sameProject(row.tab.project, scope));
+			const projLabel = projectDisplayName(row.tab.project, catalog);
+			const showProj = Boolean(projLabel) && !scope;
 			row.projectEl.setText(projLabel);
 			row.projectEl.toggle(showProj);
 			row.titleEl.setText(row.tab.title);
@@ -145,13 +144,14 @@ export class TabSwitcher {
 	private build(): void {
 		this.el.empty();
 		const list = this.el.createDiv({ cls: "suggestion" });
-		const { inScope, other, scope } = this.orderedTabs();
+		const { visible, scope } = this.scopedTabs();
+		const catalog = this.host.projectCatalog();
 		this.builtScope = scope;
 		const rows: Row[] = [];
 
-		const appendRow = (tab: ChatSession, muted = false) => {
+		const appendRow = (tab: ChatSession) => {
 			const idx = rows.length;
-			const el = list.createDiv({ cls: `pi-switcher-row suggestion-item mod-complex${muted ? " is-other-project" : ""}` });
+			const el = list.createDiv({ cls: "pi-switcher-row suggestion-item mod-complex" });
 			const statusEl = el.createDiv({ cls: "pi-tab-status suggestion-icon" });
 			const content = el.createDiv({ cls: "suggestion-content" });
 			const titleRow = content.createDiv({ cls: "pi-switcher-title-row" });
@@ -180,24 +180,22 @@ export class TabSwitcher {
 		};
 
 		if (scope) {
-			list.createDiv({ cls: "pi-switcher-section", text: projectDisplayName(scope) });
-			if (inScope.length) {
-				for (const tab of inScope) appendRow(tab, false);
+			list.createDiv({ cls: "pi-switcher-section", text: projectDisplayName(scope, catalog) });
+			if (visible.length) {
+				for (const tab of visible) appendRow(tab);
 			} else {
-				list.createDiv({ cls: "pi-switcher-empty", text: "No open tabs in this project yet." });
+				list.createDiv({ cls: "pi-switcher-empty", text: "No conversations in this project yet." });
 			}
-			if (other.length) {
-				list.createDiv({ cls: "pi-switcher-section", text: "Other projects" });
-				for (const tab of other) appendRow(tab, true);
-			}
+		} else if (visible.length) {
+			for (const tab of visible) appendRow(tab);
 		} else {
-			for (const tab of inScope) appendRow(tab, false);
+			list.createDiv({ cls: "pi-switcher-empty", text: "No open conversations." });
 		}
 
 		this.rows = rows;
 		this.selected = Math.min(this.selected, Math.max(0, this.rows.length - 1));
 
-		const scopeSuffix = scope ? ` (${projectDisplayName(scope)})` : "";
+		const scopeSuffix = scope ? ` (${projectDisplayName(scope, catalog)})` : "";
 		const addFooter = (cls: string, icon: string, title: string, backend: AgentBackend) => {
 			const row = list.createDiv({ cls });
 			setIcon(row.createDiv({ cls: "suggestion-icon" }), icon);

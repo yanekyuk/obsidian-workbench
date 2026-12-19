@@ -1,6 +1,6 @@
 import { Menu, moment, prepareFuzzySearch, setIcon } from "obsidian";
 import type { BriefStatus, ConversationBrief } from "../conversationBriefs";
-import { projectDisplayName, sameProject } from "../projectScope";
+import { projectDisplayName, sameProject, type ProjectCatalogConfig } from "../projectScope";
 import type { AgentBackend } from "../rpc/AgentClient";
 import { listSessions, type SessionSummary } from "../sessions";
 
@@ -12,6 +12,7 @@ export interface SessionsHost {
 	loadBriefs(): ConversationBrief[];
 	conversationsFolder(): string;
 	activeProject(): string | null;
+	projectCatalog(): ProjectCatalogConfig;
 	activeNoteProject(): string | null;
 	projectOfSession(path: string): string | null;
 	setActiveProject(project: string | null): void;
@@ -144,24 +145,27 @@ export class SessionsDrawer {
 	private scopedBriefs(): ConversationBrief[] {
 		const scope = this.host.activeProject();
 		if (!scope) return this.briefs;
-		return this.briefs.filter((b) => sameProject(b.project, scope));
+		const catalog = this.host.projectCatalog();
+		return this.briefs.filter((b) => sameProject(b.project, scope, catalog));
 	}
 
 	private scopedSessions(): SessionSummary[] {
 		const scope = this.host.activeProject();
 		if (!scope) return this.sessions;
-		return this.sessions.filter((s) => sameProject(this.host.projectOfSession(s.path), scope));
+		const catalog = this.host.projectCatalog();
+		return this.sessions.filter((s) => sameProject(this.host.projectOfSession(s.path), scope, catalog));
 	}
 
 	private renderScopeBar(): void {
 		this.scopeBarEl.empty();
 		const scope = this.host.activeProject();
+		const catalog = this.host.projectCatalog();
 		const chip = this.scopeBarEl.createEl("button", {
 			cls: `pi-scope-chip${scope ? " is-scoped" : ""}`,
 			attr: { type: "button", "aria-label": "Switch active project scope" },
 		});
 		setIcon(chip.createSpan({ cls: "pi-icon" }), "folder");
-		chip.createSpan({ cls: "pi-scope-chip-label", text: scope ? projectDisplayName(scope) : "All projects" });
+		chip.createSpan({ cls: "pi-scope-chip-label", text: scope ? projectDisplayName(scope, catalog) : "All projects" });
 		setIcon(chip.createSpan({ cls: "pi-icon" }), "chevron-down");
 		chip.addEventListener("click", () => this.host.pickWorkspaceProject());
 
@@ -177,8 +181,8 @@ export class SessionsDrawer {
 			if (noteProj) {
 				const quick = this.scopeBarEl.createEl("button", {
 					cls: "pi-sessions-pill",
-					attr: { type: "button", title: `Scope to active note's project: ${projectDisplayName(noteProj)}` },
-					text: `Scope: ${projectDisplayName(noteProj)}`,
+					attr: { type: "button", title: `Scope to active note's project: ${projectDisplayName(noteProj, catalog)}` },
+					text: `Scope: ${projectDisplayName(noteProj, catalog)}`,
 				});
 				quick.addEventListener("click", () => this.host.setActiveProject(noteProj));
 			}

@@ -37,6 +37,14 @@ interface Reply {
 	ran?: string;
 	opened?: string;
 	note?: string;
+	ok?: boolean;
+	activeProject?: string | null;
+	projects?: Array<{ key: string; label: string; loaded: boolean; hidden: boolean; group: string | null; folder: string | null; status: string | null; count: number }>;
+	catalog?: Record<string, unknown>;
+	loadedCount?: number;
+	groupCount?: number;
+	hiddenCount?: number;
+	mergeCount?: number;
 }
 
 async function ask(ctx: ExtensionContext, request: Record<string, unknown>): Promise<Reply> {
@@ -177,6 +185,40 @@ export default function (pi: ExtensionAPI) {
 		parameters: Type.Object({ id: Type.String({ description: "Command id from obsidian_commands, such as editor:toggle-source." }) }),
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			return text(`Ran ${(await ask(ctx, { action: "run_command", id: params.id })).ran}.`);
+		},
+	});
+
+	pi.registerTool({
+		name: "obsidian_projects",
+		label: "Organize workbench projects",
+		description: "List or organize Agent Workbench projects: load/unload projects, group them into named categories, hide archives/sub-notes, assign shorter labels, or merge child notes into parent projects.",
+		parameters: Type.Object({
+			mode: Type.Optional(Type.Union([Type.Literal("list"), Type.Literal("organize")], { description: 'Use "list" to inspect projects or "organize" to update the catalog.' })),
+			loaded: Type.Optional(Type.Array(Type.String(), { description: "Project keys to keep loaded and prominent at the top of the project dropdown." })),
+			groups: Type.Optional(
+				Type.Array(
+					Type.Object({
+						name: Type.String(),
+						projects: Type.Array(Type.String()),
+					}),
+					{ description: "Ordered list of named project groups." },
+				),
+			),
+			hidden: Type.Optional(Type.Array(Type.String(), { description: "Project keys to hide from the default unloaded list." })),
+			labels: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "Optional custom short display labels keyed by project key." })),
+			merges: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "Optional childKey -> parentKey map to collapse related sub-notes into one project." })),
+			custom: Type.Optional(Type.Array(Type.String(), { description: "Optional custom/virtual project names." })),
+			activeProject: Type.Optional(Type.Union([Type.String(), Type.Null()], { description: "Optional active project key to select, or null for All projects." })),
+			replace: Type.Optional(Type.Boolean({ description: "If true, reset unspecified catalog fields instead of preserving them." })),
+		}),
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			const r = await ask(ctx, { action: "projects", ...params });
+			if ((params.mode ?? "list") === "organize") {
+				return text(
+					`Updated workbench project catalog: ${r.loadedCount ?? 0} loaded, ${r.groupCount ?? 0} groups, ${r.hiddenCount ?? 0} hidden, ${r.mergeCount ?? 0} merged.`,
+				);
+			}
+			return text(JSON.stringify({ activeProject: r.activeProject, catalog: r.catalog, projects: r.projects }, null, 2));
 		},
 	});
 }

@@ -386,6 +386,29 @@ export class ChatSession {
 		this.host.changed(this);
 	}
 
+	// Stops the agent process while keeping the tab in memory as "unloaded" so it resumes on next open.
+	async unload(): Promise<void> {
+		if (!this.started) return;
+		if (this.reconnectBannerTimer !== null) {
+			window.clearTimeout(this.reconnectBannerTimer);
+			this.reconnectBannerTimer = null;
+		}
+		if (this.title && this.title !== "New session") this.savedTitle = this.title;
+		this.sessionFile = this.heldSessionFile;
+		this.stopSubagentPolling();
+		this.side.dismiss();
+		this.dialogs.drop();
+		await this.client.stop();
+		this.started = false;
+		this.connecting = false;
+		this.failed = false;
+		this.unread = false;
+		this.busy = false;
+		this.compacting = false;
+		this.state = null;
+		this.host.changed(this);
+	}
+
 	// Stops pi and takes the tab off the screen for good.
 	async dispose(): Promise<void> {
 		if (this.reconnectBannerTimer !== null) {
@@ -581,7 +604,7 @@ export class ChatSession {
 		}
 		if (!this.shareNote) return { shared: false, guarded: false };
 		const scope = this.effectiveProjectScope();
-		if (scope && !isNoteInProjectScope(this.app, file, scope)) {
+		if (scope && !isNoteInProjectScope(this.app, file, scope, this.plugin.projectCatalog)) {
 			return { shared: false, guarded: true };
 		}
 		return { shared: true, guarded: false };
@@ -606,7 +629,7 @@ export class ChatSession {
 		this.noteChipEl.toggleClass("is-off", !shared);
 		this.noteChipEl.toggleClass("is-guarded", guarded);
 		const ariaLabel = guarded && scope
-			? `Outside project scope (${projectDisplayName(scope)}) — not shared with ${this.backendLabel}. Click to share anyway.`
+			? `Outside project scope (${projectDisplayName(scope, this.plugin.projectCatalog)}) — not shared with ${this.backendLabel}. Click to share anyway.`
 			: shared
 				? `Shared with ${this.backendLabel}, along with your selection. Click to stop sharing.`
 				: `Not shared with ${this.backendLabel}. Click to share.`;
