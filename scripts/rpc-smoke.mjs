@@ -47,7 +47,7 @@ export { snapshotBefore, snapshotAfter, unchangedSince } from ${JSON.stringify(j
 export { transcriptMarkdown } from ${JSON.stringify(join(root, "src/exportNote.ts"))};
 export { resolveLinked, sessionDirs } from ${JSON.stringify(join(root, "src/noteLink.ts"))};
 export { activeBranchesOf, activePathOf, branchTurnsOf, cleanBranchSummary, entryIdOf, BRANCH_ANCHOR_TYPE, BRANCH_START_TYPE } from ${JSON.stringify(join(root, "src/view/editMessage.ts"))};
-export { buildSystemPrompt, rewordMessage, withContext } from ${JSON.stringify(join(root, "src/prompt.ts"))};
+export { buildSystemPrompt, extractProjectScope, lastInjectedProjectFromMessages, planProjectScopeInjection, rewordMessage, splitContext, withContext } from ${JSON.stringify(join(root, "src/prompt.ts"))};
 export { DEFAULT_SHELL_TIMEOUT_SECONDS, TREE_COMMAND } from ${JSON.stringify(join(root, "pi-extension/panel-shell.ts"))};
 export { SearchIndex } from ${JSON.stringify(join(root, "src/search/SearchIndex.ts"))};
 export { default as trimToolOutput } from ${JSON.stringify(join(root, "pi-extension/trim-tool-output.ts"))};
@@ -59,7 +59,7 @@ export { formatUnifiedDiff, buildPriorConversationContext } from ${JSON.stringif
 export { PiRemoteServer } from ${JSON.stringify(join(root, "src/remote/server.ts"))};
 export { PiRemoteClient } from ${JSON.stringify(join(root, "src/remote/client.ts"))};
 export { DEFAULT_SERVER_PORT, generateServerToken, tokensMatch, normalizeHttpUrl, normalizeWsUrl } from ${JSON.stringify(join(root, "src/remote/ws.ts"))};
-export { DEFAULT_PROJECT_CATALOG, normalizeProjectCatalog, applyProjectCatalogPatch, canonicalProjectKey, sameProject, projectDisplayName, isProjectLoaded, isProjectHidden, projectGroupOf, resolveSessionProject, buildOrganizeProjectsPrompt } from ${JSON.stringify(join(root, "src/projectScope.ts"))};
+export { DEFAULT_PROJECT_CATALOG, normalizeProjectCatalog, applyProjectCatalogPatch, canonicalProjectKey, sameProject, projectDisplayName, isProjectLoaded, isProjectHidden, projectGroupOf, resolveSessionProject, buildOrganizeProjectsPrompt, extractProjectBrief } from ${JSON.stringify(join(root, "src/projectScope.ts"))};
 export { extractIntentLine } from ${JSON.stringify(join(root, "src/view/blocks.ts"))};
 export { pickIdleTabsToUnload } from ${JSON.stringify(join(root, "src/view/idleReaper.ts"))};`,
 );
@@ -77,7 +77,7 @@ const obsidianStub = {
 };
 const outfile = join(work, "bundle.mjs");
 await esbuild.build({ entryPoints: [entry], bundle: true, platform: "node", format: "esm", outfile, logLevel: "error", plugins: [obsidianStub, bundledFiles] });
-const { PiRpcClient, Requirements, resolveEnv, sharedPiEnvironment, environmentForShell, DEFAULT_SETTINGS, listSessions, splitHeader, splitPreviews, parseOptions, parseMultiSelect, parseElicitationFields, parsePiList, findRequired, manualInstallCommands, REQUIRED_PACKAGES, SKILLS_PACKAGE, OBSIDIAN_SKILLS, tasksFrom, TOOL_RENDERERS, vaultMcpServers, probeMcp, unusableMcpServers, hasLegacyMcpCommand, summarize, scopeModels, backendLabel, savedTabsFrom, panelsIn, extractBundledFiles, USER_AGENT_DIR, HARNESS_AGENT_DIR, prepareAgentDir, sessionDirFor, disabled, enabled, isDisabled, loadsAllSkills, readPackageEntries, replacePackageEntry, splitTitle, markdownOf, commandAllowed, snapshotBefore, snapshotAfter, unchangedSince, transcriptMarkdown, resolveLinked, sessionDirs, activeBranchesOf, activePathOf, branchTurnsOf, cleanBranchSummary, entryIdOf, BRANCH_ANCHOR_TYPE, BRANCH_START_TYPE, buildSystemPrompt, DEFAULT_SHELL_TIMEOUT_SECONDS, TREE_COMMAND, rewordMessage, withContext, SearchIndex, trimToolOutput, lineHash, formatHashlines, applyHashlineEdits, capMcpText, extractTouchedPath, runVerifyCommand, formatVerifyRetryPrompt, LoopGuard, appendFriction, buildRetroPrompt, buildHandoffPrompt, buildEvaluatorPrompt, parseTranscript, isTranscriptFinished, parentTranscriptReceivedFrom, findSubagentConversationIdInParent, resolveSubagentTranscriptPath, checkSubagentFinished, formatUnifiedDiff, buildPriorConversationContext, PiRemoteServer, PiRemoteClient, DEFAULT_SERVER_PORT, generateServerToken, tokensMatch, normalizeHttpUrl, normalizeWsUrl, DEFAULT_PROJECT_CATALOG, normalizeProjectCatalog, applyProjectCatalogPatch, canonicalProjectKey, sameProject, projectDisplayName, isProjectLoaded, isProjectHidden, projectGroupOf, resolveSessionProject, buildOrganizeProjectsPrompt, extractIntentLine, pickIdleTabsToUnload } =
+const { PiRpcClient, Requirements, resolveEnv, sharedPiEnvironment, environmentForShell, DEFAULT_SETTINGS, listSessions, splitHeader, splitPreviews, parseOptions, parseMultiSelect, parseElicitationFields, parsePiList, findRequired, manualInstallCommands, REQUIRED_PACKAGES, SKILLS_PACKAGE, OBSIDIAN_SKILLS, tasksFrom, TOOL_RENDERERS, vaultMcpServers, probeMcp, unusableMcpServers, hasLegacyMcpCommand, summarize, scopeModels, backendLabel, savedTabsFrom, panelsIn, extractBundledFiles, USER_AGENT_DIR, HARNESS_AGENT_DIR, prepareAgentDir, sessionDirFor, disabled, enabled, isDisabled, loadsAllSkills, readPackageEntries, replacePackageEntry, splitTitle, markdownOf, commandAllowed, snapshotBefore, snapshotAfter, unchangedSince, transcriptMarkdown, resolveLinked, sessionDirs, activeBranchesOf, activePathOf, branchTurnsOf, cleanBranchSummary, entryIdOf, BRANCH_ANCHOR_TYPE, BRANCH_START_TYPE, buildSystemPrompt, extractProjectScope, lastInjectedProjectFromMessages, planProjectScopeInjection, DEFAULT_SHELL_TIMEOUT_SECONDS, TREE_COMMAND, rewordMessage, splitContext, withContext, SearchIndex, trimToolOutput, lineHash, formatHashlines, applyHashlineEdits, capMcpText, extractTouchedPath, runVerifyCommand, formatVerifyRetryPrompt, LoopGuard, appendFriction, buildRetroPrompt, buildHandoffPrompt, buildEvaluatorPrompt, parseTranscript, isTranscriptFinished, parentTranscriptReceivedFrom, findSubagentConversationIdInParent, resolveSubagentTranscriptPath, checkSubagentFinished, formatUnifiedDiff, buildPriorConversationContext, PiRemoteServer, PiRemoteClient, DEFAULT_SERVER_PORT, generateServerToken, tokensMatch, normalizeHttpUrl, normalizeWsUrl, DEFAULT_PROJECT_CATALOG, normalizeProjectCatalog, applyProjectCatalogPatch, canonicalProjectKey, sameProject, projectDisplayName, isProjectLoaded, isProjectHidden, projectGroupOf, resolveSessionProject, buildOrganizeProjectsPrompt, extractProjectBrief, extractIntentLine, pickIdleTabsToUnload } =
 	await import(pathToFileURL(outfile).href);
 
 const withPrompt = process.argv.includes("--prompt");
@@ -602,6 +602,72 @@ const check = (ok, label, detail = "") => {
 	const sysPrompt = buildSystemPrompt("Notes", "");
 	check(sysPrompt.includes("vault root ('.')") && sysPrompt.includes("recursive searches across the home directory"), "buildSystemPrompt: scopes searches to the vault and forbids home directory scans");
 	check(typeof DEFAULT_SHELL_TIMEOUT_SECONDS === "number" && DEFAULT_SHELL_TIMEOUT_SECONDS > 0, "DEFAULT_SHELL_TIMEOUT_SECONDS is configured", `${DEFAULT_SHELL_TIMEOUT_SECONDS}s`);
+
+	// Delta project scope injection, brief cards, and transcript state reconstruction.
+	const pInit = planProjectScopeInjection("[[Projects/Alpha]]", undefined, sameProject);
+	check(pInit.inject === true && pInit.mode === "initial" && pInit.nextLastInjected === "[[Projects/Alpha]]", "project-delta: injects initial scope on first turn / post-compaction");
+	const pSame = planProjectScopeInjection("[[Projects/Alpha]]", pInit.nextLastInjected, sameProject);
+	check(pSame.inject === false && pSame.nextLastInjected === "[[Projects/Alpha]]", "project-delta: omits project scope when unchanged on subsequent turns");
+	const pChanged = planProjectScopeInjection("[[Projects/Beta]]", pSame.nextLastInjected, sameProject);
+	check(pChanged.inject === true && pChanged.mode === "changed" && pChanged.nextLastInjected === "[[Projects/Beta]]", "project-delta: injects changed scope when switched mid-session");
+	const pCleared = planProjectScopeInjection(null, pChanged.nextLastInjected, sameProject);
+	check(pCleared.inject === true && pCleared.mode === "cleared" && pCleared.nextLastInjected === null, "project-delta: announces cleared scope once when removed");
+	const pStillCleared = planProjectScopeInjection(null, pCleared.nextLastInjected, sameProject);
+	check(pStillCleared.inject === false && pStillCleared.nextLastInjected === null, "project-delta: does not repeat cleared notice on subsequent turns");
+	const pReassigned = planProjectScopeInjection("[[Projects/Alpha]]", pStillCleared.nextLastInjected, sameProject);
+	check(pReassigned.inject === true && pReassigned.mode === "changed" && pReassigned.nextLastInjected === "[[Projects/Alpha]]", "project-delta: announces reassigned scope after clearing");
+	const pEmptyFresh = planProjectScopeInjection(null, undefined, sameProject);
+	check(pEmptyFresh.inject === false && pEmptyFresh.nextLastInjected === undefined, "project-delta: fresh unassigned session injects nothing");
+
+	const msgInitial = withContext("Hello", { project: "[[Projects/Alpha]]", projectMode: "initial", projectBrief: "Status: active\nGoal: Build Alpha." });
+	const msgChanged = withContext("Switch", { project: "[[Projects/Beta]]", projectMode: "changed", projectBrief: "Goal: Build Beta." });
+	const msgCleared = withContext("Unscoped", { projectMode: "cleared" });
+	check(
+		msgInitial.includes("Project scope: [[Projects/Alpha]]\nProject brief:\nStatus: active\nGoal: Build Alpha.") &&
+			splitContext(msgInitial).text === "Hello",
+		"withContext: formats initial project scope with brief card and splitContext strips it cleanly",
+	);
+	check(
+		msgChanged.includes("Project scope changed to: [[Projects/Beta]]\nProject brief:\nGoal: Build Beta.") &&
+			msgCleared === "<obsidian-context>\nProject scope cleared\n</obsidian-context>\n\nUnscoped",
+		"withContext: formats changed and cleared project scope modes",
+	);
+	check(
+		extractProjectScope(msgInitial).project === "[[Projects/Alpha]]" &&
+			extractProjectScope(msgChanged).project === "[[Projects/Beta]]" &&
+			extractProjectScope(msgCleared).present === true &&
+			extractProjectScope(msgCleared).project === null &&
+			extractProjectScope("plain message").present === false,
+		"extractProjectScope: parses initial, changed, cleared, and absent project headers",
+	);
+	check(
+		lastInjectedProjectFromMessages([
+			{ role: "user", content: msgInitial },
+			{ role: "assistant", content: "ok" },
+			{ role: "user", content: [{ type: "text", text: "Follow up without header" }] },
+		]) === "[[Projects/Alpha]]" &&
+			lastInjectedProjectFromMessages([
+				{ role: "user", content: msgInitial },
+				{ role: "user", content: msgChanged },
+				{ role: "user", content: msgCleared },
+			]) === null &&
+			lastInjectedProjectFromMessages([{ role: "user", content: "No project" }]) === undefined,
+		"lastInjectedProjectFromMessages: reconstructs last injected project state from transcript",
+	);
+
+	const briefFromCallout = extractProjectBrief(
+		"---\nstatus: active\nup: \"[[Projects]]\"\n---\n\n> [!abstract] Goal\n> Build a native plugin.\n>\n> **Repo:** ~/Projects/demo\n\n## Details\nIgnored body.",
+		{ status: "active", up: "[[Projects]]" },
+	);
+	check(
+		briefFromCallout === "Status: active | Up: [[Projects]]\nBuild a native plugin.\n\n**Repo:** ~/Projects/demo",
+		"extractProjectBrief: extracts frontmatter metadata and leading callout without later sections",
+		briefFromCallout ?? "null",
+	);
+	const briefFromPara = extractProjectBrief("# Heading\n\nFirst paragraph summary.\n\n## Next\nOther text.", null);
+	check(briefFromPara === "First paragraph summary.", "extractProjectBrief: falls back to opening paragraph when no callout exists");
+	const briefCapped = extractProjectBrief("word ".repeat(300), null, 80);
+	check(Boolean(briefCapped) && briefCapped.length <= 80 && briefCapped.endsWith("…"), "extractProjectBrief: caps output length cleanly");
 
 	// Subtopic branching: branch stack, parent history boundary, and finished branch turn reconstruction.
 	const branchTree = [

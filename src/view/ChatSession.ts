@@ -5,7 +5,17 @@ import { BROWSER_CHANNEL } from "../browser";
 import { OBSIDIAN_CHANNEL } from "../obsidianControl";
 import type PiAgentPlugin from "../main";
 import { hasLegacyMcpCommand, probeMcp, vaultMcpServers } from "../mcp";
-import { readActiveContext, rewordMessage, splitContext, withContext, type PromptContext } from "../prompt";
+import {
+	extractProjectScope,
+	lastInjectedProjectFromMessages,
+	planProjectScopeInjection,
+	readActiveContext,
+	rewordMessage,
+	splitContext,
+	withContext,
+	type ActiveContext,
+	type PromptContext,
+} from "../prompt";
 import { findRequired, manualInstallCommands, OBSIDIAN_SKILLS, SKILLS_PACKAGE } from "../requirements";
 import { AcpClient } from "../rpc/AcpClient";
 import { backendLabel, type AgentBackend, type AgentClient } from "../rpc/AgentClient";
@@ -33,7 +43,7 @@ import {
 	inferBriefDraft,
 	updateConversationBriefMeta,
 } from "../conversationBriefs";
-import { isNoteInProjectScope, normalizeProjectKey, projectDisplayName } from "../projectScope";
+import { isNoteInProjectScope, normalizeProjectKey, projectDisplayName, readProjectBrief, sameProject } from "../projectScope";
 import { promptConversationBrief } from "./BriefModal";
 import { EDITING_TOOLS, type FileSnapshot } from "./revert";
 import { activeBranchesOf, activePathOf, branchTurnsOf, cleanBranchSummary, editInPlace, entryIdOf, TREE_COMMAND, type ActiveBranch } from "./editMessage";
@@ -84,7 +94,7 @@ type DeliveryMode = "steer" | "followUp";
 // back the same way), so the tab keeps them and sends them on once compaction ends.
 interface HeldMessage {
 	text: string;
-	message: string;
+	note: ActiveContext | null;
 	images: ImageContent[];
 	mode: DeliveryMode;
 }
@@ -160,6 +170,12 @@ export class ChatSession {
 	private pendingBrief: TFile | null = null;
 	// A project waiting to be saved once this tab gets a session file/ID.
 	private pendingProject: string | null = null;
+	// Once a tab has sent a message (or had its project explicitly set/cleared), stop
+	// inheriting later global `activeProject` sidebar switches.
+	private projectLocked = false;
+	// Last project scope injected into `<obsidian-context>` in the current uncompacted window:
+	// `undefined` = not yet injected (fresh session or post-compaction), `null` = cleared.
+	private lastInjectedProject: string | null | undefined = undefined;
 
 	private live: LiveAssistant | null = null;
 	private toolCards = new Map<string, ToolCard>();
@@ -233,6 +249,7 @@ export class ChatSession {
 		this.sessionFile = initial.sessionFile;
 		this.savedTitle = initial.title ?? "";
 		this.pendingProject = normalizeProjectKey(initial.project);
+		this.projectLocked = Boolean(this.pendingProject);
 		this.shareNote = host.plugin.settings.includeActiveNote;
 		this.el = parent.createDiv({ cls: "pi-tab" });
 		this.el.hide();
@@ -287,9 +304,10 @@ export class ChatSession {
 		return this.plugin.projectOfSession(this.heldSessionFile) ?? this.pendingProject;
 	}
 
-	async setProject(project: string | null): Promise<void> {
+	async setProject(project: string | null, opts?: { lock?: boolean }): Promise<void> {
 		const norm = normalizeProjectKey(project);
 		this.pendingProject = norm;
+		this.projectLocked = Boolean(norm) || Boolean(opts?.lock) || this.hasConversation;
 		if (this.heldSessionFile) {
 			await this.plugin.setSessionProject(this.heldSessionFile, norm);
 		} else {
@@ -301,7 +319,7 @@ export class ChatSession {
 	async pickProject(): Promise<void> {
 		const picked = await this.plugin.pickProjectForSession(this.project, `Assign project for "${this.title}"…`);
 		if (picked.cancelled) return;
-		await this.setProject(picked.project);
+		await this.setProject(picked.project, { lock: true });
 		new Notice(picked.project ? `Assigned tab to ${projectDisplayName(picked.project)}.` : "Cleared project on this tab.");
 	}
 
@@ -645,7 +663,25 @@ export class ChatSession {
 	}
 
 	private effectiveProjectScope(): string | null {
-		return this.project ?? this.plugin.activeProject;
+		if (this.project) return this.project;
+		if (this.hasConversation || this.projectLocked) return null;
+		return this.plugin.activeProject;
+	}
+
+	private snapshotProjectOnSend(): string | null {
+		const scope = this.effectiveProjectScope();
+		if (!this.projectLocked) {
+			this.projectLocked = true;
+			if (!this.project && scope) {
+				this.pendingProject = scope;
+				if (this.heldSessionFile) {
+					void this.plugin.setSessionProject(this.heldSessionFile, scope);
+				} else {
+					this.host.changed(this);
+				}
+			}
+		}
+		return scope;
 	}
 
 	private shouldShareActiveNote(file: TFile | null): { shared: boolean; guarded: boolean } {
@@ -661,13 +697,38 @@ export class ChatSession {
 		return { shared: true, guarded: false };
 	}
 
-	private buildPromptContext(): PromptContext | null {
+	private captureActiveNote(): ActiveContext | null {
 		const file = this.app.workspace.getActiveFile();
 		const { shared } = this.shouldShareActiveNote(file);
-		const note = shared ? readActiveContext(this.app) : null;
-		const project = this.effectiveProjectScope();
-		if (!project && !note) return null;
-		return { project, note };
+		return shared ? readActiveContext(this.app) : null;
+	}
+
+	private async buildOutgoingPrompt(
+		text: string,
+		noteOverride?: ActiveContext | null,
+	): Promise<{ message: string; nextLastInjected: string | null | undefined }> {
+		if (text.startsWith("/")) {
+			return { message: text, nextLastInjected: this.lastInjectedProject };
+		}
+		const scope = this.snapshotProjectOnSend();
+		const note = noteOverride !== undefined ? noteOverride : this.captureActiveNote();
+		const plan = planProjectScopeInjection(scope, this.lastInjectedProject, (a, b) =>
+			sameProject(a, b, this.plugin.projectCatalog),
+		);
+		let projectBrief: string | null = null;
+		if (plan.inject && plan.project && (plan.mode === "initial" || plan.mode === "changed")) {
+			projectBrief = await readProjectBrief(this.app, plan.project);
+		}
+		const ctx: PromptContext | null =
+			plan.inject || note
+				? {
+						project: plan.inject ? plan.project : null,
+						projectMode: plan.inject ? plan.mode : undefined,
+						projectBrief,
+						note,
+					}
+				: null;
+		return { message: withContext(text, ctx), nextLastInjected: plan.nextLastInjected };
 	}
 
 	renderNoteChip(): void {
@@ -1505,7 +1566,6 @@ export class ChatSession {
 			return;
 		}
 		this.host.closeDrawer();
-		const message = withContext(text, this.buildPromptContext());
 		const images = this.attachments.take();
 		this.inputEl.value = "";
 		this.autoGrow();
@@ -1516,9 +1576,13 @@ export class ChatSession {
 		// pi runs extension commands at any time, but turns prompts away while it compacts.
 		// Behind messages that are already waiting, a new one waits too, so the order holds.
 		if (!isExtensionCommand && (this.compacting || this.flushing || this.held.length)) {
-			this.held.push({ text, message, images, mode: whileBusy });
+			const note = text.startsWith("/") ? null : this.captureActiveNote();
+			this.held.push({ text, note, images, mode: whileBusy });
 			return this.renderQueue();
 		}
+		const prevLastInjected = this.lastInjectedProject;
+		const { message, nextLastInjected } = await this.buildOutgoingPrompt(text);
+		this.lastInjectedProject = nextLastInjected;
 		try {
 			await this.client.prompt(message, { streamingBehavior: this.busy ? whileBusy : undefined, images });
 			// Extension commands can change anything (model, session name) without emitting events.
@@ -1527,6 +1591,7 @@ export class ChatSession {
 				this.renderControls();
 			}
 		} catch (err) {
+			this.lastInjectedProject = prevLastInjected;
 			this.inputEl.value = text;
 			this.attachments.restore(images);
 			this.autoGrow();
@@ -1568,8 +1633,8 @@ export class ChatSession {
 		if (projectCmd) {
 			const arg = projectCmd[1]?.trim() ?? "";
 			if (!arg) void this.pickProject();
-			else if (/^(clear|none|all)$/i.test(arg)) void this.setProject(null).then(() => new Notice("Cleared project on this tab."));
-			else void this.setProject(arg).then(() => new Notice(`Assigned tab to ${projectDisplayName(arg)}.`));
+			else if (/^(clear|none|all)$/i.test(arg)) void this.setProject(null, { lock: true }).then(() => new Notice("Cleared project on this tab."));
+			else void this.setProject(arg, { lock: true }).then(() => new Notice(`Assigned tab to ${projectDisplayName(arg)}.`));
 			return true;
 		}
 		const evalMatch = text.match(/^\/evaluate(?:\s+(pi|agy|acp))?\s*$/i);
@@ -1644,10 +1709,18 @@ export class ChatSession {
 		let inRun = runExpected || this.busy;
 		try {
 			while (this.held.length && !this.compacting && this.client.running) {
-				const { message, images, mode } = this.held[0];
-				if (!inRun) await this.client.prompt(message, { images, streamingBehavior: mode });
-				else if (mode === "followUp") await this.client.followUp(message, images);
-				else await this.client.steer(message, images);
+				const { text, note, images, mode } = this.held[0];
+				const prevLastInjected = this.lastInjectedProject;
+				const { message, nextLastInjected } = await this.buildOutgoingPrompt(text, note);
+				this.lastInjectedProject = nextLastInjected;
+				try {
+					if (!inRun) await this.client.prompt(message, { images, streamingBehavior: mode });
+					else if (mode === "followUp") await this.client.followUp(message, images);
+					else await this.client.steer(message, images);
+				} catch (err) {
+					this.lastInjectedProject = prevLastInjected;
+					throw err;
+				}
 				inRun = true;
 				this.held.shift();
 				this.renderQueue();
@@ -1727,13 +1800,14 @@ export class ChatSession {
 			return;
 		}
 		this.host.closeDrawer();
-		const message = withContext(text, this.buildPromptContext());
 		const images = this.attachments.take();
 		this.inputEl.value = "";
 		this.autoGrow();
 		this.stickToBottom = true;
 		let branchAnchorId: string | null = null;
+		const prevLastInjected = this.lastInjectedProject;
 		try {
+			const { message, nextLastInjected } = await this.buildOutgoingPrompt(text);
 			await this.client.startBranch();
 			const { entries, leafId } = await this.client.getEntries();
 			this.activeBranches = activeBranchesOf(entries, leafId);
@@ -1741,8 +1815,10 @@ export class ChatSession {
 			this.freezeParentHistoryDom();
 			this.renderBranchDivider();
 			this.renderComposerMode();
+			this.lastInjectedProject = nextLastInjected;
 			await this.client.prompt(message, { images });
 		} catch (err) {
+			this.lastInjectedProject = prevLastInjected;
 			if (branchAnchorId) {
 				await this.client.navigateTree(branchAnchorId, { summarize: false }).catch(() => {});
 				await this.syncSession().catch(() => {});
@@ -1814,6 +1890,9 @@ export class ChatSession {
 	// A fresh session in this tab, on the pi that is already running.
 	async newSession(): Promise<void> {
 		this.clearSubagents();
+		this.pendingProject = null;
+		this.projectLocked = false;
+		this.lastInjectedProject = undefined;
 		if (!this.client.running) {
 			this.sessionFile = null;
 			this.state = null;
@@ -1829,6 +1908,12 @@ export class ChatSession {
 	async load(path: string): Promise<void> {
 		this.clearSubagents();
 		const previous = this.heldSessionFile;
+		const prevPendingProject = this.pendingProject;
+		const prevProjectLocked = this.projectLocked;
+		const prevLastInjected = this.lastInjectedProject;
+		this.pendingProject = null;
+		this.projectLocked = false;
+		this.lastInjectedProject = undefined;
 		this.sessionFile = path;
 		if (this.state) this.state.sessionFile = path;
 		await this.whenReady();
@@ -1848,6 +1933,9 @@ export class ChatSession {
 			new Notice(`${this.backendLabel}: ${(err as Error).message}`);
 		}
 		this.sessionFile = previous;
+		this.pendingProject = prevPendingProject;
+		this.projectLocked = prevProjectLocked;
+		this.lastInjectedProject = prevLastInjected;
 		if (this.state) this.state.sessionFile = previous ?? undefined;
 	}
 
@@ -2027,6 +2115,9 @@ export class ChatSession {
 			case "message_start":
 				if (e.message.role === "user") {
 					this.hasConversation = true;
+					this.projectLocked = true;
+					const extracted = extractProjectScope(contentText(e.message.content));
+					if (extracted.present) this.lastInjectedProject = extracted.project;
 					this.settleToolGroup();
 					this.live = null;
 					this.renderUser(e.message as UserMessage);
@@ -2231,6 +2322,9 @@ export class ChatSession {
 			case "compaction_end":
 				this.setCompacting(false);
 				this.setActivity(this.busy ? "Working…" : null);
+				if (!e.errorMessage && !e.aborted) {
+					this.lastInjectedProject = undefined;
+				}
 				void this.flushHeld(Boolean(e.willRetry));
 				if (e.errorMessage) new Notice(`pi: compaction failed. ${e.errorMessage}`);
 				else if (!e.aborted) {
@@ -2391,6 +2485,8 @@ export class ChatSession {
 			m.role === "user" || m.role === "assistant" || m.role === "toolResult" || m.role === "branchSummary";
 		const renderedTotal = messages.filter(isRendered).length;
 		this.hasConversation = renderedTotal > 0 || entries.some((e) => e.type === "message" && e.message?.role !== "system");
+		this.lastInjectedProject = lastInjectedProjectFromMessages(messages);
+		if (this.hasConversation || this.project !== null) this.projectLocked = true;
 		const parentItemCount = currentBranch ? Math.max(0, renderedTotal - currentBranch.messageCount) : renderedTotal;
 
 		let seenRendered = 0;

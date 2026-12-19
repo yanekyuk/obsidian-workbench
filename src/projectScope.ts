@@ -608,3 +608,87 @@ export function buildOrganizeProjectsPrompt(opts: {
 		`- After calling \`obsidian_projects\`, give a brief, clear summary of the changes (loaded projects, groups, merged notes, hidden count).`,
 	].join("\n");
 }
+
+function clipBriefText(text: string, maxChars: number): string {
+	const trimmed = text.trim();
+	if (trimmed.length <= maxChars) return trimmed;
+	const slice = trimmed.slice(0, Math.max(1, maxChars - 1)).trimEnd();
+	const lastSpace = slice.lastIndexOf(" ");
+	const cut = lastSpace > maxChars * 0.7 ? slice.slice(0, lastSpace).trimEnd() : slice;
+	return `${cut}…`;
+}
+
+/**
+ * Extracts a compact, capped summary card from a project note (key frontmatter + leading
+ * `[!abstract]`/callout block or opening paragraph) for one-time injection into `<obsidian-context>`.
+ */
+export function extractProjectBrief(
+	markdown: string,
+	frontmatter?: Record<string, unknown> | null,
+	maxChars = 700,
+): string | null {
+	const metaParts: string[] = [];
+	const strVal = (k: string): string | null => {
+		const v = frontmatter?.[k];
+		return typeof v === "string" && v.trim() ? v.trim() : null;
+	};
+	const status = strVal("status");
+	if (status) metaParts.push(`Status: ${status}`);
+	const repo = strVal("repo") ?? strVal("repository") ?? strVal("code");
+	if (repo) metaParts.push(`Repo: ${repo}`);
+	const up = strVal("up");
+	if (up) metaParts.push(`Up: ${up}`);
+
+	const body = markdown.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "").trim();
+	const lines = body ? body.split(/\r?\n/) : [];
+
+	let summary = "";
+	// Prefer a leading callout block (e.g. `> [!abstract] Goal`) before the first `## ` section.
+	let idx = 0;
+	while (idx < lines.length && (!lines[idx].trim() || /^#\s+/.test(lines[idx]))) idx++;
+	if (idx < lines.length && /^>\s*\[![^\]]+\]/i.test(lines[idx])) {
+		idx++; // skip the callout title line
+		const calloutLines: string[] = [];
+		while (idx < lines.length && /^>/.test(lines[idx])) {
+			calloutLines.push(lines[idx].replace(/^>\s?/, "").trimEnd());
+			idx++;
+		}
+		summary = calloutLines.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+	} else {
+		// Otherwise grab the opening prose block before the first `## ` heading.
+		const paraLines: string[] = [];
+		for (let i = idx; i < lines.length; i++) {
+			const line = lines[i];
+			if (/^#{1,6}\s+/.test(line)) {
+				if (paraLines.length) break;
+				continue;
+			}
+			if (!line.trim()) {
+				if (paraLines.length) break;
+				continue;
+			}
+			paraLines.push(line.trimEnd());
+		}
+		summary = paraLines.join("\n").trim();
+	}
+
+	const sections = [metaParts.length ? metaParts.join(" | ") : "", summary].filter(Boolean);
+	if (!sections.length) return null;
+	return clipBriefText(sections.join("\n"), maxChars);
+}
+
+export async function readProjectBrief(
+	app: App,
+	projectKey: string | null | undefined,
+	maxChars = 700,
+): Promise<string | null> {
+	const file = resolveProjectFile(app, projectKey);
+	if (!file) return null;
+	try {
+		const raw = await app.vault.cachedRead(file);
+		const fm = app.metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown> | undefined;
+		return extractProjectBrief(raw, fm, maxChars);
+	} catch {
+		return null;
+	}
+}
