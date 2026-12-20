@@ -2201,6 +2201,49 @@ textarea.pi-input:active {
 	background: color-mix(in srgb, var(--text-accent) 12%, transparent);
 	color: var(--text-accent);
 }
+.pi-host-badge {
+	flex: none;
+	display: inline-flex;
+	align-items: center;
+	max-width: 110px;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	padding: 1px var(--size-2-2);
+	border-radius: var(--radius-s);
+	border: 1px solid var(--background-modifier-border);
+	background: var(--background-primary);
+	font-size: var(--font-ui-smaller);
+	line-height: 1.3;
+	color: var(--text-muted);
+}
+.pi-host-badge[data-target="remote"] {
+	border-color: color-mix(in srgb, var(--color-cyan, var(--text-accent)) 35%, transparent);
+	background: color-mix(in srgb, var(--color-cyan, var(--text-accent)) 10%, transparent);
+	color: var(--text-normal);
+}
+.pi-switcher-host-bar {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: var(--size-2-1);
+	padding: var(--size-2-2) var(--size-4-2);
+	border-top: 1px solid var(--background-modifier-border);
+	font-size: var(--font-ui-smaller);
+}
+.pi-switcher-host-label {
+	color: var(--text-muted);
+	margin-right: var(--size-2-1);
+}
+.pi-sessions-offline-badge {
+	display: inline-flex;
+	align-items: center;
+	padding: 2px var(--size-2-2);
+	border-radius: var(--radius-s);
+	background: color-mix(in srgb, var(--text-warning) 14%, transparent);
+	color: var(--text-warning);
+	font-size: var(--font-ui-smaller);
+}
 .pi-toolbar-others {
 	flex: none;
 	display: inline-flex;

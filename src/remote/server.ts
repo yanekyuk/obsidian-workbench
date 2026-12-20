@@ -1,10 +1,11 @@
 import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "child_process";
 import { existsSync, promises as fs } from "fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "http";
-import { homedir, tmpdir } from "os";
+import { homedir, hostname, tmpdir } from "os";
 import { join, resolve } from "path";
 import { StringDecoder } from "string_decoder";
 import { readAdvisorConfig, writeAdvisorConfig } from "../advisor";
+import { normalizeSessionRef } from "../conversationBriefs";
 import { unusableMcpServers } from "../mcp";
 import { resolveLinked } from "../noteLink";
 import type { InstalledPackage } from "../requirements";
@@ -13,6 +14,7 @@ import type { AcpSpawnOptions, AgentBackend } from "../rpc/AgentClient";
 import type { PiSpawnOptions } from "../rpc/PiRpcClient";
 import type { ImageContent, ThinkingLevel, UiResponse } from "../rpc/types";
 import { listSessions, type SessionSummary } from "../sessions";
+import { normalizeSyncedState, type SyncedWorkbenchState } from "../syncedState";
 import { snapshotAfter, snapshotBefore, unchangedSince, type FileSnapshot } from "../view/revert";
 import { acceptWebSocket, ServerWebSocket, tokensMatch } from "./ws";
 
@@ -35,6 +37,7 @@ export interface RemoteSessionOverrides {
 export interface RemoteServerHost {
 	vaultName(): string;
 	vaultPath(): string;
+	hostName?(): string;
 	// The scoped-model patterns pi works from, the terminal profile's unless extraArgs names its own.
 	enabledModelPatterns(extraArgs?: string): Promise<string[]>;
 	sessionDirectories(): string[];
@@ -48,6 +51,8 @@ export interface RemoteServerHost {
 	installedPackages(): Promise<InstalledPackage[]>;
 	trashSession(path: string): Promise<void>;
 	swapVersion(snapshot: FileSnapshot): Promise<FileSnapshot>;
+	getSyncedState?(): Promise<SyncedWorkbenchState> | SyncedWorkbenchState;
+	mergeSyncedState?(incoming: SyncedWorkbenchState): Promise<SyncedWorkbenchState>;
 	onSessionsChanged?(): void;
 }
 
@@ -111,8 +116,15 @@ export class PiRemoteServer {
 	}
 
 	isSessionHeld(sessionFile: string, exceptId?: number): boolean {
+		const targetRef = normalizeSessionRef(sessionFile);
+		if (!targetRef) return false;
 		for (const session of this.sessions.values()) {
-			if (session.id !== exceptId && session.sessionFile === sessionFile && (session.ws !== null || session.busy)) {
+			if (
+				session.id !== exceptId &&
+				session.sessionFile &&
+				normalizeSessionRef(session.sessionFile) === targetRef &&
+				(session.ws !== null || session.busy)
+			) {
 				return true;
 			}
 		}
@@ -121,8 +133,15 @@ export class PiRemoteServer {
 
 	async reclaimDetachedSession(sessionFile: string | null, exceptId?: number): Promise<void> {
 		if (!sessionFile) return;
+		const targetRef = normalizeSessionRef(sessionFile);
+		if (!targetRef) return;
 		const matching = [...this.sessions.values()].filter(
-			(s) => s.id !== exceptId && s.sessionFile === sessionFile && s.ws === null && !s.busy,
+			(s) =>
+				s.id !== exceptId &&
+				s.sessionFile &&
+				normalizeSessionRef(s.sessionFile) === targetRef &&
+				s.ws === null &&
+				!s.busy,
 		);
 		for (const s of matching) {
 			this.clearTimers(s);
@@ -246,11 +265,23 @@ export class PiRemoteServer {
 		return resolve(this.host.vaultPath(), rawPath.replace(/^~(?=$|\/)/, homedir()));
 	}
 
+	private resolveSessionPath(requested: string): string | null {
+		if (!requested) return null;
+		if (requested.startsWith("acp:")) return requested;
+		if (existsSync(requested)) return requested;
+		const ref = normalizeSessionRef(requested);
+		return ref ? resolveLinked(ref, this.host.sessionDirectories()) : null;
+	}
+
+	private currentHostName(): string {
+		return this.host.hostName?.().trim() || hostname() || "host";
+	}
+
 	private async dispatchApi(payload: Record<string, unknown>): Promise<unknown> {
 		const action = typeof payload.action === "string" ? payload.action : "";
 		switch (action) {
 			case "ping":
-				return { vaultName: this.host.vaultName(), vaultPath: this.host.vaultPath() };
+				return { vaultName: this.host.vaultName(), vaultPath: this.host.vaultPath(), hostName: this.currentHostName() };
 			case "list_sessions": {
 				const dirs = [...new Set([...this.host.sessionDirectories(), ...this.heldSessionFiles().map((p) => p.slice(0, p.lastIndexOf("/"))).filter(Boolean)])];
 				const [piSessions, acpSessions] = await Promise.all([
@@ -262,25 +293,36 @@ export class PiRemoteServer {
 					sessions,
 					heldSessionFiles: this.host.heldSessionFiles(),
 					lastSessionFile: this.host.lastSessionFile(),
+					hostName: this.currentHostName(),
 				};
 			}
 			case "session_exists": {
 				const path = typeof payload.path === "string" ? payload.path : "";
-				return { exists: Boolean(path && (path.startsWith("acp:") || existsSync(path))) };
+				return { exists: Boolean(path && this.resolveSessionPath(path)) };
 			}
 			case "resolve_linked": {
 				const value = typeof payload.value === "string" ? payload.value : "";
 				return { path: value ? resolveLinked(value, this.host.sessionDirectories()) : null };
 			}
 			case "trash_session": {
-				const path = typeof payload.path === "string" ? payload.path : "";
-				if (!path) throw new Error("Missing session path.");
-				if (path.startsWith("acp:")) throw new Error("Agy sessions cannot be moved to trash.");
+				const rawPath = typeof payload.path === "string" ? payload.path : "";
+				if (!rawPath) throw new Error("Missing session path.");
+				if (rawPath.startsWith("acp:")) throw new Error("Agy sessions cannot be moved to trash.");
+				const path = this.resolveSessionPath(rawPath) ?? rawPath;
 				await this.reclaimDetachedSession(path);
 				if (this.host.isSessionHeld(path)) throw new Error("That session is open on another device or tab.");
 				await this.host.trashSession(path);
 				this.host.onSessionsChanged?.();
 				return { ok: true };
+			}
+			case "get_synced_state": {
+				if (!this.host.getSyncedState) return { state: null };
+				return { state: await this.host.getSyncedState() };
+			}
+			case "merge_synced_state": {
+				if (!this.host.mergeSyncedState) return { state: null };
+				const incoming = normalizeSyncedState(payload.state);
+				return { state: await this.host.mergeSyncedState(incoming) };
 			}
 			case "read_enabled_models": {
 				const extraArgs = typeof payload.extraArgs === "string" ? payload.extraArgs : undefined;
@@ -668,7 +710,13 @@ export class PiRemoteServer {
 		const backend: AgentBackend = init.backend === "acp" ? "acp" : "pi";
 		const clientId = typeof init.clientId === "string" && init.clientId ? init.clientId : "";
 		const requested = typeof init.sessionFile === "string" && init.sessionFile ? init.sessionFile : null;
-		const usable = requested && (backend === "acp" ? requested.startsWith("acp:") : existsSync(requested)) ? requested : null;
+		const usable = requested
+			? backend === "acp"
+				? requested.startsWith("acp:")
+					? requested
+					: null
+				: this.resolveSessionPath(requested)
+			: null;
 
 		if (clientId) {
 			const existing = [...this.sessions.values()].find((s) => s.clientId === clientId && s.backend === backend);

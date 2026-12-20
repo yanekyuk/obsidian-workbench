@@ -1,21 +1,24 @@
 import type { AgentBackend } from "../rpc/AgentClient";
+import type { ExecutionTarget } from "../syncedState";
 
 export interface SavedTab {
 	sessionFile: string;
 	title: string;
 	backend?: AgentBackend;
+	target?: ExecutionTarget;
 }
 
 // The tabs as the workspace layout keeps them. Older layouts held a single session.
 export function savedTabsFrom(state: unknown): { tabs: SavedTab[]; active: number } | null {
 	const saved = state as { tabs?: unknown; active?: unknown; sessionFile?: unknown; fresh?: unknown } | null;
 	if (Array.isArray(saved?.tabs)) {
-		const tabs = (saved.tabs as { sessionFile?: unknown; title?: unknown; backend?: unknown }[])
+		const tabs = (saved.tabs as { sessionFile?: unknown; title?: unknown; backend?: unknown; target?: unknown }[])
 			.filter((tab) => typeof tab?.sessionFile === "string")
 			.map((tab) => ({
 				sessionFile: tab.sessionFile as string,
 				title: typeof tab.title === "string" ? tab.title : "",
 				backend: tab.backend === "acp" || tab.backend === "pi" ? (tab.backend as AgentBackend) : undefined,
+				target: tab.target === "local" || tab.target === "remote" ? (tab.target as ExecutionTarget) : undefined,
 			}));
 		return { tabs, active: typeof saved.active === "number" ? saved.active : 0 };
 	}

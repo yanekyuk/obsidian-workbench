@@ -1,5 +1,5 @@
 import { promises as fs } from "fs";
-import { join, sep } from "path";
+import { basename, join, sep } from "path";
 import { splitContext } from "./prompt";
 
 export interface SessionSummary {
@@ -8,6 +8,14 @@ export interface SessionSummary {
 	// True when the title is a name the user (or pi) gave it, not just the first prompt.
 	named: boolean;
 	mtime: number;
+	/** Host device name where this session was created / lives (e.g. "yanek-desktop"). */
+	host?: string;
+	/** Execution targets where this session can currently be opened from this device. */
+	availableOn?: ("local" | "remote")[];
+	/** Local path when available on this machine. */
+	localPath?: string;
+	/** Remote path when available on the configured remote host. */
+	remotePath?: string;
 }
 
 const READ_CONCURRENCY = 8;
@@ -18,11 +26,13 @@ const NEWLINE = 0x0a;
 // can only change when the file does, so remember it per (mtime, size).
 const titleCache = new Map<string, { stamp: string; title: string; named: boolean }>();
 
-// A vault's sessions may live in either pi profile after an inheritance change.
+// A vault's sessions may live in either pi profile or inside the vault's .pi/sessions folder.
 // Missing directories are normal (pi creates them on first write); other errors are not.
+// When the same session filename exists in multiple dirs (e.g. after vault migration), prefer
+// the newest mtime, breaking ties in favor of the earlier directory in `sessionDirs`.
 export async function listSessions(sessionDirs: string | string[]): Promise<SessionSummary[]> {
 	const dirs = [...new Set(Array.isArray(sessionDirs) ? sessionDirs : [sessionDirs])];
-	const files = (await Promise.all(dirs.map(async (dir) => {
+	const rawFiles = (await Promise.all(dirs.map(async (dir, dirOrder) => {
 		const names = await fs.readdir(dir).catch((err: NodeJS.ErrnoException) => {
 			if (err.code === "ENOENT") return [];
 			throw err;
@@ -30,9 +40,19 @@ export async function listSessions(sessionDirs: string | string[]): Promise<Sess
 		return Promise.all(names.filter((name) => name.endsWith(".jsonl")).map(async (name) => {
 			const path = join(dir, name);
 			const stat = await fs.stat(path);
-			return { path, mtime: stat.mtimeMs, stamp: `${stat.mtimeMs}:${stat.size}` };
+			return { path, name, dirOrder, mtime: stat.mtimeMs, stamp: `${stat.mtimeMs}:${stat.size}` };
 		}));
 	}))).flat();
+
+	const deduped = new Map<string, (typeof rawFiles)[number]>();
+	for (const file of rawFiles) {
+		const key = basename(file.name);
+		const prev = deduped.get(key);
+		if (!prev || file.mtime > prev.mtime + 1000 || (Math.abs(file.mtime - prev.mtime) <= 1000 && file.dirOrder < prev.dirOrder)) {
+			deduped.set(key, file);
+		}
+	}
+	const files = [...deduped.values()];
 	files.sort((a, b) => b.mtime - a.mtime);
 
 	const result: SessionSummary[] = new Array(files.length);

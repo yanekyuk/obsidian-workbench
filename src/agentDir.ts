@@ -132,3 +132,49 @@ export async function prepareAgentDir(vaultPath: string, inherit: Inheritance = 
 export function sessionDirFor(cwd: string, userDir = USER_AGENT_DIR): string {
 	return join(userDir, "sessions", `--${resolve(cwd).replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`);
 }
+
+// Vault-local Pi session folder so sessions sync alongside the vault (e.g. via Syncthing).
+export function vaultSessionDirFor(vaultPath: string): string {
+	return join(resolve(vaultPath), ".pi", "sessions");
+}
+
+// Copy existing Pi .jsonl sessions from legacy home-dir folders into the vault's .pi/sessions/
+// folder without removing originals. Preserves mtimes so session history ordering stays intact.
+export async function migratePiSessionsToVault(
+	sourceDirs: string[],
+	targetDir: string,
+): Promise<{ copied: number; skipped: number }> {
+	const resolvedTarget = resolve(targetDir);
+	await fs.mkdir(resolvedTarget, { recursive: true });
+	const existingNames = new Set(
+		(await fs.readdir(resolvedTarget).catch(() => [])).filter((name) => name.endsWith(".jsonl")),
+	);
+	let copied = 0;
+	let skipped = 0;
+	const seen = new Set<string>();
+	for (const dir of sourceDirs) {
+		if (!dir || resolve(dir) === resolvedTarget) continue;
+		const names = await fs.readdir(dir).catch(() => []);
+		for (const name of names) {
+			if (!name.endsWith(".jsonl") || seen.has(name)) continue;
+			seen.add(name);
+			if (existingNames.has(name)) {
+				skipped++;
+				continue;
+			}
+			const src = join(dir, name);
+			const dst = join(resolvedTarget, name);
+			try {
+				const stat = await fs.stat(src);
+				if (!stat.isFile()) continue;
+				await fs.copyFile(src, dst);
+				await fs.utimes(dst, stat.atime, stat.mtime).catch(() => {});
+				existingNames.add(name);
+				copied++;
+			} catch {
+				skipped++;
+			}
+		}
+	}
+	return { copied, skipped };
+}

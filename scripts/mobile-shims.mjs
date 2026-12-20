@@ -134,7 +134,7 @@ const unavailable = (mod) => () => {
 const fallbacks = {
 	path: posixPath,
 	"string_decoder": { StringDecoder: WebStringDecoder },
-	os: { homedir: () => "", tmpdir: () => "/tmp", networkInterfaces: () => ({}) },
+	os: { homedir: () => "", tmpdir: () => "/tmp", hostname: () => "", networkInterfaces: () => ({}) },
 	fs: {
 		existsSync: () => false,
 		readFileSync: unavailable("fs.readFileSync"),

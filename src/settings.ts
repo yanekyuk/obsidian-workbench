@@ -9,6 +9,7 @@ import type { AgentBackend } from "./rpc/AgentClient";
 import type { FrictionEntry } from "./harness";
 import { DEFAULT_CONVERSATIONS_FOLDER } from "./conversationBriefs";
 import { DEFAULT_PROJECT_CATALOG, type ProjectCatalogConfig } from "./projectScope";
+import type { ExecutionTarget } from "./syncedState";
 
 export interface PiAgentSettings {
 	backend: AgentBackend;
@@ -57,12 +58,18 @@ export interface PiAgentSettings {
 	// Performance: bound idle background agent processes (especially heavy Agy ACP + MCP trees).
 	maxIdleBackgroundAgents: number;
 	idleUnloadMinutes: number;
-	// Desktop server for Obsidian Mobile over Tailscale or LAN.
+	// Multi-device sync & host identity.
+	deviceName: string;
+	syncPiSessionsInVault: boolean;
+	// Desktop server for Obsidian Mobile & remote desktop clients over Tailscale or LAN.
 	serverEnabled: boolean;
 	serverPort: number;
 	serverBindHost: string;
 	serverToken: string;
-	// Remote server connection (required on Obsidian Mobile, optional on desktop).
+	// Remote server connection (always used on Obsidian Mobile; opt-in on desktop for local+remote tabs).
+	remoteEnabled: boolean;
+	defaultExecutionTarget: ExecutionTarget;
+	remoteHostName: string;
 	remoteUrl: string;
 	remoteToken: string;
 }
@@ -106,10 +113,15 @@ export const DEFAULT_SETTINGS: PiAgentSettings = {
 	showAllModels: false,
 	maxIdleBackgroundAgents: 1,
 	idleUnloadMinutes: 10,
+	deviceName: "",
+	syncPiSessionsInVault: true,
 	serverEnabled: false,
 	serverPort: DEFAULT_SERVER_PORT,
 	serverBindHost: "0.0.0.0",
 	serverToken: "",
+	remoteEnabled: false,
+	defaultExecutionTarget: "local",
+	remoteHostName: "",
 	remoteUrl: "",
 	remoteToken: "",
 };
@@ -129,7 +141,7 @@ export class PiAgentSettingTab extends PluginSettingTab {
 		const save = () => this.plugin.saveSettings();
 		const hasLocal = this.plugin.hasLocalFs;
 
-		if (!hasLocal) this.renderRemoteClientSection(containerEl);
+		if (!hasLocal) this.renderSyncAndHostsSection(containerEl);
 
 		new Setting(containerEl).setName("Agent backend").setHeading();
 
@@ -273,7 +285,7 @@ export class PiAgentSettingTab extends PluginSettingTab {
 						}),
 				);
 
-			this.renderDesktopServerSection(containerEl);
+			this.renderSyncAndHostsSection(containerEl);
 
 			new Setting(containerEl).setName("Inheritance").setHeading();
 
@@ -513,15 +525,83 @@ export class PiAgentSettingTab extends PluginSettingTab {
 		});
 	}
 
+	private renderSyncAndHostsSection(containerEl: HTMLElement): void {
+		const s = this.plugin.settings;
+		const save = () => this.plugin.saveSettings();
+		const hasLocal = this.plugin.hasLocalFs;
+
+		new Setting(containerEl).setName("Multi-device sync & hosts").setHeading();
+
+		new Setting(containerEl)
+			.setName("Device name")
+			.setDesc(
+				`Saved as the host on sessions created here (currently "${this.plugin.deviceName}"). Use names like "yanek-desktop", "yanek-laptop", or "yanek-phone".`,
+			)
+			.addText((t) =>
+				t
+					.setPlaceholder(this.plugin.deviceName)
+					.setValue(s.deviceName)
+					.onChange(async (v) => {
+						s.deviceName = v.trim();
+						await save();
+						if (hasLocal && s.serverEnabled) await this.plugin.syncRemoteServer();
+						this.plugin.chatViews().forEach((view) => view.refreshProjectUi());
+					}),
+			);
+
+		if (hasLocal) {
+			new Setting(containerEl)
+				.setName("Sync Pi sessions inside vault (.pi/sessions/)")
+				.setDesc(
+					"Store new Pi session files inside this vault so Syncthing/Obsidian Sync carries them to other computers for local or remote continuation. Agy sessions stay on their host machine (use Remote mode or Conversation Briefs across machines).",
+				)
+				.addToggle((t) =>
+					t.setValue(s.syncPiSessionsInVault).onChange(async (v) => {
+						s.syncPiSessionsInVault = v;
+						await save();
+						this.display();
+					}),
+				)
+				.addButton((b) =>
+					b.setButtonText("Copy existing sessions").onClick(async () => {
+						const res = await this.plugin.migratePiSessions();
+						new Notice(
+							res.copied > 0
+								? `Copied ${res.copied} Pi ${res.copied === 1 ? "session" : "sessions"} into .pi/sessions/ (${res.skipped} already present).`
+								: `All existing Pi sessions are already in .pi/sessions/ (${res.skipped} checked).`,
+						);
+					}),
+				);
+		}
+
+		new Setting(containerEl)
+			.setName("Synced projects & session metadata")
+			.setDesc(
+				"Projects, groups, session→project tags, Agy titles, and session hosts are stored in .obsidian/plugins/pi-workbench/shared-state.json (and synced live over the remote host API). Tokens stay machine-local in data.json.",
+			)
+			.addButton((b) =>
+				b.setButtonText("Sync now").onClick(async () => {
+					await this.plugin.refreshSyncedStateFromDisk(true);
+					if (this.plugin.canUseRemote) await this.plugin.syncStateWithRemote();
+					new Notice("Synced projects and session metadata.");
+				}),
+			);
+
+		if (hasLocal) {
+			this.renderDesktopServerSection(containerEl);
+		}
+		this.renderRemoteClientSection(containerEl);
+	}
+
 	private renderDesktopServerSection(containerEl: HTMLElement): void {
 		const s = this.plugin.settings;
 		const save = () => this.plugin.saveSettings();
 
-		new Setting(containerEl).setName("Mobile server").setHeading();
+		new Setting(containerEl).setName("Host server (this computer as host)").setHeading();
 
 		new Setting(containerEl)
-			.setName("Host server for Obsidian Mobile")
-			.setDesc("Starts a WebSocket server inside desktop Obsidian so your phone can use this machine's Pi over Tailscale.")
+			.setName("Host server for Mobile & other computers")
+			.setDesc("Starts a WebSocket server inside desktop Obsidian so Obsidian Mobile and other computers can run Pi and Agy sessions on this host over Tailscale.")
 			.addToggle((t) =>
 				t.setValue(s.serverEnabled).onChange(async (v) => {
 					s.serverEnabled = v;
@@ -571,7 +651,7 @@ export class PiAgentSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName("Access token")
-			.setDesc("Enter this token on Obsidian Mobile to authenticate connections.")
+			.setDesc("Enter this token on client devices (Obsidian Mobile or another computer) to authenticate connections.")
 			.addText((t) =>
 				t.setValue(s.serverToken).onChange(async (v) => {
 					s.serverToken = v.trim();
@@ -599,25 +679,83 @@ export class PiAgentSettingTab extends PluginSettingTab {
 	private renderRemoteClientSection(containerEl: HTMLElement): void {
 		const s = this.plugin.settings;
 		const save = () => this.plugin.saveSettings();
+		const hasLocal = this.plugin.hasLocalFs;
 
-		new Setting(containerEl).setName("Remote server").setHeading();
+		new Setting(containerEl).setName(hasLocal ? "Remote host (this computer as client)" : "Remote host").setHeading();
+
+		if (hasLocal) {
+			new Setting(containerEl)
+				.setName("Connect to a remote host")
+				.setDesc(
+					"Allow opening tabs on a remote desktop host (e.g. yanek-desktop) alongside local tabs on this computer. Leave off on the host machine itself.",
+				)
+				.addToggle((t) =>
+					t.setValue(s.remoteEnabled).onChange(async (v) => {
+						s.remoteEnabled = v;
+						await save();
+						if (v && this.plugin.remoteClient.configured) {
+							void this.plugin.syncStateWithRemote();
+						}
+						this.plugin.chatViews().forEach((view) => view.refreshProjectUi());
+						this.display();
+					}),
+				);
+
+			if (!s.remoteEnabled) return;
+
+			new Setting(containerEl)
+				.setName("Default host for new tabs")
+				.setDesc("You can also switch between local and remote per tab from the tab dropdown or sessions drawer.")
+				.addDropdown((d) =>
+					d
+						.addOption("remote", `Remote (${this.plugin.remoteHostName})`)
+						.addOption("local", `Local (${this.plugin.deviceName})`)
+						.setValue(s.defaultExecutionTarget)
+						.onChange(async (v) => {
+							await this.plugin.setDefaultTarget(v === "remote" ? "remote" : "local");
+						}),
+				);
+		}
+
+		const otherHosts = this.plugin
+			.knownHosts()
+			.filter(({ name, entry }) => Boolean(entry.url) && name !== this.plugin.deviceName);
+		if (otherHosts.length) {
+			const row = new Setting(containerEl)
+				.setName("Known hosts from vault sync")
+				.setDesc("Click a host to prefill its server URL (access token still needs to be entered once on this device).");
+			for (const { name, entry } of otherHosts.slice(0, 3)) {
+				row.addButton((b) =>
+					b.setButtonText(`Use ${name}`).onClick(async () => {
+						if (!entry.url) return;
+						s.remoteUrl = entry.url;
+						s.remoteHostName = name;
+						this.plugin.remoteClient.setCachedHostName(name);
+						await save();
+						this.display();
+						new Notice(`Selected ${name} (${entry.url}).`);
+					}),
+				);
+			}
+		}
 
 		new Setting(containerEl)
 			.setName("Server URL")
-			.setDesc("Tailscale or LAN address of the desktop machine running Obsidian, e.g. ws://100.64.0.1:31415.")
+			.setDesc("Tailscale or LAN address of the desktop host running Obsidian, e.g. ws://100.64.0.1:31415.")
 			.addText((t) =>
 				t.setPlaceholder("ws://100.x.y.z:31415").setValue(s.remoteUrl).onChange(async (v) => {
 					s.remoteUrl = v.trim();
 					await save();
+					this.plugin.chatViews().forEach((view) => view.refreshProjectUi());
 				}),
 			);
 
 		new Setting(containerEl)
 			.setName("Access token")
-			.setDesc("The access token from Settings → Agent Workbench → Mobile server on the desktop machine.")
+			.setDesc("The access token from Settings → Agent Workbench → Host server on the host machine.")
 			.addText((t) => {
 				t.inputEl.type = "password";
-				t.setPlaceholder("Paste access token").setValue(s.remoteToken || s.serverToken).onChange(async (v) => {
+				t.setPlaceholder("Paste access token").setValue(s.remoteToken || (!hasLocal ? s.serverToken : "")).onChange(async (v) => {
 					s.remoteToken = v.trim();
 					await save();
 				});
@@ -626,7 +764,14 @@ export class PiAgentSettingTab extends PluginSettingTab {
 				b.setButtonText("Test connection").onClick(async () => {
 					try {
 						const info = await this.plugin.remoteClient.ping();
-						new Notice(`Connected to "${info.vaultName}" (${info.vaultPath}).`);
+						if (info.hostName) {
+							s.remoteHostName = info.hostName;
+							await save();
+						}
+						await this.plugin.syncStateWithRemote();
+						this.plugin.chatViews().forEach((view) => view.refreshProjectUi());
+						this.display();
+						new Notice(`Connected to ${info.hostName || "host"} · "${info.vaultName}" (${info.vaultPath}).`);
 					} catch (err) {
 						new Notice(`Connection failed: ${(err as Error).message}`);
 					}

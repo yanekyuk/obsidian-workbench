@@ -3,6 +3,7 @@ import type { InstalledPackage } from "../requirements";
 import type { AgentBackend } from "../rpc/AgentClient";
 import type { PiRemoteSpawnOptions } from "../rpc/PiRpcClient";
 import type { SessionSummary } from "../sessions";
+import { normalizeSyncedState, type SyncedWorkbenchState } from "../syncedState";
 import type { FileSnapshot } from "../view/revert";
 import type { RemoteSessionOverrides } from "./server";
 import { normalizeHttpUrl, normalizeWsUrl } from "./ws";
@@ -14,6 +15,7 @@ export interface RemoteConfig {
 
 export class PiRemoteClient {
 	private cachedVaultPath = "";
+	private cachedHostName = "";
 
 	constructor(private getConfig: () => RemoteConfig) {}
 
@@ -23,6 +25,14 @@ export class PiRemoteClient {
 
 	get vaultPath(): string {
 		return this.cachedVaultPath;
+	}
+
+	get hostName(): string {
+		return this.cachedHostName;
+	}
+
+	setCachedHostName(hostName: string): void {
+		if (hostName) this.cachedHostName = hostName;
 	}
 
 	wsUrl(path: "/rpc" | "/btw"): string {
@@ -63,9 +73,10 @@ export class PiRemoteClient {
 		return parsed.data as T;
 	}
 
-	async ping(): Promise<{ vaultName: string; vaultPath: string }> {
-		const data = await this.call<{ vaultName: string; vaultPath: string }>("ping");
+	async ping(): Promise<{ vaultName: string; vaultPath: string; hostName?: string }> {
+		const data = await this.call<{ vaultName: string; vaultPath: string; hostName?: string }>("ping");
 		if (data.vaultPath) this.cachedVaultPath = data.vaultPath;
+		if (data.hostName) this.cachedHostName = data.hostName;
 		return data;
 	}
 
@@ -73,8 +84,20 @@ export class PiRemoteClient {
 		if (vaultPath) this.cachedVaultPath = vaultPath;
 	}
 
-	async listSessions(): Promise<{ sessions: SessionSummary[]; heldSessionFiles: string[]; lastSessionFile: string }> {
-		return this.call("list_sessions");
+	async listSessions(): Promise<{ sessions: SessionSummary[]; heldSessionFiles: string[]; lastSessionFile: string; hostName?: string }> {
+		const data = await this.call<{ sessions: SessionSummary[]; heldSessionFiles: string[]; lastSessionFile: string; hostName?: string }>("list_sessions");
+		if (data.hostName) this.cachedHostName = data.hostName;
+		return data;
+	}
+
+	async getSyncedState(): Promise<SyncedWorkbenchState | null> {
+		const res = await this.call<{ state: SyncedWorkbenchState | null }>("get_synced_state");
+		return res.state ? normalizeSyncedState(res.state) : null;
+	}
+
+	async mergeSyncedState(state: SyncedWorkbenchState): Promise<SyncedWorkbenchState | null> {
+		const res = await this.call<{ state: SyncedWorkbenchState | null }>("merge_synced_state", { state });
+		return res.state ? normalizeSyncedState(res.state) : null;
 	}
 
 	async sessionExists(path: string): Promise<boolean> {

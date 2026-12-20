@@ -36,7 +36,7 @@ export { tasksFrom } from ${JSON.stringify(join(root, "src/view/TodoPanel.ts"))}
 export { TOOL_RENDERERS } from ${JSON.stringify(join(root, "src/view/toolRenderers.ts"))};
 export { summarize } from ${JSON.stringify(join(root, "src/view/TabSwitcher.ts"))};
 export { extractBundledFiles } from ${JSON.stringify(join(root, "src/bundled.ts"))};
-export { USER_AGENT_DIR, HARNESS_AGENT_DIR, prepareAgentDir, sessionDirFor } from ${JSON.stringify(join(root, "src/agentDir.ts"))};
+export { USER_AGENT_DIR, HARNESS_AGENT_DIR, prepareAgentDir, sessionDirFor, vaultSessionDirFor, migratePiSessionsToVault } from ${JSON.stringify(join(root, "src/agentDir.ts"))};
 export { disabled, enabled, isDisabled, loadsAllSkills, readPackageEntries, replacePackageEntry } from ${JSON.stringify(join(root, "src/packages.ts"))};
 export { scopeModels } from ${JSON.stringify(join(root, "src/models.ts"))};
 export { backendLabel } from ${JSON.stringify(join(root, "src/rpc/AgentClient.ts"))};
@@ -61,7 +61,8 @@ export { PiRemoteClient } from ${JSON.stringify(join(root, "src/remote/client.ts
 export { DEFAULT_SERVER_PORT, generateServerToken, tokensMatch, normalizeHttpUrl, normalizeWsUrl } from ${JSON.stringify(join(root, "src/remote/ws.ts"))};
 export { DEFAULT_PROJECT_CATALOG, normalizeProjectCatalog, applyProjectCatalogPatch, canonicalProjectKey, sameProject, projectDisplayName, isProjectLoaded, isProjectHidden, projectGroupOf, resolveSessionProject, inheritSessionProjectEntry, renameProjectKeyInSettings, buildOrganizeProjectsPrompt, extractProjectBrief } from ${JSON.stringify(join(root, "src/projectScope.ts"))};
 export { extractIntentLine } from ${JSON.stringify(join(root, "src/view/blocks.ts"))};
-export { pickIdleTabsToUnload } from ${JSON.stringify(join(root, "src/view/idleReaper.ts"))};`,
+export { pickIdleTabsToUnload } from ${JSON.stringify(join(root, "src/view/idleReaper.ts"))};
+export { createEmptySyncedState, normalizeSyncedState, mergeSyncedStates, seedSyncedStateFromLegacy, projectMapFromSyncedState, acpTitlesFromSyncedState, sessionHostsFromSyncedState, setSyncedProjectCatalog, setSyncedSessionProject, setSyncedAcpTitle, setSyncedSessionHost, upsertKnownHost } from ${JSON.stringify(join(root, "src/syncedState.ts"))};`,
 );
 // sessions.ts reaches prompt.ts, which imports the Obsidian API; outside the app a stub will do.
 const obsidianStub = {
@@ -77,7 +78,7 @@ const obsidianStub = {
 };
 const outfile = join(work, "bundle.mjs");
 await esbuild.build({ entryPoints: [entry], bundle: true, platform: "node", format: "esm", outfile, logLevel: "error", plugins: [obsidianStub, bundledFiles] });
-const { PiRpcClient, Requirements, resolveEnv, sharedPiEnvironment, environmentForShell, DEFAULT_SETTINGS, listSessions, splitHeader, splitPreviews, parseOptions, parseMultiSelect, parseElicitationFields, parsePiList, findRequired, manualInstallCommands, REQUIRED_PACKAGES, SKILLS_PACKAGE, OBSIDIAN_SKILLS, tasksFrom, TOOL_RENDERERS, vaultMcpServers, probeMcp, unusableMcpServers, hasLegacyMcpCommand, summarize, scopeModels, backendLabel, savedTabsFrom, panelsIn, extractBundledFiles, USER_AGENT_DIR, HARNESS_AGENT_DIR, prepareAgentDir, sessionDirFor, disabled, enabled, isDisabled, loadsAllSkills, readPackageEntries, replacePackageEntry, splitTitle, markdownOf, commandAllowed, snapshotBefore, snapshotAfter, unchangedSince, transcriptMarkdown, resolveLinked, sessionDirs, activeBranchesOf, activePathOf, branchTurnsOf, cleanBranchSummary, entryIdOf, BRANCH_ANCHOR_TYPE, BRANCH_START_TYPE, buildSystemPrompt, extractProjectScope, lastInjectedProjectFromMessages, planProjectScopeInjection, DEFAULT_SHELL_TIMEOUT_SECONDS, TREE_COMMAND, rewordMessage, splitContext, withContext, SearchIndex, trimToolOutput, lineHash, formatHashlines, applyHashlineEdits, capMcpText, extractTouchedPath, runVerifyCommand, formatVerifyRetryPrompt, LoopGuard, appendFriction, buildRetroPrompt, buildHandoffPrompt, buildEvaluatorPrompt, parseTranscript, isTranscriptFinished, parentTranscriptReceivedFrom, findSubagentConversationIdInParent, resolveSubagentTranscriptPath, checkSubagentFinished, formatUnifiedDiff, buildPriorConversationContext, PiRemoteServer, PiRemoteClient, DEFAULT_SERVER_PORT, generateServerToken, tokensMatch, normalizeHttpUrl, normalizeWsUrl, DEFAULT_PROJECT_CATALOG, normalizeProjectCatalog, applyProjectCatalogPatch, canonicalProjectKey, sameProject, projectDisplayName, isProjectLoaded, isProjectHidden, projectGroupOf, resolveSessionProject, inheritSessionProjectEntry, renameProjectKeyInSettings, buildOrganizeProjectsPrompt, extractProjectBrief, extractIntentLine, pickIdleTabsToUnload } =
+const { PiRpcClient, Requirements, resolveEnv, sharedPiEnvironment, environmentForShell, DEFAULT_SETTINGS, listSessions, splitHeader, splitPreviews, parseOptions, parseMultiSelect, parseElicitationFields, parsePiList, findRequired, manualInstallCommands, REQUIRED_PACKAGES, SKILLS_PACKAGE, OBSIDIAN_SKILLS, tasksFrom, TOOL_RENDERERS, vaultMcpServers, probeMcp, unusableMcpServers, hasLegacyMcpCommand, summarize, scopeModels, backendLabel, savedTabsFrom, panelsIn, extractBundledFiles, USER_AGENT_DIR, HARNESS_AGENT_DIR, prepareAgentDir, sessionDirFor, vaultSessionDirFor, migratePiSessionsToVault, disabled, enabled, isDisabled, loadsAllSkills, readPackageEntries, replacePackageEntry, splitTitle, markdownOf, commandAllowed, snapshotBefore, snapshotAfter, unchangedSince, transcriptMarkdown, resolveLinked, sessionDirs, activeBranchesOf, activePathOf, branchTurnsOf, cleanBranchSummary, entryIdOf, BRANCH_ANCHOR_TYPE, BRANCH_START_TYPE, buildSystemPrompt, extractProjectScope, lastInjectedProjectFromMessages, planProjectScopeInjection, DEFAULT_SHELL_TIMEOUT_SECONDS, TREE_COMMAND, rewordMessage, splitContext, withContext, SearchIndex, trimToolOutput, lineHash, formatHashlines, applyHashlineEdits, capMcpText, extractTouchedPath, runVerifyCommand, formatVerifyRetryPrompt, LoopGuard, appendFriction, buildRetroPrompt, buildHandoffPrompt, buildEvaluatorPrompt, parseTranscript, isTranscriptFinished, parentTranscriptReceivedFrom, findSubagentConversationIdInParent, resolveSubagentTranscriptPath, checkSubagentFinished, formatUnifiedDiff, buildPriorConversationContext, PiRemoteServer, PiRemoteClient, DEFAULT_SERVER_PORT, generateServerToken, tokensMatch, normalizeHttpUrl, normalizeWsUrl, DEFAULT_PROJECT_CATALOG, normalizeProjectCatalog, applyProjectCatalogPatch, canonicalProjectKey, sameProject, projectDisplayName, isProjectLoaded, isProjectHidden, projectGroupOf, resolveSessionProject, inheritSessionProjectEntry, renameProjectKeyInSettings, buildOrganizeProjectsPrompt, extractProjectBrief, extractIntentLine, pickIdleTabsToUnload, createEmptySyncedState, normalizeSyncedState, mergeSyncedStates, seedSyncedStateFromLegacy, projectMapFromSyncedState, acpTitlesFromSyncedState, sessionHostsFromSyncedState, setSyncedProjectCatalog, setSyncedSessionProject, setSyncedAcpTitle, setSyncedSessionHost, upsertKnownHost } =
 	await import(pathToFileURL(outfile).href);
 
 const withPrompt = process.argv.includes("--prompt");
@@ -1963,3 +1964,117 @@ if (withPrompt) {
 
 await client.stop();
 check(!client.running && exitInfo?.expected === true, "stop() shuts pi down and reports the exit as expected");
+
+// ---- Multi-device sync, in-vault Pi sessions, and host-aware remote API
+{
+	// 1. SyncedWorkbenchState LWW merging + tombstones + legacy seeding
+	let desktop = createEmptySyncedState();
+	desktop = setSyncedProjectCatalog(
+		desktop,
+		{ ...DEFAULT_PROJECT_CATALOG, loaded: ["[[Projects/Agent Workbench]]"], custom: ["Scratch"] },
+		1000,
+	);
+	desktop = setSyncedSessionProject(desktop, "/home/yanek/Obsidian/Main/.pi/sessions/a.jsonl", "[[Projects/Agent Workbench]]", 1000, "yanek-desktop");
+	desktop = setSyncedSessionHost(desktop, "/home/yanek/Obsidian/Main/.pi/sessions/a.jsonl", "yanek-desktop", 1000, "yanek-desktop");
+	desktop = setSyncedAcpTitle(desktop, "acp:1111", "Desktop Thread", 1000, "yanek-desktop");
+	desktop = upsertKnownHost(desktop, "yanek-desktop", "ws://100.98.44.26:31415", 1000);
+
+	let laptop = createEmptySyncedState();
+	laptop = setSyncedSessionProject(laptop, "/Users/yanek/Vault/.pi/sessions/b.jsonl", "Scratch", 1100, "yanek-laptop");
+	laptop = setSyncedSessionHost(laptop, "/Users/yanek/Vault/.pi/sessions/b.jsonl", "yanek-laptop", 1100, "yanek-laptop");
+	// Tombstone clearing a.jsonl's project at a newer timestamp
+	laptop = setSyncedSessionProject(laptop, "a.jsonl", null, 1200, "yanek-laptop");
+
+	const merged = mergeSyncedStates(desktop, laptop);
+	const mergedProjects = projectMapFromSyncedState(merged);
+	const mergedHosts = sessionHostsFromSyncedState(merged);
+	const mergedTitles = acpTitlesFromSyncedState(merged);
+	check(!("a.jsonl" in mergedProjects) && mergedProjects["b.jsonl"] === "Scratch", "syncedState: LWW tombstone clears older project and preserves other device's sessions");
+	check(mergedHosts["a.jsonl"] === "yanek-desktop" && mergedHosts["b.jsonl"] === "yanek-laptop", "syncedState: preserves per-session execution host across devices");
+	check(mergedTitles["1111"] === "Desktop Thread" && merged.knownHosts["yanek-desktop"]?.url === "ws://100.98.44.26:31415", "syncedState: preserves Agy titles and knownHosts without tokens");
+
+	const seeded = seedSyncedStateFromLegacy(
+		merged,
+		{
+			sessionProjects: { "a.jsonl": "[[Projects/Old]]", "c.jsonl": "[[Projects/Legacy]]" },
+			acpSessionTitles: { "1111": "Old Title", "2222": "Legacy Agy" },
+		},
+		500,
+		"yanek-desktop",
+	);
+	const seededProjects = projectMapFromSyncedState(seeded.state);
+	const seededTitles = acpTitlesFromSyncedState(seeded.state);
+	check(!("a.jsonl" in seededProjects) && seededProjects["c.jsonl"] === "[[Projects/Legacy]]", "syncedState: legacy seeding skips tombstoned/existing keys and imports missing ones");
+	check(seededTitles["1111"] === "Desktop Thread" && seededTitles["2222"] === "Legacy Agy", "syncedState: legacy seeding preserves synced Agy titles");
+
+	// 2. SavedTab target persistence
+	const restoredTabs = savedTabsFrom({
+		tabs: [
+			{ sessionFile: "a.jsonl", title: "Remote Pi", backend: "pi", target: "remote" },
+			{ sessionFile: "acp:1234", title: "Local Agy", backend: "acp", target: "local" },
+		],
+		active: 1,
+	});
+	check(
+		restoredTabs?.tabs.length === 2 && restoredTabs.tabs[0].target === "remote" && restoredTabs.tabs[1].target === "local",
+		"savedTabsFrom: preserves per-tab local/remote execution target",
+	);
+
+	// 3. In-vault Pi session storage + migration + basename deduplication
+	const fakeVault = mkdtempSync(join(tmpdir(), "pi-workbench-vault-sync-"));
+	const legacyDir = mkdtempSync(join(tmpdir(), "pi-workbench-legacy-sessions-"));
+	const vaultSessions = vaultSessionDirFor(fakeVault);
+	writeFileSync(
+		join(legacyDir, "2026-12-20T10-00-00Z_sync1.jsonl"),
+		JSON.stringify({ type: "message", message: { role: "user", content: "Synced hello" } }) + "\n",
+	);
+	const mig1 = await migratePiSessionsToVault([legacyDir], vaultSessions);
+	const mig2 = await migratePiSessionsToVault([legacyDir], vaultSessions);
+	check(mig1.copied === 1 && mig1.skipped === 0 && mig2.copied === 0 && mig2.skipped === 1, "migratePiSessionsToVault: copies once and skips already-migrated sessions");
+	const deduped = await listSessions([vaultSessions, legacyDir]);
+	check(
+		deduped.length === 1 && deduped[0].path.startsWith(vaultSessions) && deduped[0].title === "Synced hello",
+		"listSessions: deduplicates vault + legacy Pi copies and prefers the vault .pi/sessions/ copy",
+	);
+
+	// 4. Host-aware PiRemoteServer: hostName in ping/list_sessions, basename resolution, and syncedState API
+	let serverState = desktop;
+	const syncToken = generateServerToken();
+	const syncServer = new PiRemoteServer({
+		vaultName: () => "Main",
+		vaultPath: () => fakeVault,
+		hostName: () => "yanek-desktop",
+		enabledModelPatterns: async () => [],
+		sessionDirectories: () => [vaultSessions],
+		lastSessionFile: () => "",
+		heldSessionFiles: () => [],
+		isSessionHeld: () => false,
+		buildSpawnOptions: async () => ({ binary: "pi", args: [], cwd: fakeVault, env: process.env }),
+		piCommand: async () => ({ binary: "pi", env: process.env, cwd: fakeVault }),
+		installedPackages: async () => [],
+		trashSession: async () => {},
+		swapVersion: async (snap) => snap,
+		getSyncedState: () => serverState,
+		mergeSyncedState: async (incoming) => {
+			serverState = mergeSyncedStates(serverState, incoming);
+			return serverState;
+		},
+	});
+	const syncPort = await syncServer.start({ port: 0, bindHost: "127.0.0.1", token: syncToken });
+	const syncClient = new PiRemoteClient(() => ({ url: `ws://127.0.0.1:${syncPort}`, token: syncToken }));
+	const pingInfo = await syncClient.ping();
+	check(pingInfo.hostName === "yanek-desktop" && syncClient.hostName === "yanek-desktop", "remote server: ping returns and caches hostName");
+	const listInfo = await syncClient.listSessions();
+	check(listInfo.hostName === "yanek-desktop" && listInfo.sessions.length === 1, "remote server: list_sessions includes hostName and vault Pi sessions");
+	const existsByOtherPath = await syncClient.sessionExists("/Users/other-machine/Vault/.pi/sessions/2026-12-20T10-00-00Z_sync1.jsonl");
+	check(existsByOtherPath === true, "remote server: session_exists resolves cross-machine synced Pi session paths by basename");
+	const remoteMerged = await syncClient.mergeSyncedState(laptop);
+	check(
+		remoteMerged &&
+			sessionHostsFromSyncedState(remoteMerged)["a.jsonl"] === "yanek-desktop" &&
+			sessionHostsFromSyncedState(remoteMerged)["b.jsonl"] === "yanek-laptop" &&
+			projectMapFromSyncedState(remoteMerged)["b.jsonl"] === "Scratch",
+		"remote server: merge_synced_state exchanges and merges projects + session hosts across devices",
+	);
+	await syncServer.stop();
+}

@@ -1,14 +1,20 @@
 import { Menu, moment, prepareFuzzySearch, setIcon } from "obsidian";
-import type { BriefStatus, ConversationBrief } from "../conversationBriefs";
+import { normalizeSessionRef, type BriefStatus, type ConversationBrief } from "../conversationBriefs";
 import { projectDisplayName, sameProject, type ProjectCatalogConfig } from "../projectScope";
 import type { AgentBackend } from "../rpc/AgentClient";
 import { listSessions, type SessionSummary } from "../sessions";
+import type { ExecutionTarget } from "../syncedState";
 
 export type DrawerMode = "briefs" | "history";
 
 export interface SessionsHost {
 	sessionDirs(): string[];
-	loadSessions?(): Promise<{ sessions: SessionSummary[]; openElsewhere?: Iterable<string> }>;
+	loadSessions?(): Promise<{
+		sessions: SessionSummary[];
+		openElsewhere?: Iterable<string>;
+		remoteOffline?: boolean;
+		remoteHostName?: string;
+	}>;
 	loadBriefs(): ConversationBrief[];
 	conversationsFolder(): string;
 	activeProject(): string | null;
@@ -21,7 +27,9 @@ export interface SessionsHost {
 	currentSessionFile(): string | null;
 	// Session files held by other chat panels; two pi processes must never share one.
 	sessionsOpenElsewhere(): Set<string>;
-	openSession(session: SessionSummary): void;
+	canChooseTarget(): boolean;
+	hostNameForTarget(target: ExecutionTarget): string;
+	openSession(session: SessionSummary, target?: ExecutionTarget): void;
 	renameSession(session: SessionSummary): void;
 	duplicateSession(session: SessionSummary): void;
 	deleteSession(session: SessionSummary): void;
@@ -64,12 +72,15 @@ export class SessionsDrawer {
 	private modeChosen = false;
 	private statusFilter: BriefStatus | "all" = "all";
 	private tagFilter: string | null = null;
+	private hostFilter: "all" | ExecutionTarget = "all";
 
 	private sessions: SessionSummary[] = [];
 	private visibleSessions: SessionSummary[] = [];
 	private briefs: ConversationBrief[] = [];
 	private visibleBriefs: ConversationBrief[] = [];
 	private remoteOpenElsewhere = new Set<string>();
+	private remoteOffline = false;
+	private remoteHostName = "";
 	private selected = 0;
 	private loadId = 0;
 	onClose: () => void = () => {};
@@ -197,7 +208,7 @@ export class SessionsDrawer {
 		this.briefsTabBtn.toggleClass("is-active", this.mode === "briefs");
 		this.historyTabBtn.toggleClass("is-active", this.mode === "history");
 		this.searchEl.placeholder = this.mode === "briefs" ? "Search briefs by title, goal, #tag, project…" : "Search sessions…";
-		this.filtersEl.toggle(this.mode === "briefs");
+		this.filtersEl.toggle(this.mode === "briefs" || this.host.canChooseTarget() || this.remoteOffline);
 		this.renderScopeBar();
 	}
 
@@ -216,11 +227,14 @@ export class SessionsDrawer {
 			if (id !== this.loadId) return; // a newer refresh superseded this one
 			this.sessions = loaded.sessions;
 			this.remoteOpenElsewhere = new Set(loaded.openElsewhere ?? []);
+			this.remoteOffline = Boolean(loaded.remoteOffline);
+			this.remoteHostName = loaded.remoteHostName ?? "";
 			this.updateModeChrome();
 			if (this.mode === "history") this.render();
 		} catch (err) {
 			if (id !== this.loadId) return;
 			this.sessions = [];
+			this.remoteOffline = false;
 			if (this.mode === "history") this.render(`Couldn't read sessions: ${(err as Error).message}`);
 		}
 	}
@@ -249,14 +263,17 @@ export class SessionsDrawer {
 	}
 
 	private filteredSessions(): SessionSummary[] {
-		const base = this.scopedSessions();
+		let base = this.scopedSessions();
+		if (this.host.canChooseTarget() && this.hostFilter !== "all") {
+			base = base.filter((s) => !s.availableOn || s.availableOn.includes(this.hostFilter as ExecutionTarget));
+		}
 		const query = this.searchEl.value.trim();
 		if (!query) return base;
 		const match = prepareFuzzySearch(query);
 		return base
 			.map((session) => {
 				const proj = projectDisplayName(this.host.projectOfSession(session.path));
-				const haystack = proj ? `${session.title} ${proj}` : session.title;
+				const haystack = [session.title, proj, session.host ?? ""].filter(Boolean).join(" ");
 				return { session, score: match(haystack)?.score };
 			})
 			.filter((r): r is { session: SessionSummary; score: number } => r.score !== undefined)
@@ -455,7 +472,38 @@ export class SessionsDrawer {
 		menu.showAtMouseEvent(evt);
 	}
 
+	private renderHistoryFilters(): void {
+		this.filtersEl.empty();
+		if (this.host.canChooseTarget()) {
+			const choices: Array<["all" | ExecutionTarget, string]> = [
+				["all", "All hosts"],
+				["remote", this.host.hostNameForTarget("remote")],
+				["local", `${this.host.hostNameForTarget("local")} (local)`],
+			];
+			for (const [value, label] of choices) {
+				const pill = this.filtersEl.createEl("button", {
+					cls: "pi-sessions-pill",
+					attr: { type: "button" },
+					text: label,
+				});
+				pill.toggleClass("is-active", this.hostFilter === value);
+				pill.addEventListener("click", () => {
+					this.hostFilter = value;
+					this.selected = 0;
+					this.renderHistory();
+				});
+			}
+		}
+		if (this.remoteOffline) {
+			this.filtersEl.createSpan({
+				cls: "pi-sessions-offline-badge",
+				text: `${this.remoteHostName || "Remote host"} offline · local only`,
+			});
+		}
+	}
+
 	private renderHistory(placeholder?: string): void {
+		this.renderHistoryFilters();
 		this.listEl.empty();
 		this.visibleSessions = placeholder ? [] : this.filteredSessions();
 		const scope = this.host.activeProject();
@@ -474,8 +522,15 @@ export class SessionsDrawer {
 		}
 
 		const current = this.host.currentSessionFile();
-		const elsewhere = new Set([...this.host.sessionsOpenElsewhere(), ...this.remoteOpenElsewhere]);
-		elsewhere.delete(current ?? "");
+		const currentRef = current ? normalizeSessionRef(current) : "";
+		const elsewhere = new Set<string>();
+		for (const p of [...this.host.sessionsOpenElsewhere(), ...this.remoteOpenElsewhere]) {
+			elsewhere.add(p);
+			const ref = normalizeSessionRef(p);
+			if (ref) elsewhere.add(ref);
+		}
+		if (current) elsewhere.delete(current);
+		if (currentRef) elsewhere.delete(currentRef);
 		// Search results are ranked by relevance, so date headings would be out of order there.
 		const grouped = !this.searchEl.value.trim();
 		let lastGroup = "";
@@ -486,7 +541,9 @@ export class SessionsDrawer {
 				this.listEl.createDiv({ cls: "pi-sessions-group", text: group });
 				lastGroup = group;
 			}
-			const isCurrent = session.path === current;
+			const ref = normalizeSessionRef(session.path);
+			const isCurrent = Boolean(currentRef && ref === currentRef);
+			const isElsewhere = !isCurrent && (elsewhere.has(session.path) || (Boolean(ref) && elsewhere.has(ref)));
 			const row = this.listEl.createDiv({ cls: "pi-session" });
 			row.toggleClass("is-current", isCurrent);
 			row.toggleClass("is-selected", i === this.selected);
@@ -494,11 +551,15 @@ export class SessionsDrawer {
 			const main = row.createDiv({ cls: "pi-session-main" });
 			main.createDiv({ cls: "pi-session-title", text: session.title });
 			const meta = [moment(session.mtime).fromNow()];
-			if (session.path.startsWith("acp:")) meta.push("Agy");
+			meta.push(session.path.startsWith("acp:") ? "Agy" : "Pi");
+			if (session.host) meta.push(session.host);
+			if (session.availableOn && session.availableOn.includes("local") && session.availableOn.includes("remote")) {
+				meta.push("synced");
+			}
 			const proj = this.host.projectOfSession(session.path);
 			if (proj && !scope) meta.push(projectDisplayName(proj));
 			if (isCurrent) meta.push("current");
-			else if (elsewhere.has(session.path)) meta.push("open in another tab");
+			else if (isElsewhere) meta.push("open elsewhere");
 			main.createDiv({ cls: "pi-session-meta", text: meta.join(" · ") });
 
 			const more = row.createEl("button", { cls: "pi-session-more clickable-icon", attr: { "aria-label": "More" } });
@@ -527,7 +588,24 @@ export class SessionsDrawer {
 
 	private showSessionMenu(session: SessionSummary, evt: MouseEvent): void {
 		const menu = new Menu();
-		menu.addItem((i) => i.setTitle("Open").setIcon("message-square").onClick(() => this.host.openSession(session)));
+		const hasLocal = Boolean(session.localPath || session.availableOn?.includes("local"));
+		const hasRemote = Boolean(session.remotePath || session.availableOn?.includes("remote"));
+		if (this.host.canChooseTarget() && hasLocal && hasRemote) {
+			menu.addItem((i) =>
+				i
+					.setTitle(`Open on ${this.host.hostNameForTarget("remote")} (remote)`)
+					.setIcon("cloud")
+					.onClick(() => this.host.openSession(session, "remote")),
+			);
+			menu.addItem((i) =>
+				i
+					.setTitle(`Open on ${this.host.hostNameForTarget("local")} (local)`)
+					.setIcon("laptop")
+					.onClick(() => this.host.openSession(session, "local")),
+			);
+		} else {
+			menu.addItem((i) => i.setTitle("Open").setIcon("message-square").onClick(() => this.host.openSession(session)));
+		}
 		menu.addItem((i) => i.setTitle("Save as brief…").setIcon("bookmark-plus").onClick(() => this.host.saveBriefForSession(session)));
 		menu.addItem((i) => i.setTitle("Set project…").setIcon("folder").onClick(() => this.host.setSessionProject(session)));
 		menu.addSeparator();

@@ -1,6 +1,7 @@
 import { setIcon } from "obsidian";
 import { projectDisplayName, sameProject, type ProjectCatalogConfig } from "../projectScope";
 import type { AgentBackend } from "../rpc/AgentClient";
+import type { ExecutionTarget } from "../syncedState";
 import type { ChatSession, TabStatus } from "./ChatSession";
 
 const STATUS_ICON: Partial<Record<TabStatus, string>> = {
@@ -38,10 +39,14 @@ export interface SwitcherHost {
 	active(): ChatSession | null;
 	activeProject(): string | null;
 	projectCatalog(): ProjectCatalogConfig;
+	canChooseTarget(): boolean;
+	defaultTarget(): ExecutionTarget;
+	hostNameForTarget(target: ExecutionTarget): string;
+	setDefaultTarget(target: ExecutionTarget): void;
 	select(tab: ChatSession): void;
 	close(tab: ChatSession): void;
 	reload(tab: ChatSession): void;
-	newTab(backend?: AgentBackend): void;
+	newTab(backend?: AgentBackend, target?: ExecutionTarget): void;
 }
 
 interface Row {
@@ -49,6 +54,7 @@ interface Row {
 	el: HTMLElement;
 	statusEl: HTMLElement;
 	backendEl: HTMLElement;
+	hostEl: HTMLElement;
 	projectEl: HTMLElement;
 	titleEl: HTMLElement;
 	noteEl: HTMLElement;
@@ -61,6 +67,7 @@ export class TabSwitcher {
 	private rows: Row[] = [];
 	private selected = 0;
 	private builtScope: string | null = null;
+	private builtTargetSig = "";
 	private onOutsidePointer = (evt: PointerEvent) => {
 		const target = evt.target as Node;
 		if (!this.el.contains(target) && !this.anchor.contains(target)) this.close();
@@ -119,15 +126,26 @@ export class TabSwitcher {
 	update(): void {
 		if (!this.isOpen) return;
 		const { visible, scope } = this.scopedTabs();
-		if (scope !== this.builtScope || visible.length !== this.rows.length || visible.some((tab, i) => this.rows[i].tab !== tab)) {
+		const targetSig = `${this.host.canChooseTarget()}|${this.host.defaultTarget()}|${this.host.hostNameForTarget("local")}|${this.host.hostNameForTarget("remote")}`;
+		if (
+			scope !== this.builtScope ||
+			targetSig !== this.builtTargetSig ||
+			visible.length !== this.rows.length ||
+			visible.some((tab, i) => this.rows[i].tab !== tab)
+		) {
 			return this.build();
 		}
 		const active = this.host.active();
 		const catalog = this.host.projectCatalog();
+		const showHost = this.host.canChooseTarget();
 		this.rows.forEach((row, i) => {
 			renderStatus(row.statusEl, row.tab.status);
 			row.backendEl.setText(row.tab.backendLabel);
 			row.backendEl.dataset.backend = row.tab.backend;
+			const displayHost = showHost || row.tab.isRemote;
+			row.hostEl.setText(row.tab.hostName);
+			row.hostEl.dataset.target = row.tab.target;
+			row.hostEl.toggle(displayHost);
 			const projLabel = projectDisplayName(row.tab.project, catalog);
 			const showProj = Boolean(projLabel) && !scope;
 			row.projectEl.setText(projLabel);
@@ -147,6 +165,7 @@ export class TabSwitcher {
 		const { visible, scope } = this.scopedTabs();
 		const catalog = this.host.projectCatalog();
 		this.builtScope = scope;
+		this.builtTargetSig = `${this.host.canChooseTarget()}|${this.host.defaultTarget()}|${this.host.hostNameForTarget("local")}|${this.host.hostNameForTarget("remote")}`;
 		const rows: Row[] = [];
 
 		const appendRow = (tab: ChatSession) => {
@@ -156,6 +175,7 @@ export class TabSwitcher {
 			const content = el.createDiv({ cls: "suggestion-content" });
 			const titleRow = content.createDiv({ cls: "pi-switcher-title-row" });
 			const backendEl = titleRow.createSpan({ cls: "pi-backend-badge" });
+			const hostEl = titleRow.createSpan({ cls: "pi-host-badge" });
 			const projectEl = titleRow.createSpan({ cls: "pi-project-badge" });
 			const titleEl = titleRow.createDiv({ cls: "suggestion-title" });
 			const noteEl = content.createDiv({ cls: "suggestion-note" });
@@ -176,7 +196,7 @@ export class TabSwitcher {
 				this.selected = idx;
 				this.update();
 			});
-			rows.push({ tab, el, statusEl, backendEl, projectEl, titleEl, noteEl, reloadBtn });
+			rows.push({ tab, el, statusEl, backendEl, hostEl, projectEl, titleEl, noteEl, reloadBtn });
 		};
 
 		if (scope) {
@@ -195,18 +215,51 @@ export class TabSwitcher {
 		this.rows = rows;
 		this.selected = Math.min(this.selected, Math.max(0, this.rows.length - 1));
 
+		const canChoose = this.host.canChooseTarget();
+		const target = this.host.defaultTarget();
+		if (canChoose) {
+			const bar = list.createDiv({ cls: "pi-switcher-host-bar" });
+			bar.createSpan({ cls: "pi-switcher-host-label", text: "Run new on:" });
+			const addTargetBtn = (t: ExecutionTarget) => {
+				const btn = bar.createEl("button", {
+					cls: "pi-sessions-pill",
+					attr: { type: "button" },
+					text: `${this.host.hostNameForTarget(t)} (${t})`,
+				});
+				btn.toggleClass("is-active", target === t);
+				btn.addEventListener("click", (evt) => {
+					evt.stopPropagation();
+					this.host.setDefaultTarget(t);
+					this.build();
+				});
+			};
+			addTargetBtn("remote");
+			addTargetBtn("local");
+		}
+
 		const scopeSuffix = scope ? ` (${projectDisplayName(scope, catalog)})` : "";
+		const hostSuffix = canChoose ? ` · ${this.host.hostNameForTarget(target)}` : "";
 		const addFooter = (cls: string, icon: string, title: string, backend: AgentBackend) => {
 			const row = list.createDiv({ cls });
 			setIcon(row.createDiv({ cls: "suggestion-icon" }), icon);
 			row.createDiv({ cls: "suggestion-content" }).createDiv({ cls: "suggestion-title", text: title });
 			row.addEventListener("click", () => {
 				this.close();
-				this.host.newTab(backend);
+				this.host.newTab(backend, target);
 			});
 		};
-		addFooter("pi-switcher-row pi-switcher-new suggestion-item mod-complex", "terminal", `New Pi tab${scopeSuffix}`, "pi");
-		addFooter("pi-switcher-row pi-switcher-new-item suggestion-item mod-complex", "sparkles", `New Agy tab${scopeSuffix}`, "acp");
+		addFooter(
+			"pi-switcher-row pi-switcher-new suggestion-item mod-complex",
+			"terminal",
+			`New Pi tab${scopeSuffix}${hostSuffix}`,
+			"pi",
+		);
+		addFooter(
+			"pi-switcher-row pi-switcher-new-item suggestion-item mod-complex",
+			"sparkles",
+			`New Agy tab${scopeSuffix}${hostSuffix}`,
+			"acp",
+		);
 		this.update();
 	}
 

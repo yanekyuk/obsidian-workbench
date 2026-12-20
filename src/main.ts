@@ -1,9 +1,17 @@
 import { FileSystemAdapter, Notice, Platform, Plugin, TFile, addIcon, type Editor } from "obsidian";
 import { existsSync, promises as fs } from "fs";
-import { homedir } from "os";
+import { homedir, hostname } from "os";
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from "path";
 import { readAdvisorConfig, writeAdvisorConfig } from "./advisor";
-import { DEFAULT_INHERITANCE, HARNESS_AGENT_DIR, USER_AGENT_DIR, prepareAgentDir, sessionDirFor } from "./agentDir";
+import {
+	DEFAULT_INHERITANCE,
+	HARNESS_AGENT_DIR,
+	USER_AGENT_DIR,
+	migratePiSessionsToVault,
+	prepareAgentDir,
+	sessionDirFor,
+	vaultSessionDirFor,
+} from "./agentDir";
 import { loadsAllSkills, readPackageEntries, sourceOf } from "./packages";
 import { MCP_ADAPTER, Requirements, type InstalledPackage } from "./requirements";
 import { BrowserControl } from "./browser";
@@ -60,6 +68,25 @@ import type { AcpSpawnOptions, AgentBackend, AgentSpawnOptions } from "./rpc/Age
 import type { PiSpawnOptions } from "./rpc/PiRpcClient";
 import { listSessions, type SessionSummary } from "./sessions";
 import { DEFAULT_SETTINGS, PiAgentSettingTab, type PiAgentSettings } from "./settings";
+import {
+	SYNCED_STATE_FILENAME,
+	acpTitlesFromSyncedState,
+	createEmptySyncedState,
+	mergeSyncedStates,
+	normalizeHostName,
+	normalizeSyncedState,
+	projectMapFromSyncedState,
+	seedSyncedStateFromLegacy,
+	serializeSyncedState,
+	setSyncedAcpTitle,
+	setSyncedProjectCatalog,
+	setSyncedSessionHost,
+	setSyncedSessionProject,
+	upsertKnownHost,
+	type ExecutionTarget,
+	type KnownHostEntry,
+	type SyncedWorkbenchState,
+} from "./syncedState";
 import { appendFriction, readGitSnapshot, runVerifyCommand, type FrictionEntry, type GitSnapshot, type VerifyResult } from "./harness";
 import type { ChatSession } from "./view/ChatSession";
 import { ChatView, VIEW_TYPE_PI } from "./view/ChatView";
@@ -120,6 +147,10 @@ export default class PiAgentPlugin extends Plugin {
 	private idleReapTimer: number | null = null;
 	private reapingIdle = false;
 	private saveQueue: Promise<void> = Promise.resolve();
+	syncedState: SyncedWorkbenchState = createEmptySyncedState();
+	private syncedStateMtime = 0;
+	private syncedStateQueue: Promise<void> = Promise.resolve();
+	private remoteStateSyncInFlight = false;
 
 	scheduleIdleReap(delayMs = 800): void {
 		if (!this.hasLocalFs) return;
@@ -202,6 +233,197 @@ export default class PiAgentPlugin extends Plugin {
 		return !this.hasLocalFs;
 	}
 
+	get deviceName(): string {
+		return normalizeHostName(this.settings.deviceName) || normalizeHostName(hostname()) || (this.hasLocalFs ? "desktop" : "mobile");
+	}
+
+	get remoteHostName(): string {
+		return (
+			normalizeHostName(this.remoteClient.hostName) ||
+			normalizeHostName(this.settings.remoteHostName) ||
+			"remote"
+		);
+	}
+
+	get canUseRemote(): boolean {
+		return !this.hasLocalFs || (this.settings.remoteEnabled && this.remoteClient.configured);
+	}
+
+	get canChooseTarget(): boolean {
+		return this.hasLocalFs && this.settings.remoteEnabled && this.remoteClient.configured;
+	}
+
+	get defaultTarget(): ExecutionTarget {
+		if (!this.hasLocalFs) return "remote";
+		return this.canChooseTarget ? this.settings.defaultExecutionTarget : "local";
+	}
+
+	useRemote(target?: ExecutionTarget): boolean {
+		if (!this.hasLocalFs) return true;
+		if (target) return target === "remote";
+		return false;
+	}
+
+	hostNameForTarget(target: ExecutionTarget): string {
+		return target === "remote" ? this.remoteHostName : this.deviceName;
+	}
+
+	knownHosts(): Array<{ name: string; entry: KnownHostEntry }> {
+		return Object.entries(this.syncedState.knownHosts)
+			.map(([name, entry]) => ({ name, entry }))
+			.sort((a, b) => b.entry.updatedAt - a.entry.updatedAt);
+	}
+
+	async setDefaultTarget(target: ExecutionTarget): Promise<void> {
+		if (!this.hasLocalFs) return;
+		if (this.settings.defaultExecutionTarget === target) return;
+		this.settings.defaultExecutionTarget = target;
+		await this.saveSettings();
+		for (const view of this.chatViews()) view.refreshProjectUi();
+	}
+
+	hostOfSession(sessionFile: string | null | undefined): string | null {
+		if (!sessionFile) return null;
+		const ref = normalizeSessionRef(sessionFile);
+		if (!ref) return null;
+		return this.syncedState.sessionHosts[ref]?.value ?? null;
+	}
+
+	async setSessionHost(sessionFile: string | null, hostName: string | null): Promise<void> {
+		if (!sessionFile) return;
+		const ref = normalizeSessionRef(sessionFile);
+		if (!ref) return;
+		const norm = normalizeHostName(hostName) || null;
+		if (this.hostOfSession(ref) === norm) return;
+		await this.updateSyncedState((cur) => setSyncedSessionHost(cur, ref, norm, Date.now(), this.deviceName));
+	}
+
+	private syncedStatePath(): string {
+		const dir = this.manifest.dir || `${this.app.vault.configDir}/plugins/${this.manifest.id}`;
+		return `${dir}/${SYNCED_STATE_FILENAME}`;
+	}
+
+	private projectSyncedStateToSettings(state: SyncedWorkbenchState): void {
+		this.syncedState = state;
+		this.settings.projectCatalog = state.projectCatalog;
+		this.settings.sessionProjects = projectMapFromSyncedState(state);
+		this.settings.acpSessionTitles = acpTitlesFromSyncedState(state);
+		this.catalogCacheRaw = null;
+		this.catalogCacheNorm = null;
+		this.invalidateProjectCaches({ projects: true });
+	}
+
+	private async readSyncedStateFromDisk(): Promise<{ state: SyncedWorkbenchState; mtime: number; exists: boolean }> {
+		const path = this.syncedStatePath();
+		const adapter = this.app.vault.adapter as { stat?: (p: string) => Promise<{ mtime: number } | null>; read?: (p: string) => Promise<string> };
+		if (typeof adapter?.stat !== "function" || typeof adapter?.read !== "function") {
+			return { state: createEmptySyncedState(), mtime: 0, exists: false };
+		}
+		try {
+			const stat = await adapter.stat(path);
+			if (!stat) return { state: createEmptySyncedState(), mtime: 0, exists: false };
+			const raw = await adapter.read(path);
+			return { state: normalizeSyncedState(JSON.parse(raw)), mtime: stat.mtime, exists: true };
+		} catch {
+			return { state: createEmptySyncedState(), mtime: 0, exists: false };
+		}
+	}
+
+	private async writeSyncedStateToDisk(state: SyncedWorkbenchState): Promise<void> {
+		const path = this.syncedStatePath();
+		const adapter = this.app.vault.adapter as { write?: (p: string, data: string) => Promise<void>; stat?: (p: string) => Promise<{ mtime: number } | null> };
+		if (typeof adapter?.write !== "function") return;
+		try {
+			await adapter.write(path, serializeSyncedState(state));
+			const stat = typeof adapter.stat === "function" ? await adapter.stat(path).catch(() => null) : null;
+			if (stat) this.syncedStateMtime = stat.mtime;
+		} catch (err) {
+			console.warn("[pi-workbench] couldn't write shared-state.json", err);
+		}
+	}
+
+	private async updateSyncedState(
+		mutator?: (current: SyncedWorkbenchState) => SyncedWorkbenchState,
+		opts?: { pushRemote?: boolean; refreshUi?: boolean },
+	): Promise<SyncedWorkbenchState> {
+		const run = async (): Promise<SyncedWorkbenchState> => {
+			const disk = await this.readSyncedStateFromDisk();
+			let next = disk.exists ? mergeSyncedStates(this.syncedState, disk.state) : this.syncedState;
+			const beforeJson = serializeSyncedState(next);
+			if (mutator) next = mutator(next);
+			const afterJson = serializeSyncedState(next);
+			const diskJson = disk.exists ? serializeSyncedState(disk.state) : "";
+			this.projectSyncedStateToSettings(next);
+			if (!disk.exists || afterJson !== diskJson) {
+				await this.writeSyncedStateToDisk(next);
+			} else if (disk.mtime) {
+				this.syncedStateMtime = disk.mtime;
+			}
+			if (afterJson !== beforeJson || !disk.exists) {
+				await this.saveSettings();
+			}
+			if (opts?.refreshUi) {
+				for (const view of this.chatViews()) view.refreshProjectUi();
+			}
+			return next;
+		};
+		const task = this.syncedStateQueue.then(run, run);
+		this.syncedStateQueue = task.then(
+			() => undefined,
+			() => undefined,
+		);
+		const result = await task;
+		if (opts?.pushRemote !== false && this.canUseRemote) {
+			void this.syncStateWithRemote();
+		}
+		return result;
+	}
+
+	async refreshSyncedStateFromDisk(refreshUi = true): Promise<boolean> {
+		const path = this.syncedStatePath();
+		const adapter = this.app.vault.adapter as { stat?: (p: string) => Promise<{ mtime: number } | null> };
+		if (typeof adapter?.stat !== "function") return false;
+		try {
+			const stat = await adapter.stat(path);
+			if (!stat || stat.mtime === this.syncedStateMtime) return false;
+			const before = serializeSyncedState(this.syncedState);
+			const next = await this.updateSyncedState(undefined, { pushRemote: false, refreshUi: false });
+			const changed = serializeSyncedState(next) !== before;
+			if (changed && refreshUi) {
+				for (const view of this.chatViews()) view.refreshProjectUi();
+			}
+			return changed;
+		} catch {
+			return false;
+		}
+	}
+
+	async syncStateWithRemote(): Promise<void> {
+		if (!this.canUseRemote || this.remoteStateSyncInFlight) return;
+		this.remoteStateSyncInFlight = true;
+		try {
+			const mergedFromRemote = await this.remoteClient.mergeSyncedState(this.syncedState);
+			if (this.remoteClient.hostName && this.remoteClient.hostName !== this.settings.remoteHostName) {
+				this.settings.remoteHostName = this.remoteClient.hostName;
+				void this.saveSettings();
+			}
+			if (mergedFromRemote) {
+				const before = serializeSyncedState(this.syncedState);
+				const next = await this.updateSyncedState(
+					(cur) => mergeSyncedStates(cur, mergedFromRemote),
+					{ pushRemote: false, refreshUi: false },
+				);
+				if (serializeSyncedState(next) !== before) {
+					for (const view of this.chatViews()) view.refreshProjectUi();
+				}
+			}
+		} catch {
+			// Remote host may be offline; Syncthing shared-state.json still works locally.
+		} finally {
+			this.remoteStateSyncInFlight = false;
+		}
+	}
+
 	get vaultPath(): string {
 		const adapter = this.app.vault.adapter;
 		if (adapter instanceof FileSystemAdapter) return adapter.getBasePath();
@@ -239,14 +461,17 @@ export default class PiAgentPlugin extends Plugin {
 			return;
 		}
 		if (norm && !alreadyLoaded) {
-			this.settings.projectCatalog = normalizeProjectCatalog({
+			const nextCatalog = normalizeProjectCatalog({
 				...catalog,
 				loaded: [...catalog.loaded, norm],
 				hidden: catalog.hidden.filter((k) => !sameProject(k, norm, catalog)),
 			});
+			this.settings.activeProject = norm;
+			await this.updateSyncedState((cur) => setSyncedProjectCatalog(cur, nextCatalog, Date.now()));
+		} else {
+			this.settings.activeProject = norm;
+			await this.saveSettings();
 		}
-		this.settings.activeProject = norm;
-		await this.saveSettings();
 		for (const view of this.chatViews()) view.onProjectScopeChanged();
 	}
 
@@ -259,14 +484,14 @@ export default class PiAgentPlugin extends Plugin {
 			if (!ok) return;
 		}
 		const remainingLoaded = catalog.loaded.filter((k) => !sameProject(k, norm, catalog));
-		this.settings.projectCatalog = normalizeProjectCatalog({
+		const nextCatalog = normalizeProjectCatalog({
 			...catalog,
 			loaded: remainingLoaded,
 		});
 		if (this.activeProject && sameProject(this.activeProject, norm, catalog)) {
 			this.settings.activeProject = remainingLoaded[0] ?? null;
 		}
-		await this.saveSettings();
+		await this.updateSyncedState((cur) => setSyncedProjectCatalog(cur, nextCatalog, Date.now()));
 		for (const view of this.chatViews()) view.onProjectScopeChanged();
 		new Notice(`Unloaded ${projectDisplayName(norm, this.projectCatalog)}.`);
 	}
@@ -318,7 +543,7 @@ export default class PiAgentPlugin extends Plugin {
 			}
 		}
 
-		this.settings.projectCatalog = normalizeProjectCatalog({
+		const nextCatalog = normalizeProjectCatalog({
 			...catalog,
 			loaded: [...catalog.loaded, projectKey],
 			custom,
@@ -326,7 +551,7 @@ export default class PiAgentPlugin extends Plugin {
 			hidden: catalog.hidden.filter((k) => !sameProject(k, projectKey, catalog)),
 		});
 		this.settings.activeProject = projectKey;
-		await this.saveSettings();
+		await this.updateSyncedState((cur) => setSyncedProjectCatalog(cur, nextCatalog, Date.now()));
 		for (const view of this.chatViews()) view.onProjectScopeChanged();
 		new Notice(`Created and loaded project "${projectDisplayName(projectKey, this.projectCatalog)}".`);
 	}
@@ -353,12 +578,12 @@ export default class PiAgentPlugin extends Plugin {
 
 		if (action.kind === "reset") {
 			const active = this.activeProject;
-			this.settings.projectCatalog = normalizeProjectCatalog({
+			const nextCatalog = normalizeProjectCatalog({
 				...DEFAULT_PROJECT_CATALOG,
 				loaded: active ? [active] : [],
 				custom: catalog.custom,
 			});
-			await this.saveSettings();
+			await this.updateSyncedState((cur) => setSyncedProjectCatalog(cur, nextCatalog, Date.now()));
 			for (const view of this.chatViews()) view.onProjectScopeChanged();
 			new Notice("Reset project groups, labels, merges, and hidden list.");
 			return;
@@ -393,9 +618,8 @@ export default class PiAgentPlugin extends Plugin {
 				hidden: next.hidden.filter((k) => !sameProject(k, nextActive, next)),
 			});
 		}
-		this.settings.projectCatalog = next;
 		this.settings.activeProject = nextActive;
-		await this.saveSettings();
+		await this.updateSyncedState((cur) => setSyncedProjectCatalog(cur, next, Date.now()));
 		for (const view of this.chatViews()) view.onProjectScopeChanged();
 		return {
 			activeProject: this.activeProject,
@@ -421,24 +645,25 @@ export default class PiAgentPlugin extends Plugin {
 		const ref = normalizeSessionRef(sessionFile);
 		if (!ref) return;
 		const norm = canonicalProjectKey(project, this.projectCatalog);
-		if (norm) this.settings.sessionProjects[ref] = norm;
-		else delete this.settings.sessionProjects[ref];
-		this.invalidateProjectCaches({ projects: true });
-		await this.saveSettings();
+		await this.updateSyncedState((cur) => setSyncedSessionProject(cur, ref, norm, Date.now(), this.deviceName));
 		for (const view of this.chatViews()) view.onProjectScopeChanged();
 	}
 
 	async inheritSessionMetadata(
 		fromSessionFile: string | null,
 		toSessionFile: string | null,
-		opts?: { project?: string | null; acpTitle?: string | null; backend?: AgentBackend },
+		opts?: { project?: string | null; acpTitle?: string | null; backend?: AgentBackend; host?: string | null },
 	): Promise<void> {
 		if (!toSessionFile || fromSessionFile === toSessionFile) return;
 		const toRef = normalizeSessionRef(toSessionFile);
 		if (!toRef) return;
 
 		let settingsDirty = false;
+		let syncedDirty = false;
 		let projectChanged = false;
+		let nextProject: string | null | undefined;
+		let nextAcpTitle: string | undefined;
+		let nextHost: string | null | undefined;
 
 		const sourceProject = opts?.project ?? (fromSessionFile ? this.projectOfSession(fromSessionFile) : null);
 		const inherited = inheritSessionProjectEntry(this.settings.sessionProjects, fromSessionFile, toSessionFile, {
@@ -446,7 +671,8 @@ export default class PiAgentPlugin extends Plugin {
 			catalog: this.projectCatalog,
 		});
 		if (inherited.changed) {
-			settingsDirty = true;
+			nextProject = inherited.project;
+			syncedDirty = true;
 			projectChanged = true;
 		}
 
@@ -454,9 +680,15 @@ export default class PiAgentPlugin extends Plugin {
 			const toId = toSessionFile.slice(4);
 			const sourceTitle = (opts?.acpTitle ?? (fromSessionFile ? this.acpSessionTitle(fromSessionFile) : undefined) ?? "").trim();
 			if (toId && sourceTitle && !this.settings.acpSessionTitles[toId]) {
-				this.settings.acpSessionTitles[toId] = sourceTitle;
-				settingsDirty = true;
+				nextAcpTitle = sourceTitle;
+				syncedDirty = true;
 			}
+		}
+
+		const sourceHost = opts?.host ?? (fromSessionFile ? this.hostOfSession(fromSessionFile) : null);
+		if (sourceHost && !this.hostOfSession(toSessionFile)) {
+			nextHost = sourceHost;
+			syncedDirty = true;
 		}
 
 		if (fromSessionFile) {
@@ -469,12 +701,20 @@ export default class PiAgentPlugin extends Plugin {
 			}
 		}
 
-		if (settingsDirty) {
-			if (projectChanged) this.invalidateProjectCaches({ projects: true });
-			await this.saveSettings();
+		if (syncedDirty) {
+			const now = Date.now();
+			await this.updateSyncedState((cur) => {
+				let next = cur;
+				if (nextProject !== undefined) next = setSyncedSessionProject(next, toRef, nextProject, now, this.deviceName);
+				if (nextAcpTitle) next = setSyncedAcpTitle(next, toSessionFile, nextAcpTitle, now, this.deviceName);
+				if (nextHost) next = setSyncedSessionHost(next, toRef, nextHost, now, this.deviceName);
+				return next;
+			});
 			if (projectChanged) {
 				for (const view of this.chatViews()) view.refreshProjectUi();
 			}
+		} else if (settingsDirty) {
+			await this.saveSettings();
 		}
 
 		if (fromSessionFile) {
@@ -498,12 +738,16 @@ export default class PiAgentPlugin extends Plugin {
 		);
 		if (!res.changed) return;
 		this.settings.activeProject = res.activeProject;
-		this.settings.sessionProjects = res.sessionProjects;
-		this.settings.projectCatalog = res.projectCatalog;
-		this.catalogCacheRaw = null;
-		this.catalogCacheNorm = null;
-		this.invalidateProjectCaches({ projects: true });
-		await this.saveSettings();
+		const now = Date.now();
+		await this.updateSyncedState((cur) => {
+			let next = setSyncedProjectCatalog(cur, res.projectCatalog, now);
+			for (const [ref, proj] of Object.entries(res.sessionProjects)) {
+				if (cur.sessionProjects[ref]?.value !== proj) {
+					next = setSyncedSessionProject(next, ref, proj, now, this.deviceName);
+				}
+			}
+			return next;
+		});
 		for (const view of this.chatViews()) view.refreshProjectUi();
 	}
 
@@ -574,14 +818,37 @@ export default class PiAgentPlugin extends Plugin {
 					: {},
 			projectCatalog: normalizeProjectCatalog(currentSettings.projectCatalog),
 		};
+
+		// Load vault-synced state (projects, session→project mappings, Agy titles, session hosts)
+		// and seed any legacy data.json entries on first run.
+		const disk = await this.readSyncedStateFromDisk();
+		const seeded = seedSyncedStateFromLegacy(
+			disk.state,
+			{
+				projectCatalog: this.settings.projectCatalog,
+				sessionProjects: this.settings.sessionProjects,
+				acpSessionTitles: this.settings.acpSessionTitles,
+			},
+			Date.now(),
+			this.deviceName,
+		);
+		this.projectSyncedStateToSettings(seeded.state);
+		if (disk.mtime) this.syncedStateMtime = disk.mtime;
+		if (seeded.changed || !disk.exists) {
+			await this.writeSyncedStateToDisk(seeded.state);
+		}
 		if (this.settings.activeProject) {
 			const normActive = canonicalProjectKey(this.settings.activeProject, this.settings.projectCatalog);
 			if (normActive && !this.settings.projectCatalog.loaded.some((k) => sameProject(k, normActive, this.settings.projectCatalog))) {
-				this.settings.projectCatalog = normalizeProjectCatalog({
+				const nextCatalog = normalizeProjectCatalog({
 					...this.settings.projectCatalog,
 					loaded: [...this.settings.projectCatalog.loaded, normActive],
 				});
+				await this.updateSyncedState((cur) => setSyncedProjectCatalog(cur, nextCatalog, Date.now()), { pushRemote: false });
 			}
+		}
+		if (this.settings.remoteHostName) {
+			this.remoteClient.setCachedHostName(this.settings.remoteHostName);
 		}
 		addIcon("pi", PI_ICON);
 		if (this.hasLocalFs) {
@@ -590,12 +857,30 @@ export default class PiAgentPlugin extends Plugin {
 			if (this.manifest.dir) await extractBundledFiles(join(this.vaultPath, this.manifest.dir)).catch((err) => console.warn("[pi-workbench] couldn't write the bundled launcher", err));
 			this.cachedAdvisorModel = readAdvisorConfig().modelKey;
 			await this.syncRemoteServer();
+			if (this.canUseRemote) {
+				void this.syncStateWithRemote();
+			}
 		} else if (this.remoteClient.configured) {
-			void this.refreshAdvisorModel();
+			void this.refreshAdvisorModel("remote");
+			void this.syncStateWithRemote();
 		}
 
 		this.addChild(this.vaultSearch);
 		this.registerProjectCacheEvents();
+		// Watch for external Syncthing updates to shared-state.json.
+		if (typeof this.registerInterval === "function") {
+			this.registerInterval(window.setInterval(() => void this.refreshSyncedStateFromDisk(true), 15_000));
+		}
+		if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+			const onFocus = () => {
+				void this.refreshSyncedStateFromDisk(true);
+				if (this.canUseRemote) void this.syncStateWithRemote();
+			};
+			window.addEventListener("focus", onFocus);
+			if (typeof this.register === "function") {
+				this.register(() => window.removeEventListener("focus", onFocus));
+			}
+		}
 		if (this.hasLocalFs) {
 			this.registerInterval(window.setInterval(() => void this.reapIdleBackgroundTabs(), 60_000));
 		}
@@ -625,6 +910,29 @@ export default class PiAgentPlugin extends Plugin {
 		this.addCommand({ id: "new-tab", name: "New tab", callback: async () => (await this.activateView())?.newTab() });
 		this.addCommand({ id: "new-pi-tab", name: "New Pi tab", callback: async () => (await this.activateView())?.newTab("pi") });
 		this.addCommand({ id: "new-agy-tab", name: "New Agy tab", callback: async () => (await this.activateView())?.newTab("acp") });
+		this.addCommand({
+			id: "toggle-execution-host",
+			name: "Switch default execution host (Local / Remote)",
+			checkCallback: (checking) => {
+				if (!this.canChooseTarget) return false;
+				if (!checking) {
+					const next: ExecutionTarget = this.defaultTarget === "remote" ? "local" : "remote";
+					void this.setDefaultTarget(next).then(() => {
+						new Notice(`New sessions will run on ${this.hostNameForTarget(next)} (${next}).`);
+					});
+				}
+				return true;
+			},
+		});
+		this.addCommand({
+			id: "sync-workbench-state",
+			name: "Sync projects and session metadata now",
+			callback: async () => {
+				await this.refreshSyncedStateFromDisk(true);
+				if (this.canUseRemote) await this.syncStateWithRemote();
+				new Notice("Synced workbench projects and session metadata.");
+			},
+		});
 		this.addCommand({
 			id: "open-for-note",
 			name: "Open chat for this note",
@@ -784,7 +1092,8 @@ export default class PiAgentPlugin extends Plugin {
 			this.remoteServer = new PiRemoteServer({
 				vaultName: () => this.app.vault.getName(),
 				vaultPath: () => this.vaultPath,
-				enabledModelPatterns: (extraArgs) => this.readEnabledModelPatterns(extraArgs),
+				hostName: () => this.deviceName,
+				enabledModelPatterns: (extraArgs) => this.readEnabledModelPatterns(extraArgs, "local"),
 				sessionDirectories: () => this.sessionDirectories(),
 				listAcpSessions: () => this.listAcpSessions(),
 				lastSessionFile: () => this.settings.lastSessionFile,
@@ -796,6 +1105,16 @@ export default class PiAgentPlugin extends Plugin {
 				installedPackages: () => this.requirements.installed(),
 				trashSession: (path) => shell.trashItem(path),
 				swapVersion: (snap) => swapVersion(this.app, this.vaultPath, snap),
+				getSyncedState: async () => {
+					await this.refreshSyncedStateFromDisk(false);
+					return this.syncedState;
+				},
+				mergeSyncedState: async (incoming) => {
+					return await this.updateSyncedState(
+						(cur) => mergeSyncedStates(cur, incoming),
+						{ pushRemote: false, refreshUi: true },
+					);
+				},
 				onSessionsChanged: () => this.chatViews().forEach((v) => v.refreshSessions()),
 			});
 		}
@@ -805,14 +1124,19 @@ export default class PiAgentPlugin extends Plugin {
 				bindHost: this.settings.serverBindHost || "0.0.0.0",
 				token: this.settings.serverToken,
 			});
+			// Advertise this host's non-secret name + URL in shared-state.json so clients can recognize it.
+			void this.updateSyncedState(
+				(cur) => upsertKnownHost(cur, this.deviceName, discovered[0], Date.now()),
+				{ pushRemote: false, refreshUi: false },
+			);
 		} catch (err) {
-			new Notice(`Couldn't start the Agent Workbench mobile server: ${(err as Error).message}`);
+			new Notice(`Couldn't start the Agent Workbench server: ${(err as Error).message}`);
 		}
 	}
 
-	async refreshAdvisorModel(): Promise<string | undefined> {
+	async refreshAdvisorModel(target?: ExecutionTarget): Promise<string | undefined> {
 		try {
-			const cfg = this.isRemote ? await this.remoteClient.readAdvisorConfig() : readAdvisorConfig();
+			const cfg = this.useRemote(target) ? await this.remoteClient.readAdvisorConfig() : readAdvisorConfig();
 			this.cachedAdvisorModel = cfg.modelKey;
 		} catch {
 			// Ignore when disconnected
@@ -820,8 +1144,8 @@ export default class PiAgentPlugin extends Plugin {
 		return this.cachedAdvisorModel;
 	}
 
-	async setAdvisorModel(modelKey: string | null, effort: string | null): Promise<void> {
-		if (this.isRemote) await this.remoteClient.writeAdvisorConfig(modelKey, effort);
+	async setAdvisorModel(modelKey: string | null, effort: string | null, target?: ExecutionTarget): Promise<void> {
+		if (this.useRemote(target)) await this.remoteClient.writeAdvisorConfig(modelKey, effort);
 		else writeAdvisorConfig(modelKey, effort);
 		this.cachedAdvisorModel = modelKey ?? undefined;
 	}
@@ -830,8 +1154,8 @@ export default class PiAgentPlugin extends Plugin {
 	// separation is: which models are in scope is a choice made once in the terminal, and a copy in
 	// ~/.pi/harness would drift from it. A trusted vault's own settings still override it, and
 	// `--models` in Extra arguments beats both, as each does in pi.
-	async readEnabledModelPatterns(extraArgs = this.settings.extraArgs): Promise<string[]> {
-		if (this.isRemote) return this.remoteClient.readEnabledModels(extraArgs).catch(() => []);
+	async readEnabledModelPatterns(extraArgs = this.settings.extraArgs, target?: ExecutionTarget): Promise<string[]> {
+		if (this.useRemote(target)) return this.remoteClient.readEnabledModels(extraArgs).catch(() => []);
 		const fromFlag = modelsFlagPatterns(extraArgs);
 		if (fromFlag) return fromFlag;
 		const layers = [join(USER_AGENT_DIR, "settings.json")];
@@ -839,27 +1163,187 @@ export default class PiAgentPlugin extends Plugin {
 		return readEnabledModels(...layers);
 	}
 
-	async installedPackages(): Promise<InstalledPackage[]> {
-		if (this.isRemote) return this.remoteClient.installedPackages();
+	async installedPackages(target?: ExecutionTarget): Promise<InstalledPackage[]> {
+		if (this.useRemote(target)) return this.remoteClient.installedPackages();
 		return this.requirements.installed();
 	}
 
-	async unusableMcp(): Promise<{ name: string; url: string; reason: string }[]> {
-		if (this.isRemote) return this.remoteClient.unusableMcpServers().catch(() => []);
+	async unusableMcp(target?: ExecutionTarget): Promise<{ name: string; url: string; reason: string }[]> {
+		if (this.useRemote(target)) return this.remoteClient.unusableMcpServers().catch(() => []);
 		return unusableMcpServers(this.vaultPath);
 	}
 
-	async loadSessionList(): Promise<{ sessions: SessionSummary[]; openElsewhere: Set<string> }> {
-		if (this.isRemote) {
+	async loadSessionList(): Promise<{
+		sessions: SessionSummary[];
+		openElsewhere: Set<string>;
+		remoteOffline?: boolean;
+		remoteHostName?: string;
+	}> {
+		await this.refreshSyncedStateFromDisk(false);
+
+		const addHeld = (set: Set<string>, files: string[]) => {
+			for (const f of files) {
+				set.add(f);
+				const ref = normalizeSessionRef(f);
+				if (ref) set.add(ref);
+			}
+		};
+
+		if (!this.hasLocalFs) {
+			void this.syncStateWithRemote();
 			const res = await this.remoteClient.listSessions();
-			return { sessions: res.sessions, openElsewhere: new Set(res.heldSessionFiles) };
+			const remoteName = normalizeHostName(res.hostName) || this.remoteHostName;
+			if (res.hostName && res.hostName !== this.settings.remoteHostName) {
+				this.settings.remoteHostName = res.hostName;
+				void this.saveSettings();
+			}
+			const openElsewhere = new Set<string>();
+			addHeld(openElsewhere, res.heldSessionFiles);
+			const sessions = res.sessions.map((s) => ({
+				...s,
+				host: this.hostOfSession(s.path) ?? remoteName,
+				availableOn: ["remote"] as ("local" | "remote")[],
+				remotePath: s.path,
+			}));
+			return { sessions, openElsewhere, remoteHostName: remoteName };
 		}
-		const [piSessions, acpSessions] = await Promise.all([
-			listSessions(this.sessionDirectories()),
-			this.listAcpSessions(),
-		]);
-		const sessions = [...piSessions, ...acpSessions].sort((a, b) => b.mtime - a.mtime);
-		return { sessions, openElsewhere: new Set() };
+
+		const localPromise = Promise.all([listSessions(this.sessionDirectories()), this.listAcpSessions()]).then(
+			([piSessions, acpSessions]) => [...piSessions, ...acpSessions],
+		);
+
+		if (!this.canUseRemote) {
+			const local = await localPromise;
+			const sessions = local
+				.map((s) => ({
+					...s,
+					host: this.hostOfSession(s.path) ?? this.deviceName,
+					availableOn: ["local"] as ("local" | "remote")[],
+					localPath: s.path,
+				}))
+				.sort((a, b) => b.mtime - a.mtime);
+			const openElsewhere = new Set<string>();
+			addHeld(openElsewhere, this.remoteServer?.heldSessionFiles() ?? []);
+			return { sessions, openElsewhere };
+		}
+
+		// Desktop client with both local execution and a configured remote host:
+		// merge local + remote sessions by normalized session ref (basename for Pi, acp:<id> for Agy).
+		void this.syncStateWithRemote();
+		const [localRes, remoteRes] = await Promise.allSettled([localPromise, this.remoteClient.listSessions()]);
+		const localSessions = localRes.status === "fulfilled" ? localRes.value : [];
+		const remoteData = remoteRes.status === "fulfilled" ? remoteRes.value : null;
+		const remoteOffline = remoteRes.status === "rejected";
+		const remoteName = normalizeHostName(remoteData?.hostName) || this.remoteHostName;
+		if (remoteData?.hostName && remoteData.hostName !== this.settings.remoteHostName) {
+			this.settings.remoteHostName = remoteData.hostName;
+			void this.saveSettings();
+		}
+
+		const openElsewhere = new Set<string>();
+		if (remoteData) addHeld(openElsewhere, remoteData.heldSessionFiles);
+
+		const merged = new Map<string, SessionSummary>();
+		for (const s of localSessions) {
+			const ref = normalizeSessionRef(s.path);
+			if (!ref) continue;
+			merged.set(ref, {
+				...s,
+				host: this.hostOfSession(s.path) ?? this.deviceName,
+				availableOn: ["local"],
+				localPath: s.path,
+			});
+		}
+
+		for (const s of remoteData?.sessions ?? []) {
+			const ref = normalizeSessionRef(s.path);
+			if (!ref) continue;
+			const existing = merged.get(ref);
+			const savedHost = this.hostOfSession(s.path);
+			if (!existing) {
+				merged.set(ref, {
+					...s,
+					host: savedHost ?? remoteName,
+					availableOn: ["remote"],
+					remotePath: s.path,
+				});
+			} else {
+				const preferRemote = s.mtime > existing.mtime;
+				const title = existing.named ? existing.title : s.named ? s.title : preferRemote ? s.title : existing.title;
+				merged.set(ref, {
+					path: preferRemote ? s.path : existing.path,
+					title,
+					named: existing.named || s.named,
+					mtime: Math.max(existing.mtime, s.mtime),
+					host: savedHost ?? (preferRemote ? remoteName : existing.host ?? this.deviceName),
+					availableOn: ["local", "remote"],
+					localPath: existing.localPath ?? existing.path,
+					remotePath: s.path,
+				});
+			}
+		}
+
+		const sessions = [...merged.values()].sort((a, b) => b.mtime - a.mtime);
+		return { sessions, openElsewhere, remoteOffline, remoteHostName: remoteName };
+	}
+
+	resolveTargetForSession(
+		session: SessionSummary | string,
+		preferred?: ExecutionTarget,
+	): { target: ExecutionTarget; path: string } {
+		if (typeof session === "string") {
+			if (!this.hasLocalFs) return { target: "remote", path: session };
+			if (!this.canChooseTarget) return { target: "local", path: session };
+			if (preferred) return { target: preferred, path: session };
+			const savedHost = this.hostOfSession(session);
+			if (session.startsWith("acp:")) {
+				if (savedHost && savedHost === this.remoteHostName && savedHost !== this.deviceName) {
+					return { target: "remote", path: session };
+				}
+				return { target: this.defaultTarget, path: session };
+			}
+			const localResolved = existsSync(session) ? session : resolveLinked(normalizeSessionRef(session), this.sessionDirectories());
+			if (savedHost && savedHost === this.remoteHostName && savedHost !== this.deviceName) {
+				return { target: "remote", path: session };
+			}
+			if (localResolved) return { target: "local", path: localResolved };
+			return { target: "remote", path: session };
+		}
+
+		const hasLocal = Boolean(session.localPath || session.availableOn?.includes("local"));
+		const hasRemote = Boolean(session.remotePath || session.availableOn?.includes("remote"));
+
+		if (!this.hasLocalFs) {
+			return { target: "remote", path: session.remotePath ?? session.path };
+		}
+		if (!this.canChooseTarget) {
+			return { target: "local", path: session.localPath ?? session.path };
+		}
+		if (preferred === "local" && hasLocal) {
+			return { target: "local", path: session.localPath ?? session.path };
+		}
+		if (preferred === "remote" && hasRemote) {
+			return { target: "remote", path: session.remotePath ?? session.path };
+		}
+		if (hasRemote && !hasLocal) {
+			return { target: "remote", path: session.remotePath ?? session.path };
+		}
+		if (hasLocal && !hasRemote) {
+			return { target: "local", path: session.localPath ?? session.path };
+		}
+
+		// Available on both local and remote (synced Pi session): prefer saved host if known, else defaultTarget.
+		const savedHost = session.host ?? this.hostOfSession(session.path);
+		if (savedHost && savedHost === this.remoteHostName && savedHost !== this.deviceName) {
+			return { target: "remote", path: session.remotePath ?? session.path };
+		}
+		if (savedHost && savedHost === this.deviceName) {
+			return { target: "local", path: session.localPath ?? session.path };
+		}
+		if (this.defaultTarget === "remote") {
+			return { target: "remote", path: session.remotePath ?? session.path };
+		}
+		return { target: "local", path: session.localPath ?? session.path };
 	}
 
 	acpSessionTitle(sessionFileOrId: string): string | undefined {
@@ -871,14 +1355,14 @@ export default class PiAgentPlugin extends Plugin {
 		const id = sessionFileOrId.startsWith("acp:") ? sessionFileOrId.slice(4) : sessionFileOrId;
 		if (!id) return;
 		const trimmed = title.trim();
-		if (trimmed) this.settings.acpSessionTitles[id] = trimmed;
-		else delete this.settings.acpSessionTitles[id];
-		await this.saveSettings();
+		await this.updateSyncedState((cur) => setSyncedAcpTitle(cur, id, trimmed || null, Date.now(), this.deviceName));
 	}
 
 	async listAcpSessions(): Promise<SessionSummary[]> {
 		try {
-			const running = this.chatViews().flatMap((v) => v.allTabs()).find((t) => t.acpClient)?.acpClient;
+			const running = this.chatViews()
+				.flatMap((v) => v.allTabs())
+				.find((t) => !t.isRemote && t.acpClient)?.acpClient;
 			const raw = running
 				? await running.listSessions(this.vaultPath)
 				: await AcpClient.listSessionsOnce({
@@ -898,34 +1382,45 @@ export default class PiAgentPlugin extends Plugin {
 		}
 	}
 
-	canRestoreTab(sessionFile: string, except?: ChatSession): boolean {
+	canRestoreTab(sessionFile: string, except?: ChatSession, target?: ExecutionTarget): boolean {
 		if (!sessionFile || this.isSessionHeld(sessionFile, except)) return false;
 		if (sessionFile.startsWith("acp:")) return true;
-		return this.isRemote ? true : existsSync(sessionFile);
+		if (this.useRemote(target)) return true;
+		return existsSync(sessionFile) || Boolean(resolveLinked(normalizeSessionRef(sessionFile), this.sessionDirectories()));
 	}
 
-	async sessionExists(path: string): Promise<boolean> {
+	async sessionExists(path: string, target?: ExecutionTarget): Promise<boolean> {
 		if (!path) return false;
 		if (path.startsWith("acp:")) return true;
-		return this.isRemote ? this.remoteClient.sessionExists(path) : existsSync(path);
+		if (this.useRemote(target)) return this.remoteClient.sessionExists(path);
+		return existsSync(path) || Boolean(resolveLinked(normalizeSessionRef(path), this.sessionDirectories()));
 	}
 
-	async resolveLinkedSession(value: string): Promise<string | null> {
+	async resolveLinkedSession(value: string, target?: ExecutionTarget): Promise<string | null> {
 		if (!value) return null;
-		return this.isRemote ? this.remoteClient.resolveLinked(value) : resolveLinked(value, this.sessionDirectories());
+		if (this.useRemote(target)) return this.remoteClient.resolveLinked(value);
+		const local = resolveLinked(value, this.sessionDirectories());
+		if (local) return local;
+		if (!target && this.canUseRemote) {
+			return this.remoteClient.resolveLinked(value).catch(() => null);
+		}
+		return null;
 	}
 
-	async trashSessionFile(path: string): Promise<void> {
+	async trashSessionFile(path: string, target?: ExecutionTarget): Promise<void> {
 		if (path.startsWith("acp:")) throw new Error("Agy sessions cannot be moved to trash.");
-		if (this.isRemote) await this.remoteClient.trashSession(path);
-		else await shell.trashItem(path);
+		if (this.useRemote(target)) await this.remoteClient.trashSession(path);
+		else {
+			const resolved = existsSync(path) ? path : resolveLinked(normalizeSessionRef(path), this.sessionDirectories()) ?? path;
+			await shell.trashItem(resolved);
+		}
 	}
 
-	remoteBtwUrl(): string | null {
-		return this.isRemote ? this.remoteClient.wsUrl("/btw") : null;
+	remoteBtwUrl(target?: ExecutionTarget): string | null {
+		return this.useRemote(target) ? this.remoteClient.wsUrl("/btw") : null;
 	}
 
-	async readImageBytes(rawPath: string): Promise<Uint8Array> {
+	async readImageBytes(rawPath: string, target?: ExecutionTarget): Promise<Uint8Array> {
 		const abs = resolve(this.vaultPath, rawPath.replace(/^~(?=$|\/)/, homedir() || "/"));
 		const rel = abs.startsWith(`${this.vaultPath}/`) ? abs.slice(this.vaultPath.length + 1) : rawPath;
 		const vaultFile = this.app.vault.getAbstractFileByPath(rel);
@@ -934,19 +1429,19 @@ export default class PiAgentPlugin extends Plugin {
 			if (buf.byteLength > MAX_IMAGE_BYTES) throw new Error("the file is too large to preview");
 			return new Uint8Array(buf);
 		}
-		if (this.isRemote) return this.remoteClient.readImage(rawPath);
+		if (this.useRemote(target)) return this.remoteClient.readImage(rawPath);
 		if ((await fs.stat(abs)).size > MAX_IMAGE_BYTES) throw new Error("the file is too large to preview");
 		return await fs.readFile(abs);
 	}
 
-	async openExternalFile(file: string): Promise<string | null> {
-		if (this.isRemote) return "External files on the server cannot be opened on this device.";
+	async openExternalFile(file: string, target?: ExecutionTarget): Promise<string | null> {
+		if (this.useRemote(target)) return "External files on the server cannot be opened on this device.";
 		if (!existsSync(file)) return "it is no longer there";
 		return (await shell.openPath(file)) || null;
 	}
 
-	snapshotBeforeEdit(absPath: string): Promise<FileSnapshot | undefined> {
-		if (this.isRemote) return this.remoteClient.snapshotBefore(absPath).catch(() => undefined);
+	snapshotBeforeEdit(absPath: string, target?: ExecutionTarget): Promise<FileSnapshot | undefined> {
+		if (this.useRemote(target)) return this.remoteClient.snapshotBefore(absPath).catch(() => undefined);
 		return Promise.resolve(snapshotBefore(absPath));
 	}
 
@@ -955,18 +1450,19 @@ export default class PiAgentPlugin extends Plugin {
 		toolName: string,
 		args: Record<string, unknown>,
 		details?: Record<string, unknown> | null,
+		target?: ExecutionTarget,
 	): Promise<FileSnapshot | undefined> {
-		if (this.isRemote) return this.remoteClient.snapshotAfter(snapshot, toolName, args, details).catch(() => undefined);
+		if (this.useRemote(target)) return this.remoteClient.snapshotAfter(snapshot, toolName, args, details).catch(() => undefined);
 		return Promise.resolve(snapshotAfter(snapshot, toolName, args, details));
 	}
 
-	isSnapshotUnchanged(snapshot: FileSnapshot): Promise<boolean> {
-		if (this.isRemote) return this.remoteClient.unchangedSince(snapshot).catch(() => false);
+	isSnapshotUnchanged(snapshot: FileSnapshot, target?: ExecutionTarget): Promise<boolean> {
+		if (this.useRemote(target)) return this.remoteClient.unchangedSince(snapshot).catch(() => false);
 		return Promise.resolve(unchangedSince(snapshot));
 	}
 
-	async swapSnapshotVersion(snapshot: FileSnapshot): Promise<FileSnapshot> {
-		if (this.isRemote) return this.remoteClient.swapVersion(snapshot);
+	async swapSnapshotVersion(snapshot: FileSnapshot, target?: ExecutionTarget): Promise<FileSnapshot> {
+		if (this.useRemote(target)) return this.remoteClient.swapVersion(snapshot);
 		return swapVersion(this.app, this.vaultPath, snapshot);
 	}
 
@@ -1211,20 +1707,38 @@ export default class PiAgentPlugin extends Plugin {
 	}
 
 	// Where the panel's pi keeps this vault's sessions.
+	vaultSessionDir(): string {
+		return vaultSessionDirFor(this.vaultPath);
+	}
+
+	legacySessionDirs(): string[] {
+		const vault = this.vaultPath;
+		return [...new Set([sessionDirFor(vault), sessionDirFor(vault, HARNESS_AGENT_DIR)])];
+	}
+
+	async migratePiSessions(): Promise<{ copied: number; skipped: number }> {
+		if (!this.hasLocalFs) return { copied: 0, skipped: 0 };
+		const res = await migratePiSessionsToVault(this.legacySessionDirs(), this.vaultSessionDir());
+		this.chatViews().forEach((v) => v.refreshSessions());
+		return res;
+	}
+
 	sessionDir(): string {
 		const s = this.settings;
+		if (s.syncPiSessionsInVault) return this.vaultSessionDir();
 		return s.isolate && !s.inherit.sessions ? sessionDirFor(this.vaultPath, HARNESS_AGENT_DIR) : sessionDirFor(this.vaultPath);
 	}
 
-	// Both profiles can hold this vault's history after a setting change. Keep directories
-	// of already-known sessions too, without guessing that other vaults are this one.
+	// Vault .pi/sessions/ comes first so synced copies win deduplication and linked-note resolution.
+	// Legacy profiles remain included so older sessions stay visible until migrated.
 	sessionDirectories(): string[] {
 		const vault = this.vaultPath;
 		return [...new Set([
+			this.vaultSessionDir(),
 			...sessionDirs(this.sessionDir(), this.settings.lastSessionFile),
 			sessionDirFor(vault),
 			sessionDirFor(vault, HARNESS_AGENT_DIR),
-			...this.heldSessionFiles().map(dirname),
+			...this.heldSessionFiles().filter((p) => !p.startsWith("acp:")).map(dirname),
 		])];
 	}
 
@@ -1240,7 +1754,8 @@ export default class PiAgentPlugin extends Plugin {
 		const path = linked ? await this.resolveLinkedSession(linked).catch(() => null) : null;
 		if (path) {
 			if (noteProj && !this.projectOfSession(path)) await this.setSessionProject(path, noteProj);
-			return view.openSession(path);
+			const resolved = this.resolveTargetForSession(path);
+			return view.openSession(resolved.path, resolved.target);
 		}
 		if (linked) new Notice("The session linked to this note isn't on this machine, so a new one starts.");
 		view.newTab(undefined, noteProj ?? this.activeProject);
@@ -1310,8 +1825,12 @@ export default class PiAgentPlugin extends Plugin {
 		return leaf.view;
 	}
 
-	async buildSpawnOptions(sessionFile: string | null, backend: AgentBackend = this.settings.backend): Promise<AgentSpawnOptions> {
-		if (this.isRemote) {
+	async buildSpawnOptions(
+		sessionFile: string | null,
+		backend: AgentBackend = this.settings.backend,
+		target?: ExecutionTarget,
+	): Promise<AgentSpawnOptions> {
+		if (this.useRemote(target)) {
 			const s = this.settings;
 			return this.remoteClient.buildSpawnOptions(
 				sessionFile,
@@ -1328,7 +1847,11 @@ export default class PiAgentPlugin extends Plugin {
 			);
 		}
 		if (backend === "acp") return this.buildAcpSpawnOptions(sessionFile);
-		return this.buildLocalSpawnOptions(sessionFile);
+		const localSession =
+			sessionFile && !existsSync(sessionFile)
+				? (resolveLinked(normalizeSessionRef(sessionFile), this.sessionDirectories()) ?? sessionFile)
+				: sessionFile;
+		return this.buildLocalSpawnOptions(localSession);
 	}
 
 	private async buildAcpSpawnOptions(sessionFile: string | null, overrides?: RemoteSessionOverrides): Promise<AcpSpawnOptions> {
@@ -1368,14 +1891,21 @@ export default class PiAgentPlugin extends Plugin {
 		const hashlineEdit = overrides?.hashlineEdit ?? s.hashlineEdit;
 
 		const args: string[] = ["--append-system-prompt", buildSystemPrompt(this.app.vault.getName(), addendum)];
+		const extraTokens = extraArgs.split(/\s+/).filter(Boolean);
+		const hasExplicitSessionDir = extraTokens.some((t) => t === "--session-dir" || t.startsWith("--session-dir="));
 
 		if (model) args.push("--model", model);
 		if (sessionFile) args.push("--session", sessionFile);
+		if (s.syncPiSessionsInVault && !hasExplicitSessionDir) {
+			const vaultSessions = this.vaultSessionDir();
+			await fs.mkdir(vaultSessions, { recursive: true }).catch(() => {});
+			args.push("--session-dir", vaultSessions);
+		}
 		// pi resolves its own scope from --models or its profile's enabledModels, and startup
 		// selection and Ctrl+P cycling follow it. The panel's scope comes from the terminal
 		// profile (readEnabledModelPatterns), so pi is handed the same list and the two agree.
 		if (!modelsFlagPatterns(extraArgs)) {
-			const scope = await this.readEnabledModelPatterns(extraArgs);
+			const scope = await this.readEnabledModelPatterns(extraArgs, "local");
 			if (scope.length) args.push("--models", scope.join(","));
 		}
 
@@ -1392,7 +1922,9 @@ export default class PiAgentPlugin extends Plugin {
 			// named one by one instead: those of installed packages and the vault's own. The vault's
 			// count only once the user has trusted it, as they would if pi went looking by itself.
 			args.push("--no-skills");
-			if (s.inherit.sessions) args.push("--session-dir", sessionDirFor(vault));
+			if (!s.syncPiSessionsInVault && s.inherit.sessions && !hasExplicitSessionDir) {
+				args.push("--session-dir", sessionDirFor(vault));
+			}
 			const packages = await this.requirements.installed().catch(() => []);
 			// Naming a skills folder would load it whatever the package's entry says, so a package
 			// that is switched off, or whose skills the user has narrowed down, is not named.

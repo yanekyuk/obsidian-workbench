@@ -22,6 +22,7 @@ import { backendLabel, type AgentBackend, type AgentClient } from "../rpc/AgentC
 import { PiRpcClient } from "../rpc/PiRpcClient";
 import type { AgentMessage, AssistantMessageEvent, BranchSummaryMessage, ExtensionUiRequest, ImageContent, RpcEvent, SessionEntry, SessionState, SlashCommand, ToolCallContent, UserMessage } from "../rpc/types";
 import { contentText } from "../sessions";
+import type { ExecutionTarget } from "../syncedState";
 import { AttachmentTray, imageFilesOf, imageSrc } from "./Attachments";
 import { MarkdownBlock, ThinkingBlock, ToolCard, ToolGroup, formatActivityText, rerenderMarkdownIn, type RenderHost } from "./blocks";
 import { ComposerSuggest } from "./ComposerSuggest";
@@ -134,6 +135,7 @@ type ActiveSubagent = SubagentInfo;
 export class ChatSession {
 	readonly el: HTMLElement;
 	readonly backend: AgentBackend;
+	readonly target: ExecutionTarget;
 	private client: AgentClient;
 	// Owns the rendered markdown, so closing the tab lets go of it.
 	private component = new Component();
@@ -242,10 +244,11 @@ export class ChatSession {
 	constructor(
 		parent: HTMLElement,
 		private host: SessionHost,
-		initial: { sessionFile: string | null; title?: string; backend?: AgentBackend; project?: string | null },
+		initial: { sessionFile: string | null; title?: string; backend?: AgentBackend; project?: string | null; target?: ExecutionTarget },
 	) {
 		this.backend = initial.backend ?? (initial.sessionFile?.startsWith("acp:") ? "acp" : host.plugin.settings.backend);
-		this.client = this.backend === "acp" && !host.plugin.isRemote ? new AcpClient() : new PiRpcClient(this.backend);
+		this.target = host.plugin.hasLocalFs ? (initial.target ?? host.plugin.defaultTarget) : "remote";
+		this.client = this.backend === "acp" && !this.isRemote ? new AcpClient() : new PiRpcClient(this.backend);
 		this.sessionFile = initial.sessionFile;
 		this.savedTitle = initial.title ?? "";
 		this.pendingProject = normalizeProjectKey(initial.project);
@@ -298,6 +301,14 @@ export class ChatSession {
 
 	get backendLabel(): string {
 		return backendLabel(this.backend);
+	}
+
+	get isRemote(): boolean {
+		return this.target === "remote";
+	}
+
+	get hostName(): string {
+		return this.plugin.hostNameForTarget(this.target);
 	}
 
 	get project(): string | null {
@@ -542,7 +553,7 @@ export class ChatSession {
 		this.widgetsAboveEl = dock.createDiv({ cls: "pi-widgets" });
 		this.side = new SideQuestions(dock, this.renderHost, {
 			piCommand: () => this.plugin.piCommand(),
-			remoteBtwUrl: () => this.plugin.remoteBtwUrl(),
+			remoteBtwUrl: () => this.plugin.remoteBtwUrl(this.target),
 			sessionFile: () => this.heldSessionFile,
 			model: () => this.state?.model ?? null,
 			thinkingLevel: () => (this.state?.model?.reasoning ? (this.state.thinkingLevel ?? null) : null),
@@ -784,7 +795,7 @@ export class ChatSession {
 	}
 
 	private ensureSubagentPolling(): void {
-		if (!this.plugin.hasLocalFs || this.activeSubagents.size === 0) {
+		if (!this.plugin.hasLocalFs || this.isRemote || this.activeSubagents.size === 0) {
 			this.stopSubagentPolling();
 			return;
 		}
@@ -802,7 +813,7 @@ export class ChatSession {
 	}
 
 	private async pollSubagents(): Promise<void> {
-		if (!this.plugin.hasLocalFs || this.activeSubagents.size === 0) return;
+		if (!this.plugin.hasLocalFs || this.isRemote || this.activeSubagents.size === 0) return;
 		if (this.pollingSubagents) {
 			this.repollSubagents = true;
 			return;
@@ -861,7 +872,7 @@ export class ChatSession {
 		this.busy = busy;
 		if (!busy && !this.compacting) this.deliveryMode = "steer";
 		if (!busy) {
-			if (!this.subagentsLaunchedThisTurn || !this.plugin.hasLocalFs) {
+			if (!this.subagentsLaunchedThisTurn || !this.plugin.hasLocalFs || this.isRemote) {
 				this.stopSubagentPolling();
 				this.activeSubagents.clear();
 				this.manageSubagentCalls.clear();
@@ -973,7 +984,7 @@ export class ChatSession {
 	// so /mcp reads "disconnected (0 tools)" until something uses one. In Obsidian the vault's
 	// own server is the point, so connect the ones that are up as soon as pi has started.
 	private async connectMcp(): Promise<void> {
-		if (this.plugin.isRemote || !this.plugin.settings.connectMcpOnStart || !hasLegacyMcpCommand(this.suggest.commands)) return;
+		if (this.isRemote || !this.plugin.settings.connectMcpOnStart || !hasLegacyMcpCommand(this.suggest.commands)) return;
 		for (const server of await vaultMcpServers(this.plugin.vaultPath)) {
 			// A name with a space can't be passed to the command; a server that is down gets the warning instead.
 			if (/\s/.test(server.name) || (await probeMcp(server.url)) !== null || !this.client.running) continue;
@@ -990,7 +1001,7 @@ export class ChatSession {
 	// are guidance, not a startup failure: Pi keeps running with fewer panel integrations.
 	private async showMissingPrerequisites(): Promise<void> {
 		this.prerequisitesEl.empty();
-		const installed = await this.plugin.installedPackages().catch(() => null);
+		const installed = await this.plugin.installedPackages(this.target).catch(() => null);
 		if (!installed) return;
 
 		const missingPackages = [...findRequired(installed)].filter(([, pkg]) => pkg === null).map(([name]) => name);
@@ -1030,7 +1041,7 @@ export class ChatSession {
 	private async checkMcp(force = false): Promise<void> {
 		if (!force && Date.now() - this.mcpCheckedAt < MCP_RECHECK_MS) return;
 		this.mcpCheckedAt = Date.now();
-		const down = await this.plugin.unusableMcp();
+		const down = await this.plugin.unusableMcp(this.target);
 		this.mcpWarningEl.empty();
 		this.mcpWarningEl.toggle(down.length > 0);
 		if (!down.length) return;
@@ -1074,17 +1085,17 @@ export class ChatSession {
 		this.connecting = true;
 		this.failed = false;
 		this.bannerEl.hide();
-		if (this.plugin.isRemote && !this.plugin.remoteClient.configured) {
+		if (this.isRemote && !this.plugin.remoteClient.configured) {
 			this.connecting = false;
 			this.failed = true;
 			this.showBanner(
 				"Remote server is not configured",
-				"Turn on 'Host server for Obsidian Mobile' in desktop Obsidian, then enter the server URL and access token in Settings → Agent Workbench.",
+				"Turn on 'Host server' on your desktop host, then enter the server URL and access token in Settings → Agent Workbench.",
 				{ label: "Open settings", run: () => this.plugin.openSettings() },
 			);
 			return;
 		}
-		this.setActivity(`Starting ${this.backendLabel}…`);
+		this.setActivity(this.isRemote ? `Starting ${this.backendLabel} on ${this.hostName}…` : `Starting ${this.backendLabel}…`);
 		try {
 			const target = session ?? this.resumeTarget();
 			const requestedProject = target ? this.plugin.projectOfSession(target) : null;
@@ -1092,7 +1103,7 @@ export class ChatSession {
 				target && this.backend === "acp" ? (this.plugin.acpSessionTitle(target) ?? (this.savedTitle || null)) : null;
 			this.sessionFile = target;
 			if (this.state) this.state.sessionFile = target ?? undefined;
-			await this.client.start(await this.plugin.buildSpawnOptions(target, this.backend));
+			await this.client.start(await this.plugin.buildSpawnOptions(target, this.backend, this.target));
 			await this.syncSession(
 				target
 					? { inheritFrom: { sessionFile: target, project: requestedProject, acpTitle: requestedTitle } }
@@ -1103,7 +1114,7 @@ export class ChatSession {
 			this.suggest.commands = [...panelCmds.filter((c) => !fromAgent.some((p) => p.name === c.name)), ...fromAgent];
 			this.renderEmptyState();
 			if (this.backend === "pi") {
-				void this.plugin.refreshAdvisorModel();
+				void this.plugin.refreshAdvisorModel(this.target);
 				void this.checkMcp(true);
 				void this.connectMcp();
 				void this.showMissingPrerequisites();
@@ -1188,7 +1199,7 @@ export class ChatSession {
 	}
 
 	private onForeground(): void {
-		if (!this.plugin.isRemote || !this.started) return;
+		if (!this.isRemote || !this.started) return;
 		if (this.client.running) {
 			this.client.nudgeReconnect();
 		} else if (this.failed && !this.connecting && this.host.isShowing(this) && this.plugin.remoteClient.configured) {
@@ -1201,7 +1212,7 @@ export class ChatSession {
 		// A tab resumes its own session or nothing: if that file is gone (pi only writes a
 		// session once it has messages), it must not grab another tab's.
 		const candidate = this.heldSessionFile;
-		const usable = candidate && this.plugin.canRestoreTab(candidate, this) ? candidate : null;
+		const usable = candidate && this.plugin.canRestoreTab(candidate, this, this.target) ? candidate : null;
 		// Claim it synchronously, so a second tab starting at the same moment sees it as taken.
 		this.sessionFile = usable;
 		if (this.state) this.state.sessionFile = usable ?? undefined;
@@ -1385,7 +1396,7 @@ export class ChatSession {
 
 	private async runVerifyOnStop(): Promise<void> {
 		const command = this.plugin.settings.verifyCommand.trim();
-		if (!command || this.verifying || !this.plugin.hasLocalFs) return;
+		if (!command || this.verifying || !this.plugin.hasLocalFs || this.isRemote) return;
 		this.verifying = true;
 		this.setActivity("Verifying…");
 		try {
@@ -1488,7 +1499,11 @@ export class ChatSession {
 				project: opts.inheritFrom.project,
 				acpTitle: opts.inheritFrom.acpTitle,
 				backend: this.backend,
+				host: this.hostName,
 			});
+		}
+		if (nextSessionFile && !this.plugin.hostOfSession(nextSessionFile)) {
+			await this.plugin.setSessionHost(nextSessionFile, this.hostName);
 		}
 		if (this.backend === "acp" && this.state.sessionFile && !this.state.sessionName) {
 			const savedName = this.plugin.acpSessionTitle(this.state.sessionFile);
@@ -1680,7 +1695,7 @@ export class ChatSession {
 			{ label: "No advisor", key: null, reasoning: false },
 			...models.map((m) => ({ label: `${m.provider}/${m.id}`, key: `${m.provider}/${m.id}`, reasoning: Boolean(m.reasoning) })),
 		];
-		const current = await this.plugin.refreshAdvisorModel();
+		const current = await this.plugin.refreshAdvisorModel(this.target);
 		const picked = await pickOne(this.app, choices, (c) => (c.key === current ? `${c.label}  (current)` : c.label), "Advisor model…");
 		if (!picked) return;
 		let effort: string | null = null;
@@ -1690,7 +1705,7 @@ export class ChatSession {
 			effort = chosen && chosen !== "model default" ? chosen : null;
 		}
 		try {
-			await this.plugin.setAdvisorModel(picked.key, effort);
+			await this.plugin.setAdvisorModel(picked.key, effort, this.target);
 		} catch (err) {
 			new Notice(`Couldn't save the advisor setting: ${(err as Error).message}`);
 			return;
@@ -1910,6 +1925,7 @@ export class ChatSession {
 				await this.plugin.inheritSessionMetadata(original, forked, {
 					project: prevProject,
 					backend: this.backend,
+					host: this.hostName,
 				});
 			}
 			await this.client.switchSession(original);
@@ -2016,7 +2032,7 @@ export class ChatSession {
 	private async pickModel(): Promise<void> {
 		if (!this.client.running) return;
 		const models = await this.client.getAvailableModels();
-		const scoped = scopeModels(this.backend === "acp" ? [] : await this.plugin.readEnabledModelPatterns(), models);
+		const scoped = scopeModels(this.backend === "acp" ? [] : await this.plugin.readEnabledModelPatterns(undefined, this.target), models);
 		new ModelPicker(
 			this.app,
 			models,
@@ -2143,6 +2159,7 @@ export class ChatSession {
 					!e.aborted &&
 					!this.verifying &&
 					this.plugin.hasLocalFs &&
+					!this.isRemote &&
 					this.plugin.settings.verifyCommand.trim() &&
 					this.editedFilesThisTurn.size > 0
 				) {
@@ -2232,7 +2249,7 @@ export class ChatSession {
 					const editPath =
 						typeof e.args?.path === "string" ? e.args.path : typeof e.args?.Path === "string" ? e.args.Path : null;
 					if (EDITING_TOOLS.has(e.toolName) && editPath) {
-						this.snapshots.set(e.toolCallId, this.plugin.snapshotBeforeEdit(this.absolutePath(editPath)));
+						this.snapshots.set(e.toolCallId, this.plugin.snapshotBeforeEdit(this.absolutePath(editPath), this.target));
 					}
 				}
 				break;
@@ -2866,8 +2883,8 @@ export class ChatSession {
 			card = new ToolCard(group.cardContainer, this.transcriptRenderHost, name, this.plugin.settings.expandTools, {
 				open: (p, newLeaf) => this.openVaultPath(p, newLeaf),
 				absolute: (p) => this.absolutePath(p),
-				openExternally: (p) => this.plugin.openExternalFile(this.absolutePath(p)),
-				readImage: (p) => this.plugin.readImageBytes(p),
+				openExternally: (p) => this.plugin.openExternalFile(this.absolutePath(p), this.target),
+				readImage: (p) => this.plugin.readImageBytes(p, this.target),
 			});
 			const thinking = this.live
 				? Array.from(this.live.blocks.values()).find(
@@ -2913,22 +2930,22 @@ export class ChatSession {
 		if (!taken) return;
 		const card = this.toolCards.get(id);
 		const args = (card?.arguments ?? {}) as Record<string, unknown>;
-		let snapshot = await this.plugin.snapshotAfterEdit(taken, toolName, args, details);
+		let snapshot = await this.plugin.snapshotAfterEdit(taken, toolName, args, details, this.target);
 		if (!snapshot || !card) return;
 		const swap = async () => {
-			if (!(await this.plugin.isSnapshotUnchanged(snapshot as FileSnapshot))) {
+			if (!(await this.plugin.isSnapshotUnchanged(snapshot as FileSnapshot, this.target))) {
 				new Notice("The file has changed since this edit, so it is left as it is.");
 				card.setRevert(null);
 				return;
 			}
 			try {
-				snapshot = await this.plugin.swapSnapshotVersion(snapshot as FileSnapshot);
+				snapshot = await this.plugin.swapSnapshotVersion(snapshot as FileSnapshot, this.target);
 			} catch (err) {
 				new Notice(`Couldn't change the file: ${(err as Error).message}`);
 				return;
 			}
 			if (snapshot.current === "before") {
-				this.recordSessionFriction("user_undo", `User reverted ${toolName} on ${relative(this.plugin.vaultPath, snapshot.path)}`, toolName);
+				this.recordSessionFriction("user_undo", `User reverted ${toolName} on ${relative(this.effectiveVaultPath(), snapshot.path)}`, toolName);
 			}
 			card.setRevert(snapshot.current === "after" ? "applied" : "reverted", swap);
 			this.keepScrolled();
@@ -2936,13 +2953,18 @@ export class ChatSession {
 		card.setRevert("applied", swap);
 	}
 
+	private effectiveVaultPath(): string {
+		if (this.isRemote && this.plugin.remoteClient.vaultPath) return this.plugin.remoteClient.vaultPath;
+		return this.plugin.vaultPath;
+	}
+
 	private absolutePath(path: string): string {
 		const home = homedir() || "/";
-		return resolve(this.plugin.vaultPath, path.replace(/^~(?=$|\/)/, home));
+		return resolve(this.effectiveVaultPath(), path.replace(/^~(?=$|\/)/, home));
 	}
 
 	private openVaultPath(path: string, newLeaf: boolean): boolean {
-		const base = this.plugin.vaultPath;
+		const base = this.effectiveVaultPath();
 		const rel = relative(base, this.absolutePath(path));
 		const file = this.app.vault.getAbstractFileByPath(rel);
 		if (!(file instanceof TFile)) return false;

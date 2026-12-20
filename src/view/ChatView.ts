@@ -1,9 +1,10 @@
 import { ItemView, Menu, Notice, TFile, setIcon, type ViewStateResult, type WorkspaceLeaf } from "obsidian";
 import type PiAgentPlugin from "../main";
-import { updateBriefStatus, type BriefStatus, type ConversationBrief } from "../conversationBriefs";
+import { normalizeSessionRef, updateBriefStatus, type BriefStatus, type ConversationBrief } from "../conversationBriefs";
 import { projectDisplayName, projectForNote, resolveProjectFile, sameProject, type ProjectOption } from "../projectScope";
 import { backendLabel, type AgentBackend } from "../rpc/AgentClient";
 import type { SessionSummary } from "../sessions";
+import type { ExecutionTarget } from "../syncedState";
 import { ChatSession, type SessionHost } from "./ChatSession";
 import { confirmAction } from "./modals";
 import { ProjectSwitcher } from "./ProjectSwitcher";
@@ -28,6 +29,7 @@ export class ChatView extends ItemView {
 	private projectSepEl!: HTMLElement;
 	private titleEl!: HTMLElement;
 	private backendEl!: HTMLElement;
+	private hostEl!: HTMLElement;
 	private nameEl!: HTMLElement;
 	private othersEl!: HTMLElement;
 	private othersCountEl!: HTMLElement;
@@ -40,6 +42,7 @@ export class ChatView extends ItemView {
 	private lastHeaderText = "";
 	private lastProjectBtnSig = "";
 	private lastBackend = "";
+	private lastHostSig = "";
 	private lastTitleText = "";
 	private lastOthersSig = "";
 
@@ -83,7 +86,12 @@ export class ChatView extends ItemView {
 		const kept = this.tabs.filter((tab) => tab.heldSessionFile !== null);
 		return {
 			...super.getState(),
-			tabs: kept.map((tab) => ({ sessionFile: tab.heldSessionFile, title: tab.title, backend: tab.backend })),
+			tabs: kept.map((tab) => ({
+				sessionFile: tab.heldSessionFile,
+				title: tab.title,
+				backend: tab.backend,
+				target: tab.target,
+			})),
 			active: this.active ? kept.indexOf(this.active) : 0,
 		};
 	}
@@ -91,7 +99,7 @@ export class ChatView extends ItemView {
 	async setState(state: unknown, result: ViewStateResult): Promise<void> {
 		const saved = savedTabsFrom(state);
 		if (saved && !this.ready) this.saved = saved;
-		else if (saved) for (const tab of saved.tabs) if (this.plugin.canRestoreTab(tab.sessionFile)) this.addTab(tab, false);
+		else if (saved) for (const tab of saved.tabs) if (this.plugin.canRestoreTab(tab.sessionFile, undefined, tab.target)) this.addTab(tab, false);
 		await super.setState(state, result);
 	}
 
@@ -100,7 +108,7 @@ export class ChatView extends ItemView {
 	// Before the panel has opened its own tabs they wait here, where the state Obsidian is about to apply can't overwrite them.
 	adoptTabs(tabs: SavedTab[]): void {
 		if (!this.ready) return void this.adopted.push(...tabs);
-		for (const tab of tabs) if (this.plugin.canRestoreTab(tab.sessionFile)) this.addTab(tab, false);
+		for (const tab of tabs) if (this.plugin.canRestoreTab(tab.sessionFile, undefined, tab.target)) this.addTab(tab, false);
 		this.app.workspace.requestSaveLayout();
 	}
 
@@ -180,6 +188,22 @@ export class ChatView extends ItemView {
 		menu.addItem((i) => i.setTitle("New tab").setIcon("lucide-file-plus").onClick(() => this.newTab()));
 		menu.addItem((i) => i.setTitle("New Pi tab").setIcon("terminal").onClick(() => this.newTab("pi")));
 		menu.addItem((i) => i.setTitle("New Agy tab").setIcon("sparkles").onClick(() => this.newTab("acp")));
+		if (this.plugin.canChooseTarget) {
+			const otherTarget: ExecutionTarget = this.plugin.defaultTarget === "remote" ? "local" : "remote";
+			const otherName = this.plugin.hostNameForTarget(otherTarget);
+			menu.addItem((i) =>
+				i
+					.setTitle(`New Pi tab on ${otherName} (${otherTarget})`)
+					.setIcon(otherTarget === "remote" ? "cloud" : "laptop")
+					.onClick(() => this.newTab("pi", undefined, otherTarget)),
+			);
+			menu.addItem((i) =>
+				i
+					.setTitle(`New Agy tab on ${otherName} (${otherTarget})`)
+					.setIcon(otherTarget === "remote" ? "cloud" : "laptop")
+					.onClick(() => this.newTab("acp", undefined, otherTarget)),
+			);
+		}
 		if (this.tabs.length > 1) menu.addItem((i) => i.setTitle("Close tab").setIcon("x").onClick(() => void this.closeTab(tab)));
 		menu.addSeparator();
 		menu.addItem((i) => i.setTitle("New project…").setIcon("folder-plus").onClick(() => void this.plugin.createProjectInteractive()));
@@ -248,6 +272,8 @@ export class ChatView extends ItemView {
 		this.projectSepEl = toolbar.createSpan({ cls: "pi-toolbar-sep", text: "→" });
 		this.titleEl = toolbar.createDiv({ cls: "pi-toolbar-title", attr: { "aria-label": "Conversations", role: "button", tabindex: "0" } });
 		this.backendEl = this.titleEl.createSpan({ cls: "pi-backend-badge" });
+		this.hostEl = this.titleEl.createSpan({ cls: "pi-host-badge" });
+		this.hostEl.hide();
 		this.nameEl = this.titleEl.createSpan({ cls: "pi-toolbar-name" });
 		setIcon(this.titleEl.createSpan({ cls: "pi-icon" }), "chevron-down");
 		this.othersEl = this.titleEl.createSpan({ cls: "pi-toolbar-others" });
@@ -300,10 +326,14 @@ export class ChatView extends ItemView {
 			active: () => this.active,
 			activeProject: () => this.plugin.activeProject,
 			projectCatalog: () => this.plugin.projectCatalog,
+			canChooseTarget: () => this.plugin.canChooseTarget,
+			defaultTarget: () => this.plugin.defaultTarget,
+			hostNameForTarget: (target) => this.plugin.hostNameForTarget(target),
+			setDefaultTarget: (target) => void this.plugin.setDefaultTarget(target),
 			select: (tab) => this.activate(tab),
 			close: (tab) => void this.closeTab(tab),
 			reload: (tab) => void (tab === this.active ? this.reload() : tab.reload()),
-			newTab: (backend) => this.newTab(backend),
+			newTab: (backend, target) => this.newTab(backend, undefined, target),
 		});
 
 		this.drawer = new SessionsDrawer(root, {
@@ -320,7 +350,9 @@ export class ChatView extends ItemView {
 			setSessionProject: (session) => void this.setSessionProject(session),
 			currentSessionFile: () => this.active?.heldSessionFile ?? null,
 			sessionsOpenElsewhere: () => new Set(this.plugin.heldSessionFiles(this.active)),
-			openSession: (session) => void this.openSession(session.path),
+			canChooseTarget: () => this.plugin.canChooseTarget,
+			hostNameForTarget: (target) => this.plugin.hostNameForTarget(target),
+			openSession: (session, target) => void this.openSessionSummary(session, target),
 			renameSession: (session) => void this.renameSession(session),
 			duplicateSession: (session) => void this.duplicateSession(session),
 			deleteSession: (session) => void this.deleteSession(session),
@@ -387,6 +419,19 @@ export class ChatView extends ItemView {
 			this.backendEl.setText(label);
 			this.backendEl.dataset.backend = backend;
 			this.reloadBtn.setAttr("aria-label", `Reload ${label} (/reload)`);
+		}
+		const tabTarget: ExecutionTarget = this.active?.target ?? this.plugin.defaultTarget;
+		const showHost = this.plugin.canChooseTarget || (this.plugin.hasLocalFs && tabTarget === "remote");
+		const hostLabel = this.plugin.hostNameForTarget(tabTarget);
+		const hostSig = showHost ? `${tabTarget}|${hostLabel}` : "";
+		if (hostSig !== this.lastHostSig) {
+			this.lastHostSig = hostSig;
+			this.hostEl.toggle(showHost);
+			if (showHost) {
+				this.hostEl.setText(hostLabel);
+				this.hostEl.dataset.target = tabTarget;
+				this.hostEl.setAttr("aria-label", `Running on ${hostLabel} (${tabTarget})`);
+			}
 		}
 		const titleText = this.active?.title ?? "New session";
 		if (titleText !== this.lastTitleText) {
@@ -496,7 +541,9 @@ export class ChatView extends ItemView {
 		const own = !resumeLastSession ? [] : this.saved ? this.saved.tabs : lastSessionFile ? [{ sessionFile: lastSessionFile, title: "" }] : [];
 		const wanted = [...own, ...this.adopted.splice(0), ...this.plugin.takePendingTabs()];
 		// Each session file gets one pi, whichever panel asks first.
-		for (const tab of wanted) if (this.plugin.canRestoreTab(tab.sessionFile)) this.addTab(tab, false);
+		for (const tab of wanted) {
+			if (this.plugin.canRestoreTab(tab.sessionFile, undefined, tab.target)) this.addTab(tab, false);
+		}
 		const lastActive = this.saved?.tabs[this.saved.active]?.sessionFile;
 		const scope = this.plugin.activeProject;
 		const catalog = this.plugin.projectCatalog;
@@ -518,7 +565,10 @@ export class ChatView extends ItemView {
 		return this.active as ChatSession;
 	}
 
-	private addTab(initial: { sessionFile: string | null; title?: string; backend?: AgentBackend; project?: string | null }, activate = true): ChatSession {
+	private addTab(
+		initial: { sessionFile: string | null; title?: string; backend?: AgentBackend; project?: string | null; target?: ExecutionTarget },
+		activate = true,
+	): ChatSession {
 		const tab = new ChatSession(this.tabsEl, this.sessionHost, initial);
 		this.tabs.push(tab);
 		if (activate) this.activate(tab);
@@ -571,7 +621,13 @@ export class ChatView extends ItemView {
 	}
 
 	tabFor(sessionFile: string, except?: ChatSession): ChatSession | null {
-		return this.tabs.find((tab) => tab !== except && tab.heldSessionFile === sessionFile) ?? null;
+		const targetRef = normalizeSessionRef(sessionFile);
+		return (
+			this.tabs.find((tab) => {
+				if (tab === except || !tab.heldSessionFile) return false;
+				return tab.heldSessionFile === sessionFile || (Boolean(targetRef) && normalizeSessionRef(tab.heldSessionFile) === targetRef);
+			}) ?? null
+		);
 	}
 
 	heldSessionFiles(except?: ChatSession | null): string[] {
@@ -583,10 +639,11 @@ export class ChatView extends ItemView {
 		this.activate(tab);
 	}
 
-	// A new tab beside the ones that are open. An empty one with the same backend and compatible project is reused.
-	newTab(backend?: AgentBackend, project?: string | null): void {
+	// A new tab beside the ones that are open. An empty one with the same backend, target, and compatible project is reused.
+	newTab(backend?: AgentBackend, project?: string | null, target?: ExecutionTarget): void {
 		this.init();
 		const targetBackend = backend ?? this.plugin.settings.backend;
+		const targetHost = this.plugin.hasLocalFs ? (target ?? this.plugin.defaultTarget) : "remote";
 		const targetProject = project !== undefined ? project : this.plugin.activeProject;
 		const catalog = this.plugin.projectCatalog;
 		const reusable = (tab: ChatSession | null): tab is ChatSession =>
@@ -594,6 +651,7 @@ export class ChatView extends ItemView {
 				tab &&
 					tab.isEmpty &&
 					tab.backend === targetBackend &&
+					tab.target === targetHost &&
 					(targetProject ? !tab.project || sameProject(tab.project, targetProject, catalog) : !tab.project),
 			);
 		const empty = (reusable(this.active) ? this.active : null) ?? this.tabs.find((tab) => reusable(tab));
@@ -602,7 +660,7 @@ export class ChatView extends ItemView {
 			this.activate(empty);
 			return;
 		}
-		this.activate(this.addTab({ sessionFile: null, backend: targetBackend, project: targetProject }, false));
+		this.activate(this.addTab({ sessionFile: null, backend: targetBackend, project: targetProject, target: targetHost }, false));
 	}
 
 	// Closing stops that tab's pi. The conversation stays in the session history.
@@ -636,19 +694,27 @@ export class ChatView extends ItemView {
 		this.newTab();
 	}
 
-	async openSession(path: string): Promise<void> {
+	async openSessionSummary(session: SessionSummary, preferredTarget?: ExecutionTarget): Promise<void> {
+		const resolved = this.plugin.resolveTargetForSession(session, preferredTarget);
+		await this.openSession(resolved.path, resolved.target);
+	}
+
+	async openSession(path: string, target?: ExecutionTarget): Promise<void> {
 		this.init();
 		// Two pi processes appending to one session file would corrupt it; go to the tab that has it.
 		const holder = this.plugin.holderOf(path);
 		if (holder) return holder.view.revealTab(holder.tab);
-		if (!(await this.plugin.sessionExists(path))) {
+		const resolved = target
+			? { path, target: this.plugin.hasLocalFs ? target : ("remote" as ExecutionTarget) }
+			: this.plugin.resolveTargetForSession(path);
+		if (!(await this.plugin.sessionExists(resolved.path, resolved.target))) {
 			new Notice("That session file no longer exists.");
 			return void this.drawer.refresh();
 		}
-		const holderAfterCheck = this.plugin.holderOf(path);
+		const holderAfterCheck = this.plugin.holderOf(resolved.path);
 		if (holderAfterCheck) return holderAfterCheck.view.revealTab(holderAfterCheck.tab);
-		const targetBackend: AgentBackend = path.startsWith("acp:") ? "acp" : "pi";
-		const sessionProj = this.plugin.projectOfSession(path);
+		const targetBackend: AgentBackend = resolved.path.startsWith("acp:") ? "acp" : "pi";
+		const sessionProj = this.plugin.projectOfSession(resolved.path);
 		const scope = this.plugin.activeProject;
 		const catalog = this.plugin.projectCatalog;
 		if (scope && !sameProject(sessionProj, scope, catalog)) {
@@ -656,11 +722,18 @@ export class ChatView extends ItemView {
 			await this.plugin.setActiveProject(sessionProj);
 		}
 		const empty =
-			(this.active?.isEmpty && this.active.backend === targetBackend ? this.active : null) ??
-			this.tabs.find((tab) => tab.isEmpty && tab.backend === targetBackend);
-		if (!empty) return void this.addTab({ sessionFile: path, backend: targetBackend, project: sessionProj });
+			(this.active?.isEmpty && this.active.backend === targetBackend && this.active.target === resolved.target ? this.active : null) ??
+			this.tabs.find((tab) => tab.isEmpty && tab.backend === targetBackend && tab.target === resolved.target);
+		if (!empty) {
+			return void this.addTab({
+				sessionFile: resolved.path,
+				backend: targetBackend,
+				project: sessionProj,
+				target: resolved.target,
+			});
+		}
 		this.activate(empty);
-		await empty.load(path);
+		await empty.load(resolved.path);
 	}
 
 	toggleSessions(mode?: DrawerMode): void {
@@ -681,7 +754,7 @@ export class ChatView extends ItemView {
 	// pi can only name the session it has loaded, so renaming another one opens it first.
 	// Writing the entry into the file by hand could collide with a pi that has it open.
 	private async renameSession(session: SessionSummary): Promise<void> {
-		await (await this.opened(session.path))?.renameCurrent();
+		await (await this.opened(session))?.renameCurrent();
 	}
 
 	private async setSessionProject(session: SessionSummary): Promise<void> {
@@ -698,7 +771,7 @@ export class ChatView extends ItemView {
 	}
 
 	private async saveBriefForSession(session: SessionSummary): Promise<void> {
-		const tab = await this.opened(session.path);
+		const tab = await this.opened(session);
 		if (tab) await tab.saveBrief();
 	}
 
@@ -717,7 +790,8 @@ export class ChatView extends ItemView {
 			new Notice("That raw session isn't on this machine—use Continue in Agy or Pi instead.");
 			return;
 		}
-		await this.openSession(resolved);
+		const target = this.plugin.resolveTargetForSession(resolved);
+		await this.openSession(target.path, target.target);
 	}
 
 	private async setBriefStatus(brief: ConversationBrief, status: BriefStatus): Promise<void> {
@@ -726,13 +800,14 @@ export class ChatView extends ItemView {
 	}
 
 	private async duplicateSession(session: SessionSummary): Promise<void> {
-		await (await this.opened(session.path))?.duplicate();
+		await (await this.opened(session))?.duplicate();
 	}
 
 	// The tab that has this session, opened if need be, with its pi up.
-	private async opened(path: string): Promise<ChatSession | null> {
-		await this.openSession(path);
-		const tab = this.plugin.holderOf(path)?.tab ?? null;
+	private async opened(session: SessionSummary): Promise<ChatSession | null> {
+		const resolved = this.plugin.resolveTargetForSession(session);
+		await this.openSession(resolved.path, resolved.target);
+		const tab = this.plugin.holderOf(resolved.path)?.tab ?? null;
 		await tab?.whenReady();
 		return tab;
 	}
@@ -745,8 +820,9 @@ export class ChatView extends ItemView {
 			const holder = this.plugin.holderOf(session.path);
 			if (holder) await holder.view.closeTab(holder.tab);
 			if (this.plugin.holderOf(session.path)) return; // the user chose to keep a busy tab open
-			await this.plugin.trashSessionFile(session.path);
-			if (this.plugin.settings.lastSessionFile === session.path) {
+			const resolved = this.plugin.resolveTargetForSession(session);
+			await this.plugin.trashSessionFile(resolved.path, resolved.target);
+			if (this.plugin.settings.lastSessionFile === resolved.path) {
 				this.plugin.settings.lastSessionFile = this.active?.heldSessionFile ?? "";
 				await this.plugin.saveSettings();
 			}
@@ -790,8 +866,9 @@ export class ChatView extends ItemView {
 	}
 
 	async forkCurrentTab(): Promise<void> {
-		const forked = await this.current().createForkFile();
-		if (forked) await this.openSession(forked);
+		const tab = this.current();
+		const forked = await tab.createForkFile();
+		if (forked) await this.openSession(forked, tab.target);
 	}
 
 	async openFreshTabWithPrompt(
