@@ -1132,6 +1132,21 @@ textarea.pi-input:active {
 	overflow-y: auto;
 	z-index: var(--layer-popover);
 }
+.pi-suggest .suggestion-content {
+	min-width: 0;
+}
+.pi-suggest .suggestion-note {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.pi-suggest-badge {
+	font-size: var(--font-ui-smaller);
+	color: var(--text-muted);
+	padding: 0 var(--size-2-2);
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--radius-s);
+}
 
 /* ---- cards docked above the composer: questions from extensions, side questions ---- */
 

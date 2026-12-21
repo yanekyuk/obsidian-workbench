@@ -1,10 +1,12 @@
 import { prepareFuzzySearch, type App } from "obsidian";
 import type { SlashCommand } from "../rpc/types";
 
-interface Item {
+export interface SuggestItem {
 	label: string;
 	detail: string;
 	insert: string;
+	badge?: string;
+	alias?: string;
 }
 
 interface Trigger {
@@ -13,17 +15,54 @@ interface Trigger {
 	kind: "command" | "note";
 }
 
-const MAX_ITEMS = 8;
+const MAX_NOTE_ITEMS = 8;
 
-// Popover above the composer: "/" at the start completes pi commands and skills,
-// "@" anywhere completes vault notes as wikilinks.
+export type FuzzyMatcher = (text: string) => { score: number } | null;
+
+export function commandItemsOf(commands: SlashCommand[]): SuggestItem[] {
+	return commands.map((c) => ({
+		label: `/${c.name}`,
+		detail: c.description ?? c.source,
+		insert: `/${c.name} `,
+		badge: c.source === "skill" ? "skill" : c.source === "panel" ? "panel" : undefined,
+		alias: c.source === "skill" && !c.name.startsWith("skill:") ? `/skill:${c.name}` : undefined,
+	}));
+}
+
+export function filterCommandItems(commands: SlashCommand[], query: string, match: FuzzyMatcher): SuggestItem[] {
+	const candidates = commandItemsOf(commands);
+	if (!query) return candidates;
+	return candidates
+		.map((item) => {
+			const labelScore = match(item.label)?.score;
+			const aliasScore = item.alias ? match(item.alias)?.score : undefined;
+			const detailScore = item.detail ? match(item.detail)?.score : undefined;
+			let score: number | undefined;
+			if (labelScore !== undefined) score = labelScore;
+			if (aliasScore !== undefined) {
+				const adjusted = aliasScore - 0.5;
+				if (score === undefined || adjusted > score) score = adjusted;
+			}
+			if (detailScore !== undefined) {
+				const adjusted = detailScore - 10;
+				if (score === undefined || adjusted > score) score = adjusted;
+			}
+			return { item, score };
+		})
+		.filter((r): r is { item: SuggestItem; score: number } => r.score !== undefined)
+		.sort((a, b) => b.score - a.score)
+		.map((r) => r.item);
+}
+
+// Popover above the composer: "/" at the start completes commands and skills,
+// "@" or "[[" anywhere completes vault notes as wikilinks.
 export class ComposerSuggest {
 	private el: HTMLElement;
-	private items: Item[] = [];
+	private items: SuggestItem[] = [];
 	private selected = 0;
 	private trigger: Trigger | null = null;
-	private cachedNotes: Item[] | null = null;
-	commands: SlashCommand[] = [];
+	private cachedNotes: SuggestItem[] | null = null;
+	private _commands: SlashCommand[] = [];
 
 	constructor(
 		private app: App,
@@ -34,6 +73,15 @@ export class ComposerSuggest {
 		this.el.hide();
 		input.addEventListener("input", () => this.update());
 		input.addEventListener("blur", () => window.setTimeout(() => this.close(), 100));
+	}
+
+	get commands(): SlashCommand[] {
+		return this._commands;
+	}
+
+	set commands(value: SlashCommand[]) {
+		this._commands = value;
+		if (this.trigger?.kind === "command") this.update();
 	}
 
 	get isOpen(): boolean {
@@ -81,28 +129,28 @@ export class ComposerSuggest {
 		this.trigger = this.findTrigger();
 		if (!this.trigger) return this.close();
 		const { query, kind } = this.trigger;
-		if (kind === "note" && (prevKind !== "note" || !this.cachedNotes)) {
-			this.cachedNotes = this.app.vault.getMarkdownFiles().map((f) => ({
-				label: f.basename,
-				detail: f.parent?.path === "/" ? "" : (f.parent?.path ?? ""),
-				insert: `[[${f.path.replace(/\.md$/, "")}]] `,
-			}));
-		}
-		const candidates: Item[] =
-			kind === "command"
-				? this.commands.map((c) => ({ label: `/${c.name}`, detail: c.description ?? c.source, insert: `/${c.name} ` }))
-				: (this.cachedNotes ?? []);
-
-		if (query) {
-			const match = prepareFuzzySearch(query);
-			this.items = candidates
-				.map((item) => ({ item, score: match(item.label)?.score }))
-				.filter((r): r is { item: Item; score: number } => r.score !== undefined)
-				.sort((a, b) => b.score - a.score)
-				.slice(0, MAX_ITEMS)
-				.map((r) => r.item);
+		if (kind === "command") {
+			this.items = filterCommandItems(this._commands, query, prepareFuzzySearch(query));
 		} else {
-			this.items = candidates.slice(0, MAX_ITEMS);
+			if (prevKind !== "note" || !this.cachedNotes) {
+				this.cachedNotes = this.app.vault.getMarkdownFiles().map((f) => ({
+					label: f.basename,
+					detail: f.parent?.path === "/" ? "" : (f.parent?.path ?? ""),
+					insert: `[[${f.path.replace(/\.md$/, "")}]] `,
+				}));
+			}
+			const candidates = this.cachedNotes ?? [];
+			if (query) {
+				const match = prepareFuzzySearch(query);
+				this.items = candidates
+					.map((item) => ({ item, score: match(item.label)?.score }))
+					.filter((r): r is { item: SuggestItem; score: number } => r.score !== undefined)
+					.sort((a, b) => b.score - a.score)
+					.slice(0, MAX_NOTE_ITEMS)
+					.map((r) => r.item);
+			} else {
+				this.items = candidates.slice(0, MAX_NOTE_ITEMS);
+			}
 		}
 		this.selected = 0;
 		this.render();
@@ -112,21 +160,29 @@ export class ComposerSuggest {
 		this.el.empty();
 		if (!this.items.length) return this.el.hide();
 		const list = this.el.createDiv({ cls: "suggestion" });
+		let selectedEl: HTMLElement | null = null;
 		this.items.forEach((item, i) => {
-			const row = list.createDiv({ cls: "suggestion-item mod-complex" + (i === this.selected ? " is-selected" : "") });
+			const isSelected = i === this.selected;
+			const row = list.createDiv({ cls: "suggestion-item mod-complex" + (isSelected ? " is-selected" : "") });
 			const content = row.createDiv({ cls: "suggestion-content" });
 			content.createDiv({ cls: "suggestion-title", text: item.label });
 			if (item.detail) content.createDiv({ cls: "suggestion-note", text: item.detail });
+			if (item.badge) {
+				const aux = row.createDiv({ cls: "suggestion-aux" });
+				aux.createSpan({ cls: "pi-suggest-badge", text: item.badge });
+			}
 			// mousedown, not click: the textarea's blur would close the popover first.
 			row.addEventListener("mousedown", (evt) => {
 				evt.preventDefault();
 				this.accept(item);
 			});
+			if (isSelected) selectedEl = row;
 		});
 		this.el.show();
+		(selectedEl as HTMLElement | null)?.scrollIntoView?.({ block: "nearest" });
 	}
 
-	private accept(item: Item): void {
+	private accept(item: SuggestItem): void {
 		if (!this.trigger) return;
 		const { value, selectionStart } = this.input;
 		const head = value.slice(0, this.trigger.start) + item.insert;

@@ -55,7 +55,8 @@ export { lineHash, formatHashlines, applyHashlineEdits } from ${JSON.stringify(j
 export { capMcpText } from ${JSON.stringify(join(root, "src/mcpBridge.ts"))};
 export { extractTouchedPath, runVerifyCommand, formatVerifyRetryPrompt, LoopGuard, appendFriction, buildRetroPrompt, buildHandoffPrompt, buildEvaluatorPrompt } from ${JSON.stringify(join(root, "src/harness.ts"))};
 export { parseTranscript, isTranscriptFinished, parentTranscriptReceivedFrom, findSubagentConversationIdInParent, resolveSubagentTranscriptPath, checkSubagentFinished } from ${JSON.stringify(join(root, "src/view/SubagentModal.ts"))};
-export { formatUnifiedDiff, buildPriorConversationContext } from ${JSON.stringify(join(root, "src/rpc/AcpClient.ts"))};
+export { AcpClient, classifyAcpCommands, formatUnifiedDiff, buildPriorConversationContext } from ${JSON.stringify(join(root, "src/rpc/AcpClient.ts"))};
+export { commandItemsOf, filterCommandItems } from ${JSON.stringify(join(root, "src/view/ComposerSuggest.ts"))};
 export { PiRemoteServer } from ${JSON.stringify(join(root, "src/remote/server.ts"))};
 export { PiRemoteClient } from ${JSON.stringify(join(root, "src/remote/client.ts"))};
 export { DEFAULT_SERVER_PORT, generateServerToken, tokensMatch, normalizeHttpUrl, normalizeWsUrl } from ${JSON.stringify(join(root, "src/remote/ws.ts"))};
@@ -72,13 +73,13 @@ const obsidianStub = {
 		build.onResolve({ filter: /^@earendil-works\/pi-coding-agent$/ }, () => ({ path: "pi", namespace: "stub" }));
 		build.onResolve({ filter: /^typebox$/ }, () => ({ path: "typebox", namespace: "stub" }));
 		build.onLoad({ filter: /.*/, namespace: "stub" }, () => ({
-			contents: "export class Component {}\nexport class Modal {}\nexport class MarkdownView {}\nexport class TFile {}\nexport class Notice {}\nexport class PluginSettingTab {}\nexport class Setting {}\nexport const Type = new Proxy({}, { get: () => () => ({}) });\nexport const createBashTool = () => {};\nexport const createLocalBashOperations = () => {};\nexport const createPowerShellTool = () => {};\nexport const createLocalPowerShellOperations = () => {};\nexport const MarkdownRenderer = {};\nexport const setIcon = () => {};\nexport const normalizePath = (p) => p.replace(/\\/+/g, '/');\nexport const getAllTags = () => [];",
+			contents: "export class Component {}\nexport class Modal {}\nexport class MarkdownView {}\nexport class TFile {}\nexport class Notice {}\nexport class PluginSettingTab {}\nexport class Setting {}\nexport const Type = new Proxy({}, { get: () => () => ({}) });\nexport const createBashTool = () => {};\nexport const createLocalBashOperations = () => {};\nexport const createPowerShellTool = () => {};\nexport const createLocalPowerShellOperations = () => {};\nexport const MarkdownRenderer = {};\nexport const setIcon = () => {};\nexport const normalizePath = (p) => p.replace(/\\/+/g, '/');\nexport const getAllTags = () => [];\nexport const prepareFuzzySearch = (q) => (t) => t.toLowerCase().includes(q.toLowerCase()) ? { score: -t.length } : null;",
 		}));
 	},
 };
 const outfile = join(work, "bundle.mjs");
 await esbuild.build({ entryPoints: [entry], bundle: true, platform: "node", format: "esm", outfile, logLevel: "error", plugins: [obsidianStub, bundledFiles] });
-const { PiRpcClient, Requirements, resolveEnv, sharedPiEnvironment, environmentForShell, DEFAULT_SETTINGS, listSessions, splitHeader, splitPreviews, parseOptions, parseMultiSelect, parseElicitationFields, parsePiList, findRequired, manualInstallCommands, REQUIRED_PACKAGES, SKILLS_PACKAGE, OBSIDIAN_SKILLS, tasksFrom, TOOL_RENDERERS, vaultMcpServers, probeMcp, unusableMcpServers, hasLegacyMcpCommand, summarize, scopeModels, backendLabel, savedTabsFrom, panelsIn, extractBundledFiles, USER_AGENT_DIR, HARNESS_AGENT_DIR, prepareAgentDir, sessionDirFor, vaultSessionDirFor, migratePiSessionsToVault, disabled, enabled, isDisabled, loadsAllSkills, readPackageEntries, replacePackageEntry, splitTitle, markdownOf, commandAllowed, snapshotBefore, snapshotAfter, unchangedSince, transcriptMarkdown, resolveLinked, sessionDirs, activeBranchesOf, activePathOf, branchTurnsOf, cleanBranchSummary, entryIdOf, BRANCH_ANCHOR_TYPE, BRANCH_START_TYPE, buildSystemPrompt, extractProjectScope, lastInjectedProjectFromMessages, planProjectScopeInjection, DEFAULT_SHELL_TIMEOUT_SECONDS, TREE_COMMAND, rewordMessage, splitContext, withContext, SearchIndex, trimToolOutput, lineHash, formatHashlines, applyHashlineEdits, capMcpText, extractTouchedPath, runVerifyCommand, formatVerifyRetryPrompt, LoopGuard, appendFriction, buildRetroPrompt, buildHandoffPrompt, buildEvaluatorPrompt, parseTranscript, isTranscriptFinished, parentTranscriptReceivedFrom, findSubagentConversationIdInParent, resolveSubagentTranscriptPath, checkSubagentFinished, formatUnifiedDiff, buildPriorConversationContext, PiRemoteServer, PiRemoteClient, DEFAULT_SERVER_PORT, generateServerToken, tokensMatch, normalizeHttpUrl, normalizeWsUrl, DEFAULT_PROJECT_CATALOG, normalizeProjectCatalog, applyProjectCatalogPatch, canonicalProjectKey, sameProject, projectDisplayName, isProjectLoaded, isProjectHidden, projectGroupOf, resolveSessionProject, inheritSessionProjectEntry, renameProjectKeyInSettings, buildOrganizeProjectsPrompt, extractProjectBrief, extractIntentLine, pickIdleTabsToUnload, createEmptySyncedState, normalizeSyncedState, mergeSyncedStates, seedSyncedStateFromLegacy, projectMapFromSyncedState, acpTitlesFromSyncedState, sessionHostsFromSyncedState, setSyncedProjectCatalog, setSyncedSessionProject, setSyncedAcpTitle, setSyncedSessionHost, upsertKnownHost } =
+const { PiRpcClient, Requirements, resolveEnv, sharedPiEnvironment, environmentForShell, DEFAULT_SETTINGS, listSessions, splitHeader, splitPreviews, parseOptions, parseMultiSelect, parseElicitationFields, parsePiList, findRequired, manualInstallCommands, REQUIRED_PACKAGES, SKILLS_PACKAGE, OBSIDIAN_SKILLS, tasksFrom, TOOL_RENDERERS, vaultMcpServers, probeMcp, unusableMcpServers, hasLegacyMcpCommand, summarize, scopeModels, backendLabel, savedTabsFrom, panelsIn, extractBundledFiles, USER_AGENT_DIR, HARNESS_AGENT_DIR, prepareAgentDir, sessionDirFor, vaultSessionDirFor, migratePiSessionsToVault, disabled, enabled, isDisabled, loadsAllSkills, readPackageEntries, replacePackageEntry, splitTitle, markdownOf, commandAllowed, snapshotBefore, snapshotAfter, unchangedSince, transcriptMarkdown, resolveLinked, sessionDirs, activeBranchesOf, activePathOf, branchTurnsOf, cleanBranchSummary, entryIdOf, BRANCH_ANCHOR_TYPE, BRANCH_START_TYPE, buildSystemPrompt, extractProjectScope, lastInjectedProjectFromMessages, planProjectScopeInjection, DEFAULT_SHELL_TIMEOUT_SECONDS, TREE_COMMAND, rewordMessage, splitContext, withContext, SearchIndex, trimToolOutput, lineHash, formatHashlines, applyHashlineEdits, capMcpText, extractTouchedPath, runVerifyCommand, formatVerifyRetryPrompt, LoopGuard, appendFriction, buildRetroPrompt, buildHandoffPrompt, buildEvaluatorPrompt, parseTranscript, isTranscriptFinished, parentTranscriptReceivedFrom, findSubagentConversationIdInParent, resolveSubagentTranscriptPath, checkSubagentFinished, AcpClient, classifyAcpCommands, commandItemsOf, filterCommandItems, formatUnifiedDiff, buildPriorConversationContext, PiRemoteServer, PiRemoteClient, DEFAULT_SERVER_PORT, generateServerToken, tokensMatch, normalizeHttpUrl, normalizeWsUrl, DEFAULT_PROJECT_CATALOG, normalizeProjectCatalog, applyProjectCatalogPatch, canonicalProjectKey, sameProject, projectDisplayName, isProjectLoaded, isProjectHidden, projectGroupOf, resolveSessionProject, inheritSessionProjectEntry, renameProjectKeyInSettings, buildOrganizeProjectsPrompt, extractProjectBrief, extractIntentLine, pickIdleTabsToUnload, createEmptySyncedState, normalizeSyncedState, mergeSyncedStates, seedSyncedStateFromLegacy, projectMapFromSyncedState, acpTitlesFromSyncedState, sessionHostsFromSyncedState, setSyncedProjectCatalog, setSyncedSessionProject, setSyncedAcpTitle, setSyncedSessionHost, upsertKnownHost } =
 	await import(pathToFileURL(outfile).href);
 
 const withPrompt = process.argv.includes("--prompt");
@@ -2077,4 +2078,140 @@ check(!client.running && exitInfo?.expected === true, "stop() shuts pi down and 
 		"remote server: merge_synced_state exchanges and merges projects + session hosts across devices",
 	);
 	await syncServer.stop();
+}
+
+// ---- ACP slash commands & skills discovery, classification, async delivery, and `/` filtering
+{
+	const classified = classifyAcpCommands([
+		{ name: "goal", description: "Run until done." },
+		{ name: "compact", description: "Compact conversation." },
+		{ name: "flap-vault", description: "Organize Obsidian notes using FLAP." },
+		{ name: "obsidian-markdown", description: "Write Obsidian Flavored Markdown." },
+		{ name: "flap-vault", description: "Duplicate entry should be dropped." },
+		{ name: "   ", description: "Blank ignored." },
+		{ name: "usage", description: "Show usage." },
+	]);
+	check(
+		classified.length === 5 &&
+			classified.find((c) => c.name === "goal")?.source === "extension" &&
+			classified.find((c) => c.name === "compact")?.source === "extension" &&
+			classified.find((c) => c.name === "usage")?.source === "extension" &&
+			classified.find((c) => c.name === "flap-vault")?.source === "skill" &&
+			classified.find((c) => c.name === "obsidian-markdown")?.source === "skill",
+		"classifyAcpCommands: distinguishes built-in Agy commands from skills and deduplicates by name",
+	);
+
+	// Bare `/` lists every command & skill (no 8-item cutoff); `/skill` filters to skills even without skill: prefix.
+	const many = [
+		{ name: "reload", description: "Reload session.", source: "panel" },
+		{ name: "handoff", description: "Clean handoff.", source: "panel" },
+		{ name: "goal", description: "Run until done.", source: "extension" },
+		...Array.from({ length: 12 }, (_, i) => ({
+			name: `my-skill-${i}`,
+			description: i === 7 ? "Compose baroque guitar music." : `Skill number ${i}`,
+			source: "skill",
+		})),
+	];
+	const simpleMatch = (q) => (text) => {
+		const idx = text.toLowerCase().indexOf(q.toLowerCase());
+		return idx === -1 ? null : { score: -idx - (text.length - q.length) * 0.01 };
+	};
+	const allOnBareSlash = filterCommandItems(many, "", simpleMatch(""));
+	check(allOnBareSlash.length === many.length, "filterCommandItems: bare `/` lists all commands and skills without truncating at 8");
+	const skillFiltered = filterCommandItems(many, "skill:", simpleMatch("skill:"));
+	check(
+		skillFiltered.length === 12 &&
+			skillFiltered[0].label === "/my-skill-0" &&
+			skillFiltered[0].insert === "/my-skill-0 " &&
+			skillFiltered[0].badge === "skill",
+		"filterCommandItems: `/skill:` filters to ACP skills via alias while inserting `/<name> `",
+	);
+	const descFiltered = filterCommandItems(many, "baroque", simpleMatch("baroque"));
+	check(descFiltered.length === 1 && descFiltered[0].label === "/my-skill-7", "filterCommandItems: falls back to matching skill descriptions");
+
+	// Mock ACP binary: emits available_commands_update asynchronously AFTER session/new, and DURING session/load replay.
+	const fakeAcp = join(work, "fake-acp.mjs");
+	writeFileSync(
+		fakeAcp,
+		`#!/usr/bin/env node
+import readline from "readline";
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+rl.on("line", (line) => {
+	if (!line.trim()) return;
+	const msg = JSON.parse(line);
+	if (msg.method === "initialize") {
+		send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+	} else if (msg.method === "session/new") {
+		send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "acp-test-1", models: { availableModels: [{ modelId: "m1", name: "M1" }], currentModelId: "m1" } } });
+		setTimeout(() => {
+			send({
+				jsonrpc: "2.0",
+				method: "session/update",
+				params: {
+					sessionId: "acp-test-1",
+					update: {
+						sessionUpdate: "available_commands_update",
+						availableCommands: [
+							{ name: "plan", description: "Plan task." },
+							{ name: "obsidian-markdown", description: "Obsidian markdown skill." },
+						],
+					},
+				},
+			});
+		}, 25);
+	} else if (msg.method === "session/load") {
+		send({
+			jsonrpc: "2.0",
+			method: "session/update",
+			params: {
+				sessionId: msg.params.sessionId,
+				update: {
+					sessionUpdate: "available_commands_update",
+					availableCommands: [
+						{ name: "goal", description: "Goal command." },
+						{ name: "flap-vault", description: "FLAP vault skill." },
+					],
+				},
+			},
+		});
+		send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: msg.params.sessionId, models: { availableModels: [{ modelId: "m1", name: "M1" }], currentModelId: "m1" } } });
+	}
+});
+`,
+	);
+	chmodSync(fakeAcp, 0o755);
+
+	const acpNew = new AcpClient();
+	const receivedEvents = [];
+	acpNew.onEvent((e) => {
+		if (e.type === "commands_updated") receivedEvents.push(e.commands);
+	});
+	await acpNew.start({ binary: fakeAcp, args: [], cwd: work, env: process.env, skipPermissions: false });
+	// Wait briefly for the async post-session/new notification to arrive.
+	await new Promise((r) => setTimeout(r, 80));
+	const postNewCmds = await acpNew.getCommands();
+	check(
+		receivedEvents.length === 1 &&
+			postNewCmds.length === 2 &&
+			postNewCmds.some((c) => c.name === "obsidian-markdown" && c.source === "skill") &&
+			postNewCmds.some((c) => c.name === "plan" && c.source === "extension"),
+		"AcpClient: emits commands_updated when available_commands_update arrives after session/new",
+	);
+	await acpNew.stop();
+
+	const acpLoad = new AcpClient();
+	const loadEvents = [];
+	acpLoad.onEvent((e) => {
+		if (e.type === "commands_updated") loadEvents.push(e.commands);
+	});
+	await acpLoad.start({ binary: fakeAcp, args: [], cwd: work, env: process.env, sessionId: "acp-existing-1", skipPermissions: false });
+	const postLoadCmds = await acpLoad.getCommands();
+	check(
+		loadEvents.length === 1 &&
+			postLoadCmds.length === 2 &&
+			postLoadCmds.some((c) => c.name === "flap-vault" && c.source === "skill"),
+		"AcpClient: keeps available_commands_update emitted during session/load history replay",
+	);
+	await acpLoad.stop();
 }

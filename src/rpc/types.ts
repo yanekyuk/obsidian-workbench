@@ -180,6 +180,7 @@ export type RpcEvent =
 	| { type: "tool_execution_update"; toolCallId: string; toolName: string; partialResult: ToolResult }
 	| { type: "tool_execution_end"; toolCallId: string; toolName: string; result: ToolResult; isError: boolean; durationMs?: number }
 	| { type: "queue_update"; steering: string[]; followUp: string[] }
+	| { type: "commands_updated"; commands: SlashCommand[] }
 	| { type: "entry_appended"; entry: SessionEntry }
 	| { type: "compaction_start"; reason: string }
 	| { type: "compaction_end"; reason: string; aborted?: boolean; willRetry?: boolean; errorMessage?: string; result?: { tokensBefore?: number; estimatedTokensAfter?: number } | null }

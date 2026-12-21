@@ -1109,10 +1109,7 @@ export class ChatSession {
 					? { inheritFrom: { sessionFile: target, project: requestedProject, acpTitle: requestedTitle } }
 					: undefined,
 			);
-			const fromAgent = (await this.client.getCommands()).filter((c) => c.name !== TREE_COMMAND);
-			const panelCmds = this.client.capabilities.compaction ? PANEL_COMMANDS : PANEL_COMMANDS.filter((c) => c.name !== "compact");
-			this.suggest.commands = [...panelCmds.filter((c) => !fromAgent.some((p) => p.name === c.name)), ...fromAgent];
-			this.renderEmptyState();
+			this.applyAgentCommands(await this.client.getCommands());
 			if (this.backend === "pi") {
 				void this.plugin.refreshAdvisorModel(this.target);
 				void this.checkMcp(true);
@@ -1182,12 +1179,7 @@ export class ChatSession {
 		this.bannerEl.hide();
 		try {
 			await this.syncSession({ preserveDialogs: true });
-			if (!this.suggest.commands.length) {
-				const fromAgent = (await this.client.getCommands()).filter((c) => c.name !== TREE_COMMAND);
-				const panelCmds = this.client.capabilities.compaction ? PANEL_COMMANDS : PANEL_COMMANDS.filter((c) => c.name !== "compact");
-				this.suggest.commands = [...panelCmds.filter((c) => !fromAgent.some((p) => p.name === c.name)), ...fromAgent];
-				this.renderEmptyState();
-			}
+			this.applyAgentCommands(await this.client.getCommands());
 		} catch {
 			return;
 		} finally {
@@ -1606,7 +1598,9 @@ export class ChatSession {
 		this.autoGrow();
 		this.stickToBottom = true;
 		const command = text.match(/^\/(\S+)/)?.[1];
-		const isExtensionCommand = Boolean(command && this.suggest.commands.some((c) => c.name === command && c.source === "extension"));
+		const isExtensionCommand =
+			this.backend === "pi" &&
+			Boolean(command && this.suggest.commands.some((c) => c.name === command && c.source === "extension"));
 		if (isExtensionCommand) this.echoCommand(text);
 		// pi runs extension commands at any time, but turns prompts away while it compacts.
 		// Behind messages that are already waiting, a new one waits too, so the order holds.
@@ -1637,7 +1631,7 @@ export class ChatSession {
 	// Two rpiv commands draw a terminal overlay, which pi cannot show over RPC: there
 	// /advisor does nothing and /btw never returns. The panel answers them itself.
 	private runLocalCommand(text: string): boolean {
-		const compact = text.match(/^\/compact(?:\s+([\s\S]*))?$/);
+		const compact = this.client.capabilities.compaction ? text.match(/^\/compact(?:\s+([\s\S]*))?$/) : null;
 		if (compact) {
 			void this.compact(compact[1]?.trim());
 			return true;
@@ -2364,6 +2358,9 @@ export class ChatSession {
 				this.piQueue = { steering: e.steering, followUp: e.followUp };
 				this.renderQueue();
 				break;
+			case "commands_updated":
+				this.applyAgentCommands(e.commands);
+				break;
 			case "entry_appended":
 				if (e.entry.type === "custom" && e.entry.customType === "rpiv-todo-state") {
 					this.todos.set(tasksFrom(e.entry.data) ?? null);
@@ -2606,6 +2603,13 @@ export class ChatSession {
 		this.renderEmptyState();
 		this.stickToBottom = true;
 		this.keepScrolled();
+	}
+
+	private applyAgentCommands(raw: SlashCommand[]): void {
+		const fromAgent = raw.filter((c) => c.name !== TREE_COMMAND);
+		const panelCmds = this.client.capabilities.compaction ? PANEL_COMMANDS : PANEL_COMMANDS.filter((c) => c.name !== "compact");
+		this.suggest.commands = [...panelCmds.filter((c) => !fromAgent.some((p) => p.name === c.name)), ...fromAgent];
+		this.renderEmptyState();
 	}
 
 	private renderEmptyState(): void {

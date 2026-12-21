@@ -30,6 +30,49 @@ import type {
 	UiResponse,
 } from "./types";
 
+const ACP_BUILTIN_COMMANDS = new Set([
+	"goal",
+	"compact",
+	"schedule",
+	"browser",
+	"plan",
+	"grill-me",
+	"teamwork",
+	"learn",
+	"boost",
+	"swarm",
+	"usage",
+	"design-with-me",
+]);
+
+export function classifyAcpCommands(raw: unknown[]): SlashCommand[] {
+	const seen = new Set<string>();
+	const out: SlashCommand[] = [];
+	for (const entry of raw) {
+		if (!entry || typeof entry !== "object") continue;
+		const c = entry as { name?: unknown; description?: unknown; source?: unknown; kind?: unknown };
+		if (typeof c.name !== "string") continue;
+		const name = c.name.trim();
+		if (!name || seen.has(name)) continue;
+		seen.add(name);
+		const explicit = c.source ?? c.kind;
+		let source: SlashCommand["source"];
+		if (explicit === "skill" || explicit === "prompt" || explicit === "extension") {
+			source = explicit;
+		} else if (ACP_BUILTIN_COMMANDS.has(name)) {
+			source = "extension";
+		} else {
+			source = "skill";
+		}
+		out.push({
+			name,
+			description: typeof c.description === "string" ? c.description.trim() || undefined : undefined,
+			source,
+		});
+	}
+	return out;
+}
+
 interface PendingJsonRpc {
 	method: string;
 	resolve: (result: unknown) => void;
@@ -789,6 +832,13 @@ export class AcpClient implements AgentClient {
 		const update = (params.update ?? params) as Record<string, unknown>;
 		const kind = String(update.sessionUpdate ?? "");
 
+		if (kind === "available_commands_update") {
+			const raw = Array.isArray(update.availableCommands) ? update.availableCommands : [];
+			this.commands = classifyAcpCommands(raw);
+			this.emit({ type: "commands_updated", commands: this.commands });
+			return;
+		}
+
 		if (this.replayingHistory) {
 			if (kind === "user_message_chunk") {
 				const text = this.extractChunkText(update.content);
@@ -815,14 +865,6 @@ export class AcpClient implements AgentClient {
 					this.lastReplayRole = "assistant";
 				}
 			}
-			return;
-		}
-
-		if (kind === "available_commands_update") {
-			const raw = Array.isArray(update.availableCommands) ? update.availableCommands : [];
-			this.commands = raw
-				.filter((c): c is { name: string; description?: string } => typeof c?.name === "string")
-				.map((c) => ({ name: c.name, description: c.description, source: "extension" }));
 			return;
 		}
 
