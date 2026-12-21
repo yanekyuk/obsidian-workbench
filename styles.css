@@ -2563,6 +2563,261 @@ textarea.pi-input:active {
 	color: var(--text-accent);
 }
 
+/* ---- Mode & skill packs pill + calm progressive-disclosure popover ---- */
+
+.pi-mode-btn {
+	flex: 0 0 auto;
+	display: inline-flex;
+	align-items: center;
+	gap: 3px;
+	padding: var(--size-2-1) var(--size-2-3);
+}
+.pi-mode-btn .pi-mode-icon {
+	display: inline-flex;
+	align-items: center;
+}
+.pi-mode-btn .pi-mode-icon .svg-icon {
+	width: 13px;
+	height: 13px;
+}
+.pi-mode-btn .pi-mode-count {
+	font-size: var(--font-ui-smaller);
+	font-variant-numeric: tabular-nums;
+	line-height: 1;
+}
+.pi-mode-btn.is-opinionated {
+	color: var(--text-accent);
+}
+.pi-mode-btn.is-pending {
+	opacity: 0.7;
+}
+
+.pi-mode-popover {
+	position: absolute;
+	left: 0;
+	bottom: calc(100% + 6px);
+	width: min(290px, 100%);
+	max-height: 360px;
+	overflow-y: auto;
+	padding: var(--size-2-3);
+	z-index: var(--layer-popover, 30);
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--radius-m);
+	background: var(--background-primary);
+	box-shadow: var(--shadow-s);
+}
+
+.pi-mode-header {
+	padding-bottom: var(--size-2-2);
+	border-bottom: 1px solid var(--background-modifier-border-hover, var(--background-modifier-border));
+	margin-bottom: var(--size-2-2);
+}
+
+.pi-mode-seg {
+	display: grid;
+	grid-template-columns: 1fr 1fr;
+	gap: 2px;
+	padding: 2px;
+	border-radius: var(--radius-s);
+	background: var(--background-secondary);
+}
+
+.pi-mode-seg-btn {
+	all: unset;
+	box-sizing: border-box;
+	text-align: center;
+	padding: 4px 8px;
+	border-radius: calc(var(--radius-s) - 1px);
+	font-size: var(--font-ui-smaller);
+	color: var(--text-muted);
+	cursor: pointer;
+}
+.pi-mode-seg-btn:hover {
+	color: var(--text-normal);
+}
+.pi-mode-seg-btn.is-active {
+	background: var(--background-primary);
+	color: var(--text-normal);
+	font-weight: var(--font-medium);
+	box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+.pi-mode-body {
+	display: flex;
+	flex-direction: column;
+	gap: 1px;
+}
+
+.pi-mode-section-label {
+	padding: 6px 4px 2px;
+	font-size: 10px;
+	font-weight: var(--font-semibold);
+	letter-spacing: 0.04em;
+	text-transform: uppercase;
+	color: var(--text-faint);
+}
+.pi-mode-section-label:first-child {
+	padding-top: 2px;
+}
+.pi-mode-section-label.is-dimmed {
+	opacity: 0.55;
+}
+
+.pi-mode-row {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	padding: 4px;
+	border-radius: var(--radius-s);
+	min-height: 26px;
+}
+.pi-mode-row:hover {
+	background: var(--background-modifier-hover);
+}
+.pi-mode-row.is-dimmed {
+	opacity: 0.55;
+}
+.pi-mode-row.is-dimmed:hover {
+	opacity: 0.9;
+}
+
+.pi-mode-check {
+	margin: 0;
+	flex: 0 0 auto;
+	cursor: pointer;
+}
+
+.pi-mode-row-label {
+	all: unset;
+	flex: 1 1 auto;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	font-size: var(--font-ui-small);
+	color: var(--text-normal);
+	cursor: pointer;
+}
+
+.pi-mode-meta {
+	flex: 0 0 auto;
+	font-size: 11px;
+	color: var(--text-faint);
+	white-space: nowrap;
+}
+
+.pi-mode-expand {
+	flex: 0 0 auto;
+	padding: 2px;
+	color: var(--text-faint);
+}
+.pi-mode-expand .svg-icon {
+	width: 13px;
+	height: 13px;
+}
+
+.pi-mode-skills {
+	display: flex;
+	flex-direction: column;
+	gap: 1px;
+	padding: 2px 0 4px 22px;
+}
+
+.pi-mode-skill-row {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	padding: 2px 4px;
+	border-radius: var(--radius-s);
+}
+.pi-mode-skill-row:hover {
+	background: var(--background-modifier-hover);
+}
+.pi-mode-skill-row.is-dimmed {
+	opacity: 0.6;
+}
+
+.pi-mode-skill-name {
+	all: unset;
+	flex: 1 1 auto;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	font-size: var(--font-ui-smaller);
+	color: var(--text-muted);
+	cursor: pointer;
+}
+.pi-mode-skill-row:hover .pi-mode-skill-name {
+	color: var(--text-normal);
+}
+
+.pi-mode-backend-tag {
+	flex: 0 0 auto;
+	font-size: 10px;
+	padding: 0 4px;
+	border-radius: var(--radius-s);
+	color: var(--text-faint);
+	background: var(--background-secondary);
+}
+
+.pi-mode-archive-toggle {
+	all: unset;
+	display: flex;
+	align-items: center;
+	gap: 4px;
+	margin-top: 4px;
+	padding: 4px;
+	border-radius: var(--radius-s);
+	font-size: var(--font-ui-smaller);
+	color: var(--text-faint);
+	cursor: pointer;
+}
+.pi-mode-archive-toggle:hover {
+	color: var(--text-muted);
+	background: var(--background-modifier-hover);
+}
+.pi-mode-archive-toggle .pi-mode-chevron {
+	display: inline-flex;
+	align-items: center;
+}
+.pi-mode-archive-toggle .svg-icon {
+	width: 12px;
+	height: 12px;
+}
+
+.pi-mode-footer {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	margin-top: var(--size-2-2);
+	padding-top: var(--size-2-2);
+	border-top: 1px solid var(--background-modifier-border-hover, var(--background-modifier-border));
+	font-size: var(--font-ui-smaller);
+}
+
+.pi-mode-hint {
+	color: var(--text-faint);
+}
+
+.pi-mode-default-btn {
+	all: unset;
+	font-size: var(--font-ui-smaller);
+	color: var(--text-accent);
+	cursor: pointer;
+}
+.pi-mode-default-btn:hover {
+	text-decoration: underline;
+}
+
+.pi-mode-empty {
+	padding: var(--size-2-2) var(--size-2-1);
+	font-size: var(--font-ui-smaller);
+	color: var(--text-muted);
+	line-height: 1.4;
+}
+
+
 /* On touch devices there is no hover, so keep action buttons visible. */
 .is-mobile .pi-msg-actions,
 .is-mobile .pi-session-more,

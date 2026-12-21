@@ -56,6 +56,7 @@ export { capMcpText } from ${JSON.stringify(join(root, "src/mcpBridge.ts"))};
 export { extractTouchedPath, runVerifyCommand, formatVerifyRetryPrompt, LoopGuard, appendFriction, buildRetroPrompt, buildHandoffPrompt, buildEvaluatorPrompt } from ${JSON.stringify(join(root, "src/harness.ts"))};
 export { parseTranscript, isTranscriptFinished, parentTranscriptReceivedFrom, findSubagentConversationIdInParent, resolveSubagentTranscriptPath, checkSubagentFinished } from ${JSON.stringify(join(root, "src/view/SubagentModal.ts"))};
 export { AcpClient, classifyAcpCommands, formatUnifiedDiff, buildPriorConversationContext } from ${JSON.stringify(join(root, "src/rpc/AcpClient.ts"))};
+export { loadPackCatalog, parseProjectModeFrontmatter, seedTabModeState, setTabMode, togglePackInState, toggleSkillInState, resolveModeRuntime, formatModeDeltaBlock, packSkillsAsSlashCommands, parseModeCommand, describeModePill } from ${JSON.stringify(join(root, "src/modes.ts"))};
 export { commandItemsOf, filterCommandItems } from ${JSON.stringify(join(root, "src/view/ComposerSuggest.ts"))};
 export { PiRemoteServer } from ${JSON.stringify(join(root, "src/remote/server.ts"))};
 export { PiRemoteClient } from ${JSON.stringify(join(root, "src/remote/client.ts"))};
@@ -79,7 +80,7 @@ const obsidianStub = {
 };
 const outfile = join(work, "bundle.mjs");
 await esbuild.build({ entryPoints: [entry], bundle: true, platform: "node", format: "esm", outfile, logLevel: "error", plugins: [obsidianStub, bundledFiles] });
-const { PiRpcClient, Requirements, resolveEnv, sharedPiEnvironment, environmentForShell, DEFAULT_SETTINGS, listSessions, splitHeader, splitPreviews, parseOptions, parseMultiSelect, parseElicitationFields, parsePiList, findRequired, manualInstallCommands, REQUIRED_PACKAGES, SKILLS_PACKAGE, OBSIDIAN_SKILLS, tasksFrom, TOOL_RENDERERS, vaultMcpServers, probeMcp, unusableMcpServers, hasLegacyMcpCommand, summarize, scopeModels, backendLabel, savedTabsFrom, panelsIn, extractBundledFiles, USER_AGENT_DIR, HARNESS_AGENT_DIR, prepareAgentDir, sessionDirFor, vaultSessionDirFor, migratePiSessionsToVault, disabled, enabled, isDisabled, loadsAllSkills, readPackageEntries, replacePackageEntry, splitTitle, markdownOf, commandAllowed, snapshotBefore, snapshotAfter, unchangedSince, transcriptMarkdown, resolveLinked, sessionDirs, activeBranchesOf, activePathOf, branchTurnsOf, cleanBranchSummary, entryIdOf, BRANCH_ANCHOR_TYPE, BRANCH_START_TYPE, buildSystemPrompt, extractProjectScope, lastInjectedProjectFromMessages, planProjectScopeInjection, DEFAULT_SHELL_TIMEOUT_SECONDS, TREE_COMMAND, rewordMessage, splitContext, withContext, SearchIndex, trimToolOutput, lineHash, formatHashlines, applyHashlineEdits, capMcpText, extractTouchedPath, runVerifyCommand, formatVerifyRetryPrompt, LoopGuard, appendFriction, buildRetroPrompt, buildHandoffPrompt, buildEvaluatorPrompt, parseTranscript, isTranscriptFinished, parentTranscriptReceivedFrom, findSubagentConversationIdInParent, resolveSubagentTranscriptPath, checkSubagentFinished, AcpClient, classifyAcpCommands, commandItemsOf, filterCommandItems, formatUnifiedDiff, buildPriorConversationContext, PiRemoteServer, PiRemoteClient, DEFAULT_SERVER_PORT, generateServerToken, tokensMatch, normalizeHttpUrl, normalizeWsUrl, DEFAULT_PROJECT_CATALOG, normalizeProjectCatalog, applyProjectCatalogPatch, canonicalProjectKey, sameProject, projectDisplayName, isProjectLoaded, isProjectHidden, projectGroupOf, resolveSessionProject, inheritSessionProjectEntry, renameProjectKeyInSettings, buildOrganizeProjectsPrompt, extractProjectBrief, extractIntentLine, pickIdleTabsToUnload, createEmptySyncedState, normalizeSyncedState, mergeSyncedStates, seedSyncedStateFromLegacy, projectMapFromSyncedState, acpTitlesFromSyncedState, sessionHostsFromSyncedState, setSyncedProjectCatalog, setSyncedSessionProject, setSyncedAcpTitle, setSyncedSessionHost, upsertKnownHost } =
+const { PiRpcClient, Requirements, resolveEnv, sharedPiEnvironment, environmentForShell, DEFAULT_SETTINGS, listSessions, splitHeader, splitPreviews, parseOptions, parseMultiSelect, parseElicitationFields, parsePiList, findRequired, manualInstallCommands, REQUIRED_PACKAGES, SKILLS_PACKAGE, OBSIDIAN_SKILLS, tasksFrom, TOOL_RENDERERS, vaultMcpServers, probeMcp, unusableMcpServers, hasLegacyMcpCommand, summarize, scopeModels, backendLabel, savedTabsFrom, panelsIn, extractBundledFiles, USER_AGENT_DIR, HARNESS_AGENT_DIR, prepareAgentDir, sessionDirFor, vaultSessionDirFor, migratePiSessionsToVault, disabled, enabled, isDisabled, loadsAllSkills, readPackageEntries, replacePackageEntry, splitTitle, markdownOf, commandAllowed, snapshotBefore, snapshotAfter, unchangedSince, transcriptMarkdown, resolveLinked, sessionDirs, activeBranchesOf, activePathOf, branchTurnsOf, cleanBranchSummary, entryIdOf, BRANCH_ANCHOR_TYPE, BRANCH_START_TYPE, buildSystemPrompt, extractProjectScope, lastInjectedProjectFromMessages, planProjectScopeInjection, DEFAULT_SHELL_TIMEOUT_SECONDS, TREE_COMMAND, rewordMessage, splitContext, withContext, SearchIndex, trimToolOutput, lineHash, formatHashlines, applyHashlineEdits, capMcpText, extractTouchedPath, runVerifyCommand, formatVerifyRetryPrompt, LoopGuard, appendFriction, buildRetroPrompt, buildHandoffPrompt, buildEvaluatorPrompt, parseTranscript, isTranscriptFinished, parentTranscriptReceivedFrom, findSubagentConversationIdInParent, resolveSubagentTranscriptPath, checkSubagentFinished, AcpClient, classifyAcpCommands, loadPackCatalog, parseProjectModeFrontmatter, seedTabModeState, setTabMode, togglePackInState, toggleSkillInState, resolveModeRuntime, formatModeDeltaBlock, packSkillsAsSlashCommands, parseModeCommand, describeModePill, commandItemsOf, filterCommandItems, formatUnifiedDiff, buildPriorConversationContext, PiRemoteServer, PiRemoteClient, DEFAULT_SERVER_PORT, generateServerToken, tokensMatch, normalizeHttpUrl, normalizeWsUrl, DEFAULT_PROJECT_CATALOG, normalizeProjectCatalog, applyProjectCatalogPatch, canonicalProjectKey, sameProject, projectDisplayName, isProjectLoaded, isProjectHidden, projectGroupOf, resolveSessionProject, inheritSessionProjectEntry, renameProjectKeyInSettings, buildOrganizeProjectsPrompt, extractProjectBrief, extractIntentLine, pickIdleTabsToUnload, createEmptySyncedState, normalizeSyncedState, mergeSyncedStates, seedSyncedStateFromLegacy, projectMapFromSyncedState, acpTitlesFromSyncedState, sessionHostsFromSyncedState, setSyncedProjectCatalog, setSyncedSessionProject, setSyncedAcpTitle, setSyncedSessionHost, upsertKnownHost } =
 	await import(pathToFileURL(outfile).href);
 
 const withPrompt = process.argv.includes("--prompt");
@@ -2214,4 +2215,231 @@ rl.on("line", (line) => {
 		"AcpClient: keeps available_commands_update emitted during session/load history replay",
 	);
 	await acpLoad.stop();
+}
+
+// ---- Modes & toggleable skill packs: discovery, backend scoping, sticky toggles, prompt/delta & Mobile API
+{
+	const modeVault = join(work, "mode-vault");
+	mkdirSync(join(modeVault, ".agents/packs/tools/skills/daily-notes"), { recursive: true });
+	mkdirSync(join(modeVault, ".agents/packs/research-tools/skills/formal-logic"), { recursive: true });
+	mkdirSync(join(modeVault, ".agents/packs/research-tools/skills/citation-check"), { recursive: true });
+	mkdirSync(join(modeVault, ".agents/packs/epistemic/rules"), { recursive: true });
+	mkdirSync(join(modeVault, ".agents/packs/epistemic/skills/epistemic-hygiene"), { recursive: true });
+	mkdirSync(join(modeVault, ".agents/packs/epistemic/skills/hypothesis-building"), { recursive: true });
+	mkdirSync(join(modeVault, ".agents/packs/archive/skills/corpus-linguistics"), { recursive: true });
+
+	writeFileSync(
+		join(modeVault, ".agents/modes.json"),
+		JSON.stringify({
+			defaultMode: "functional",
+			defaultPacks: ["epistemic"],
+			packOrder: ["tools", "research-tools", "epistemic", "archive"],
+			opinionatedStance: "Be rigorous and direct.",
+		}),
+	);
+	writeFileSync(
+		join(modeVault, ".agents/packs/tools/pack.json"),
+		JSON.stringify({ label: "Utility & Media", kind: "functional", description: "Pure mechanical helpers." }),
+	);
+	writeFileSync(
+		join(modeVault, ".agents/packs/tools/skills/daily-notes/SKILL.md"),
+		`---\nname: daily-notes\ndescription: "Read and init daily notes."\n---\n# Daily Notes\n`,
+	);
+	writeFileSync(
+		join(modeVault, ".agents/packs/research-tools/pack.json"),
+		JSON.stringify({ label: "Research Tools", kind: "functional", skillBackends: { "citation-check": ["pi"] } }),
+	);
+	writeFileSync(
+		join(modeVault, ".agents/packs/research-tools/skills/formal-logic/SKILL.md"),
+		`---\nname: formal-logic\ndescription: "Z3 SMT solver."\n---\n`,
+	);
+	writeFileSync(
+		join(modeVault, ".agents/packs/research-tools/skills/citation-check/SKILL.md"),
+		`---\nname: citation-check\ndescription: "BibTeX & DOI check."\n---\n`,
+	);
+	writeFileSync(
+		join(modeVault, ".agents/packs/epistemic/pack.json"),
+		JSON.stringify({ label: "Epistemic", kind: "opinionated", description: "Anti-sycophancy and evidence discipline." }),
+	);
+	writeFileSync(
+		join(modeVault, ".agents/packs/epistemic/rules/AGENTS.md"),
+		`Always run Memory Firewall first.\n`,
+	);
+	writeFileSync(
+		join(modeVault, ".agents/packs/epistemic/skills/epistemic-hygiene/SKILL.md"),
+		`---\nname: epistemic-hygiene\ndescription: "Memory Firewall & CoVe."\n---\n`,
+	);
+	writeFileSync(
+		join(modeVault, ".agents/packs/epistemic/skills/hypothesis-building/SKILL.md"),
+		`---\nname: hypothesis-building\ndescription: "Falsifiable hypotheses."\n---\n`,
+	);
+	writeFileSync(
+		join(modeVault, ".agents/packs/archive/pack.json"),
+		JSON.stringify({ label: "Archived", kind: "functional", archived: true }),
+	);
+	writeFileSync(
+		join(modeVault, ".agents/packs/archive/skills/corpus-linguistics/SKILL.md"),
+		`---\nname: corpus-linguistics\ndescription: "Corpus analysis."\n---\n`,
+	);
+
+	const catalog = await loadPackCatalog(modeVault);
+	check(
+		catalog.packs.length === 4 &&
+			catalog.packs[0].id === "tools" &&
+			catalog.packs[2].id === "epistemic" &&
+			catalog.packs[3].id === "archive" &&
+			catalog.packs[3].archived === true,
+		"modes: loadPackCatalog discovers packs in packOrder with archived sorted last",
+	);
+
+	// Precedence: project frontmatter overrides vault default.
+	const seededDefault = seedTabModeState(catalog, null, null);
+	check(
+		seededDefault.mode === "functional" && seededDefault.enabledPacks.includes("epistemic"),
+		"modes: seedTabModeState respects modes.json defaultMode and sticky defaultPacks",
+	);
+	const fm = parseProjectModeFrontmatter({ "agent-mode": "opinionated", "agent-packs": ["epistemic", "research-tools"] });
+	const seededProject = seedTabModeState(catalog, null, fm);
+	check(
+		seededProject.mode === "opinionated" &&
+			seededProject.enabledPacks.includes("epistemic") &&
+			seededProject.enabledPacks.includes("research-tools"),
+		"modes: project frontmatter (agent-mode / agent-packs) seeds new tabs",
+	);
+
+	// Functional mode keeps opinionated packs OFF even when sticky-checked, while allowing functional tool packs!
+	const funcWithTools = togglePackInState(seededDefault, "research-tools", catalog, true);
+	check(
+		funcWithTools.mode === "functional" && funcWithTools.enabledPacks.includes("research-tools"),
+		"modes: enabling a functional tool pack keeps tab in Functional mode",
+	);
+	const resolvedFuncPi = resolveModeRuntime(catalog, funcWithTools, "pi");
+	const resolvedFuncAcp = resolveModeRuntime(catalog, funcWithTools, "acp");
+	check(
+		resolvedFuncPi.activeOpinionatedPacks.length === 0 &&
+			!resolvedFuncPi.systemPromptSection.includes("Memory Firewall") &&
+			resolvedFuncPi.activeSkills.map((s) => s.name).includes("citation-check") &&
+			resolvedFuncPi.activeSkills.map((s) => s.name).includes("formal-logic"),
+		"modes: Functional mode on Pi omits opinionated rules/skills while loading tool pack + Pi-only citation-check",
+	);
+	check(
+		resolvedFuncAcp.activeOpinionatedPacks.length === 0 &&
+			!resolvedFuncAcp.activeSkills.some((s) => s.name === "citation-check") &&
+			resolvedFuncAcp.activeSkills.some((s) => s.name === "formal-logic") &&
+			resolvedFuncAcp.systemPromptSection.includes("<active-pack-skills>"),
+		"modes: Functional mode on Agy excludes Pi-only citation-check and exposes active tool skills progressively",
+	);
+
+	// Sticky switch to Opinionated restores epistemic; unchecking one skill leaves the other intact.
+	let opState = setTabMode(funcWithTools, "opinionated", catalog, null);
+	opState = toggleSkillInState(opState, "epistemic", "hypothesis-building", catalog, "pi", false);
+	const resolvedOpPi = resolveModeRuntime(catalog, opState, "pi");
+	const resolvedOpAcp = resolveModeRuntime(catalog, opState, "acp");
+	check(
+		resolvedOpPi.activeOpinionatedPacks.length === 1 &&
+			resolvedOpPi.systemPromptSection.includes("Memory Firewall") &&
+			resolvedOpPi.systemPromptSection.includes("Be rigorous and direct.") &&
+			resolvedOpPi.activeSkills.some((s) => s.name === "epistemic-hygiene") &&
+			!resolvedOpPi.activeSkills.some((s) => s.name === "hypothesis-building") &&
+			!resolvedOpPi.systemPromptSection.includes("<active-pack-skills>"),
+		"modes: Opinionated mode on Pi injects rules + stance + checked skills only (without redundant ACP skill list)",
+	);
+	const acpSlash = packSkillsAsSlashCommands(resolvedOpAcp);
+	check(
+		acpSlash.some((c) => c.name === "epistemic-hygiene" && c.source === "skill") &&
+			!acpSlash.some((c) => c.name === "citation-check"),
+		"modes: packSkillsAsSlashCommands exposes active pack skills for Agy `/` completion",
+	);
+
+	// Switching back to Functional keeps enabledPacks sticky; checking an opinionated pack auto-flips to Opinionated.
+	const backToFunc = setTabMode(opState, "functional", catalog, null);
+	check(
+		backToFunc.mode === "functional" && backToFunc.enabledPacks.includes("epistemic"),
+		"modes: switching Opinionated -> Functional preserves sticky checked packs",
+	);
+	const autoFlipped = togglePackInState(
+		{ mode: "functional", enabledPacks: [], disabledSkills: {}, manualOverride: false },
+		"epistemic",
+		catalog,
+		true,
+	);
+	check(
+		autoFlipped.mode === "opinionated" && autoFlipped.enabledPacks.includes("epistemic"),
+		"modes: enabling an opinionated pack while Functional auto-switches to Opinionated",
+	);
+
+	// Mid-session Agy delta block wraps and strips cleanly without leaking into transcript text.
+	const delta = formatModeDeltaBlock(resolvedOpAcp);
+	const wrapped = withContext("Check this claim", { project: "[[Projects/Test]]", projectMode: "initial", modeDelta: delta });
+	const split = splitContext(wrapped);
+	const extracted = extractProjectScope(wrapped);
+	const reworded = rewordMessage(wrapped, "Edited claim");
+	check(
+		wrapped.includes("<agent-mode-update>") &&
+			split.text === "Check this claim" &&
+			extracted.present &&
+			extracted.project === "[[Projects/Test]]" &&
+			reworded.includes("<agent-mode-update>") &&
+			splitContext(reworded).text === "Edited claim",
+		"modes: <agent-mode-update> delta wraps cleanly and strips transparently in splitContext/extractProjectScope/rewordMessage",
+	);
+
+	// `/mode` command parser + calm pill formatting + SavedTab persistence.
+	check(
+		parseModeCommand("", catalog).kind === "open" &&
+			parseModeCommand("functional", catalog).kind === "set_mode" &&
+			parseModeCommand("+epistemic", catalog).kind === "toggle_pack" &&
+			parseModeCommand("status", catalog).kind === "status" &&
+			parseModeCommand("bogus", catalog).kind === "error",
+		"modes: parseModeCommand handles open, mode switches, +/-pack toggles, status, and unknown input",
+	);
+	const pillFunc = describeModePill(resolveModeRuntime(catalog, { mode: "functional", enabledPacks: [], disabledSkills: {}, manualOverride: false }, "pi"), false);
+	const pillOp = describeModePill(resolvedOpPi, true);
+	check(
+		!pillFunc.opinionated && pillFunc.label === "" && pillOp.opinionated && pillOp.label === "2·",
+		"modes: describeModePill keeps Functional icon-only and shows compact count + pending dot when active",
+	);
+	const restoredTabs = savedTabsFrom({
+		tabs: [{ sessionFile: "/tmp/s.jsonl", title: "T", backend: "pi", modeState: opState }],
+		active: 0,
+	});
+	check(
+		restoredTabs?.tabs[0]?.modeState?.mode === "opinionated" &&
+			restoredTabs.tabs[0].modeState.disabledSkills.epistemic?.includes("hypothesis-building"),
+		"modes: savedTabsFrom persists and restores per-tab modeState",
+	);
+
+	// Mobile remote API round-trip: list_packs + save_mode_defaults.
+	let savedRemoteDefaults = null;
+	const modeToken = generateServerToken();
+	const modeServer = new PiRemoteServer({
+		vaultName: () => "ModeVault",
+		vaultPath: () => modeVault,
+		enabledModelPatterns: async () => [],
+		sessionDirectories: () => [],
+		lastSessionFile: () => "",
+		heldSessionFiles: () => [],
+		isSessionHeld: () => false,
+		buildSpawnOptions: async () => ({ binary: "pi", args: [], cwd: modeVault, env: process.env }),
+		piCommand: async () => ({ binary: "pi", env: process.env, cwd: modeVault }),
+		installedPackages: async () => [],
+		trashSession: async () => {},
+		swapVersion: async (s) => s,
+		listPacks: async () => ({ catalog, defaults: savedRemoteDefaults }),
+		saveModeDefaults: async (d) => {
+			savedRemoteDefaults = d;
+		},
+	});
+	const modePort = await modeServer.start({ port: 0, bindHost: "127.0.0.1", token: modeToken });
+	const modeClient = new PiRemoteClient(() => ({ url: `ws://127.0.0.1:${modePort}`, token: modeToken }));
+	const remotePacks = await modeClient.listPacks();
+	await modeClient.saveModeDefaults({ mode: "opinionated", enabledPacks: ["epistemic"], disabledSkills: {} });
+	const remotePacksAfter = await modeClient.listPacks();
+	check(
+		remotePacks.catalog?.packs.length === 4 &&
+			remotePacksAfter.defaults?.mode === "opinionated" &&
+			remotePacksAfter.defaults.enabledPacks.includes("epistemic"),
+		"modes: remote server list_packs and save_mode_defaults round-trip for Obsidian Mobile parity",
+	);
+	await modeServer.stop();
 }

@@ -28,6 +28,19 @@ import { MarkdownBlock, ThinkingBlock, ToolCard, ToolGroup, formatActivityText, 
 import { ComposerSuggest } from "./ComposerSuggest";
 import { InlineDialogs, type DialogForm } from "./InlineDialogs";
 import { scopeModels } from "../models";
+import {
+	cloneTabModeState,
+	describeModePill,
+	formatModeDeltaBlock,
+	modeStatesEqual,
+	packMatchesBackend,
+	packSkillsAsSlashCommands,
+	parseModeCommand,
+	setTabMode,
+	togglePackInState,
+	type TabModeState,
+} from "../modes";
+import { ModePopover } from "./ModePopover";
 import { renderInline } from "./markdown";
 import { ModelPicker, pickOne, promptText } from "./modals";
 import { checkSubagentFinished, SubagentModal, type SubagentInfo } from "./SubagentModal";
@@ -71,6 +84,7 @@ const PANEL_COMMANDS: SlashCommand[] = [
 	{ name: "handoff", description: "Create a structured clean-context handoff contract in a fresh tab.", source: "panel" },
 	{ name: "brief", description: "Save or update a portable Agy/Pi conversation brief note in the Conversations folder.", source: "panel" },
 	{ name: "project", description: "Assign or switch this conversation's project scope. Optional: project name or 'clear'.", source: "panel" },
+	{ name: "mode", description: "Switch Functional / Opinionated mode or toggle skill packs (e.g. /mode +epistemic).", source: "panel" },
 	{ name: "evaluate", description: "Open a blind evaluator in a fresh tab (cross-backend) to audit recent changes.", source: "panel" },
 	{ name: "retro", description: "Inspect recorded friction events and propose permanent mechanical harness fixes.", source: "panel" },
 ];
@@ -227,6 +241,14 @@ export class ChatSession {
 	private inputEl!: HTMLTextAreaElement;
 	private modelBtn!: HTMLElement;
 	private thinkingBtn!: HTMLElement;
+	private modeBtn!: HTMLElement;
+	private modePopover!: ModePopover;
+	private modeState: TabModeState;
+	private hasSavedModeState = false;
+	private lastAppliedModeSig: string | null = null;
+	private pendingModeApply = false;
+	private pendingModeDelta: string | null = null;
+	private lastRawAgentCommands: SlashCommand[] = [];
 	private statsEl!: HTMLElement;
 	private compactBtn!: HTMLElement;
 	private stopBtn!: HTMLElement;
@@ -244,7 +266,14 @@ export class ChatSession {
 	constructor(
 		parent: HTMLElement,
 		private host: SessionHost,
-		initial: { sessionFile: string | null; title?: string; backend?: AgentBackend; project?: string | null; target?: ExecutionTarget },
+		initial: {
+			sessionFile: string | null;
+			title?: string;
+			backend?: AgentBackend;
+			project?: string | null;
+			target?: ExecutionTarget;
+			modeState?: TabModeState;
+		},
 	) {
 		this.backend = initial.backend ?? (initial.sessionFile?.startsWith("acp:") ? "acp" : host.plugin.settings.backend);
 		this.target = host.plugin.hasLocalFs ? (initial.target ?? host.plugin.defaultTarget) : "remote";
@@ -253,6 +282,12 @@ export class ChatSession {
 		this.savedTitle = initial.title ?? "";
 		this.pendingProject = normalizeProjectKey(initial.project);
 		this.projectLocked = Boolean(this.pendingProject);
+		if (initial.modeState) {
+			this.modeState = cloneTabModeState(initial.modeState);
+			this.hasSavedModeState = true;
+		} else {
+			this.modeState = host.plugin.seedModeStateForProject(this.pendingProject ?? host.plugin.activeProject);
+		}
 		this.shareNote = host.plugin.settings.includeActiveNote;
 		this.el = parent.createDiv({ cls: "pi-tab" });
 		this.el.hide();
@@ -325,7 +360,22 @@ export class ChatSession {
 			this.pendingProject = norm;
 			this.host.changed(this);
 		}
+		if (!this.modeState.manualOverride && !this.hasConversation) {
+			const seeded = this.plugin.seedModeStateForProject(norm);
+			if (!modeStatesEqual(seeded, this.modeState)) {
+				this.modeState = seeded;
+				this.renderModePill();
+				if (this.client.running && this.replaceable) {
+					const resolved = this.plugin.resolveModeForTab(this.modeState, this.backend);
+					if (resolved.signature !== this.lastAppliedModeSig) void this.applyPendingModeChange();
+				}
+			}
+		}
 		this.renderNoteChip();
+	}
+
+	get tabModeState(): TabModeState {
+		return cloneTabModeState(this.modeState);
 	}
 
 	async pickProject(): Promise<void> {
@@ -628,6 +678,24 @@ export class ChatSession {
 		this.modelBtn.addEventListener("click", () => void this.pickModel());
 		this.thinkingBtn = bar.createEl("button", { cls: "pi-pill clickable-icon", attr: { "aria-label": "Thinking level" } });
 		this.thinkingBtn.addEventListener("click", (evt) => void this.pickThinking(evt));
+		this.modeBtn = bar.createEl("button", {
+			cls: "pi-pill pi-mode-btn clickable-icon",
+			attr: { type: "button", "aria-label": "Mode: Functional" },
+		});
+		this.modePopover = new ModePopover(composer, this.modeBtn, {
+			catalog: () => this.plugin.packCatalog,
+			backend: () => this.backend,
+			state: () => this.modeState,
+			vaultDefaults: () => this.plugin.settings.modeDefaults,
+			projectHasDefaults: () => Boolean(this.plugin.readProjectModeFrontmatter(this.effectiveProjectScope())),
+			refreshCatalog: () => this.plugin.loadPackCatalogFresh(this.target),
+			onCommit: (next) => this.commitModeState(next),
+			onSaveDefault: async (defaults) => {
+				await this.plugin.saveModeDefaults(defaults, this.target);
+			},
+		});
+		this.component.register(() => this.modePopover.destroy());
+		this.modeBtn.addEventListener("click", () => this.modePopover.toggle());
 		this.statsEl = bar.createSpan({ cls: "pi-stats" });
 		this.compactBtn = bar.createEl("button", { cls: "pi-compact clickable-icon", attr: { "aria-label": "Compact context (/compact)" } });
 		setIcon(this.compactBtn, "fold-vertical");
@@ -732,13 +800,15 @@ export class ChatSession {
 		if (plan.inject && plan.project && (plan.mode === "initial" || plan.mode === "changed")) {
 			projectBrief = await readProjectBrief(this.app, plan.project);
 		}
+		const modeDelta = this.pendingModeDelta;
 		const ctx: PromptContext | null =
-			plan.inject || note
+			plan.inject || note || modeDelta
 				? {
 						project: plan.inject ? plan.project : null,
 						projectMode: plan.inject ? plan.mode : undefined,
 						projectBrief,
 						note,
+						modeDelta,
 					}
 				: null;
 		return { message: withContext(text, ctx), nextLastInjected: plan.nextLastInjected };
@@ -779,7 +849,58 @@ export class ChatSession {
 		this.modelBtn.setAttr("aria-label", model ? `Switch model (${model.provider}/${model.id})` : "Switch model");
 		this.thinkingBtn.setText(this.state?.thinkingLevel ?? "");
 		this.thinkingBtn.toggle(this.client.capabilities.thinkingLevels && Boolean(model?.reasoning));
+		this.renderModePill();
 		this.host.changed(this);
+	}
+
+	renderModePill(): void {
+		const catalog = this.plugin.packCatalog;
+		const hasToggleable = catalog.packs.some((p) => !p.baseline && packMatchesBackend(p, this.backend));
+		this.modeBtn.toggle(hasToggleable);
+		if (!hasToggleable) return;
+		const resolved = this.plugin.resolveModeForTab(this.modeState, this.backend);
+		const info = describeModePill(resolved, this.pendingModeApply);
+		this.modeBtn.empty();
+		setIcon(this.modeBtn.createSpan({ cls: "pi-mode-icon" }), "sliders-horizontal");
+		if (info.label) this.modeBtn.createSpan({ cls: "pi-mode-count", text: info.label });
+		this.modeBtn.toggleClass("is-opinionated", info.opinionated);
+		this.modeBtn.toggleClass("is-pending", this.pendingModeApply);
+		this.modeBtn.setAttr("aria-label", info.tooltip);
+	}
+
+	private commitModeState(next: TabModeState): void {
+		this.modeState = cloneTabModeState(next);
+		this.hasSavedModeState = true;
+		this.app.workspace.requestSaveLayout();
+		if (this.lastRawAgentCommands.length || this.backend === "acp") {
+			this.applyAgentCommands(this.lastRawAgentCommands);
+		}
+		const resolved = this.plugin.resolveModeForTab(this.modeState, this.backend);
+		if (!this.client.running) {
+			this.renderModePill();
+			return;
+		}
+		if (resolved.signature === this.lastAppliedModeSig) {
+			this.pendingModeApply = false;
+			this.renderModePill();
+			return;
+		}
+		if (!this.replaceable) {
+			this.pendingModeApply = true;
+			this.renderModePill();
+			return;
+		}
+		void this.applyPendingModeChange();
+	}
+
+	private async applyPendingModeChange(): Promise<void> {
+		this.pendingModeApply = false;
+		const resolved = this.plugin.resolveModeForTab(this.modeState, this.backend);
+		if (this.backend === "acp" && this.hasConversation) {
+			this.pendingModeDelta = formatModeDeltaBlock(resolved);
+		}
+		this.renderModePill();
+		await this.restart();
 	}
 
 	private stopSubagentPolling(): void {
@@ -1103,7 +1224,15 @@ export class ChatSession {
 				target && this.backend === "acp" ? (this.plugin.acpSessionTitle(target) ?? (this.savedTitle || null)) : null;
 			this.sessionFile = target;
 			if (this.state) this.state.sessionFile = target ?? undefined;
-			await this.client.start(await this.plugin.buildSpawnOptions(target, this.backend, this.target));
+			await this.plugin.ensurePackCatalog(this.target);
+			if (!this.hasSavedModeState && !this.modeState.manualOverride) {
+				this.modeState = this.plugin.seedModeStateForProject(requestedProject ?? this.effectiveProjectScope());
+			}
+			this.renderModePill();
+			await this.client.start(await this.plugin.buildSpawnOptions(target, this.backend, this.target, this.modeState));
+			this.lastAppliedModeSig = this.plugin.resolveModeForTab(this.modeState, this.backend).signature;
+			this.pendingModeApply = false;
+			this.renderModePill();
 			await this.syncSession(
 				target
 					? { inheritFrom: { sessionFile: target, project: requestedProject, acpTitle: requestedTitle } }
@@ -1610,8 +1739,10 @@ export class ChatSession {
 			return this.renderQueue();
 		}
 		const prevLastInjected = this.lastInjectedProject;
+		const prevModeDelta = this.pendingModeDelta;
 		const { message, nextLastInjected } = await this.buildOutgoingPrompt(text);
 		this.lastInjectedProject = nextLastInjected;
+		if (!text.startsWith("/")) this.pendingModeDelta = null;
 		try {
 			await this.client.prompt(message, { streamingBehavior: this.busy ? whileBusy : undefined, images });
 			// Extension commands can change anything (model, session name) without emitting events.
@@ -1621,6 +1752,7 @@ export class ChatSession {
 			}
 		} catch (err) {
 			this.lastInjectedProject = prevLastInjected;
+			this.pendingModeDelta = prevModeDelta;
 			this.inputEl.value = text;
 			this.attachments.restore(images);
 			this.autoGrow();
@@ -1666,6 +1798,11 @@ export class ChatSession {
 			else void this.setProject(arg, { lock: true }).then(() => new Notice(`Assigned tab to ${projectDisplayName(arg)}.`));
 			return true;
 		}
+		const modeCmd = text.match(/^\/mode(?:\s+([\s\S]*))?$/);
+		if (modeCmd) {
+			void this.runModeCommand(modeCmd[1] ?? "");
+			return true;
+		}
 		const evalMatch = text.match(/^\/evaluate(?:\s+(pi|agy|acp))?\s*$/i);
 		if (evalMatch) {
 			const arg = evalMatch[1]?.toLowerCase();
@@ -1678,6 +1815,39 @@ export class ChatSession {
 			return true;
 		}
 		return false;
+	}
+
+	private async runModeCommand(rawArgs: string): Promise<void> {
+		const catalog = await this.plugin.loadPackCatalogFresh(this.target);
+		const action = parseModeCommand(rawArgs, catalog);
+		if (action.kind === "open") {
+			await this.modePopover.open();
+			return;
+		}
+		if (action.kind === "error") {
+			new Notice(action.message);
+			return;
+		}
+		if (action.kind === "status") {
+			const resolved = this.plugin.resolveModeForTab(this.modeState, this.backend);
+			const active = resolved.activePacks.filter((p) => !p.baseline).map((p) => p.label);
+			const modeText = resolved.mode === "opinionated" ? "Opinionated" : "Functional";
+			new Notice(active.length ? `Mode: ${modeText} · ${active.join(", ")}` : `Mode: ${modeText} (baseline only)`);
+			return;
+		}
+		if (action.kind === "set_mode") {
+			const next = setTabMode(this.modeState, action.mode, catalog, this.plugin.settings.modeDefaults);
+			this.commitModeState(next);
+			new Notice(`Mode: ${action.mode === "opinionated" ? "Opinionated" : "Functional"}`);
+			return;
+		}
+		if (action.kind === "toggle_pack") {
+			const next = togglePackInState(this.modeState, action.packId, catalog, action.enabled);
+			const pack = catalog.packs.find((p) => p.id === action.packId);
+			const nowOn = next.enabledPacks.includes(action.packId) && (pack?.kind !== "opinionated" || next.mode === "opinionated");
+			this.commitModeState(next);
+			new Notice(`${pack?.label ?? action.packId}: ${nowOn ? "on" : "off"}`);
+		}
 	}
 
 	// Same choices and the same config file as rpiv-advisor's own /advisor picker.
@@ -2158,6 +2328,8 @@ export class ChatSession {
 					this.editedFilesThisTurn.size > 0
 				) {
 					void this.runVerifyOnStop();
+				} else if (this.pendingModeApply && this.replaceable) {
+					void this.applyPendingModeChange();
 				}
 				break;
 			case "message_start":
@@ -2606,7 +2778,15 @@ export class ChatSession {
 	}
 
 	private applyAgentCommands(raw: SlashCommand[]): void {
+		this.lastRawAgentCommands = raw;
 		const fromAgent = raw.filter((c) => c.name !== TREE_COMMAND);
+		if (this.backend === "acp") {
+			const resolved = this.plugin.resolveModeForTab(this.modeState, "acp");
+			const packCmds = packSkillsAsSlashCommands(resolved);
+			for (const cmd of packCmds) {
+				if (!fromAgent.some((existing) => existing.name === cmd.name)) fromAgent.push(cmd);
+			}
+		}
 		const panelCmds = this.client.capabilities.compaction ? PANEL_COMMANDS : PANEL_COMMANDS.filter((c) => c.name !== "compact");
 		this.suggest.commands = [...panelCmds.filter((c) => !fromAgent.some((p) => p.name === c.name)), ...fromAgent];
 		this.renderEmptyState();

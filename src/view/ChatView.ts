@@ -8,6 +8,7 @@ import type { ExecutionTarget } from "../syncedState";
 import { ChatSession, type SessionHost } from "./ChatSession";
 import { confirmAction } from "./modals";
 import { ProjectSwitcher } from "./ProjectSwitcher";
+import type { TabModeState } from "../modes";
 import { savedTabsFrom, type SavedTab } from "./savedTabs";
 import { SessionsDrawer, type DrawerMode } from "./SessionsDrawer";
 import { TabSwitcher, renderStatus, summarize } from "./TabSwitcher";
@@ -91,6 +92,7 @@ export class ChatView extends ItemView {
 				title: tab.title,
 				backend: tab.backend,
 				target: tab.target,
+				modeState: tab.tabModeState,
 			})),
 			active: this.active ? kept.indexOf(this.active) : 0,
 		};
@@ -566,7 +568,14 @@ export class ChatView extends ItemView {
 	}
 
 	private addTab(
-		initial: { sessionFile: string | null; title?: string; backend?: AgentBackend; project?: string | null; target?: ExecutionTarget },
+		initial: {
+			sessionFile: string | null;
+			title?: string;
+			backend?: AgentBackend;
+			project?: string | null;
+			target?: ExecutionTarget;
+			modeState?: TabModeState;
+		},
 		activate = true,
 	): ChatSession {
 		const tab = new ChatSession(this.tabsEl, this.sessionHost, initial);

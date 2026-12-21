@@ -1,4 +1,5 @@
 import * as obsidian from "obsidian";
+import type { ModeDefaults, PackCatalog } from "../modes";
 import type { InstalledPackage } from "../requirements";
 import type { AgentBackend } from "../rpc/AgentClient";
 import type { PiRemoteSpawnOptions } from "../rpc/PiRpcClient";
@@ -169,6 +170,14 @@ export class PiRemoteClient {
 	async swapVersion(snapshot: FileSnapshot): Promise<FileSnapshot> {
 		const res = await this.call<{ snapshot: FileSnapshot }>("swap_version", { snapshot });
 		return res.snapshot;
+	}
+
+	async listPacks(): Promise<{ catalog: PackCatalog | null; defaults: ModeDefaults | null }> {
+		return await this.call<{ catalog: PackCatalog | null; defaults: ModeDefaults | null }>("list_packs");
+	}
+
+	async saveModeDefaults(defaults: ModeDefaults | null): Promise<void> {
+		await this.call("save_mode_defaults", { defaults });
 	}
 
 	buildSpawnOptions(

@@ -9,6 +9,7 @@ import type { AgentBackend } from "./rpc/AgentClient";
 import type { FrictionEntry } from "./harness";
 import { DEFAULT_CONVERSATIONS_FOLDER } from "./conversationBriefs";
 import { DEFAULT_PROJECT_CATALOG, type ProjectCatalogConfig } from "./projectScope";
+import type { ModeDefaults } from "./modes";
 import type { ExecutionTarget } from "./syncedState";
 
 export interface PiAgentSettings {
@@ -38,6 +39,8 @@ export interface PiAgentSettings {
 	activeProject: string | null;
 	sessionProjects: Record<string, string>;
 	projectCatalog: ProjectCatalogConfig;
+	// Optional user-saved default mode & packs (overrides .agents/modes.json when non-null).
+	modeDefaults: ModeDefaults | null;
 	connectMcpOnStart: boolean;
 	browserControl: boolean;
 	// pi's obsidian_* tools: metadata cache, properties, commands.
@@ -99,6 +102,7 @@ export const DEFAULT_SETTINGS: PiAgentSettings = {
 	activeProject: null,
 	sessionProjects: {},
 	projectCatalog: DEFAULT_PROJECT_CATALOG,
+	modeDefaults: null,
 	connectMcpOnStart: true,
 	browserControl: false,
 	obsidianControl: true,

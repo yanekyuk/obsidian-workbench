@@ -58,6 +58,19 @@ import { promptCreateProject, promptOrganizeProjects } from "./view/ProjectModal
 import { resolveEnv } from "./env";
 import { unusableMcpServers } from "./mcp";
 import { modelsFlagPatterns, readEnabledModels } from "./models";
+import {
+	emptyPackCatalog,
+	loadPackCatalog,
+	normalizeModeDefaults,
+	parseProjectModeFrontmatter,
+	resolveModeRuntime,
+	seedTabModeState,
+	type ModeDefaults,
+	type PackCatalog,
+	type ProjectModeFrontmatter,
+	type ResolvedModeRuntime,
+	type TabModeState,
+} from "./modes";
 import { sharedPiEnvironment } from "./piEnvironment";
 import { buildSystemPrompt } from "./prompt";
 import { PiRemoteClient } from "./remote/client";
@@ -151,6 +164,67 @@ export default class PiAgentPlugin extends Plugin {
 	private syncedStateMtime = 0;
 	private syncedStateQueue: Promise<void> = Promise.resolve();
 	private remoteStateSyncInFlight = false;
+	private packCatalogCache: PackCatalog = emptyPackCatalog();
+	private packCatalogLoaded = false;
+
+	get packCatalog(): PackCatalog {
+		return this.packCatalogCache;
+	}
+
+	async loadPackCatalogFresh(target?: ExecutionTarget): Promise<PackCatalog> {
+		try {
+			if (this.useRemote(target)) {
+				const remote = await this.remoteClient.listPacks();
+				if (remote.catalog) this.packCatalogCache = remote.catalog;
+				if (remote.defaults !== undefined && this.isRemote) {
+					this.settings.modeDefaults = normalizeModeDefaults(remote.defaults);
+				}
+			} else if (this.hasLocalFs) {
+				this.packCatalogCache = await loadPackCatalog(this.vaultPath);
+			}
+			this.packCatalogLoaded = true;
+		} catch {
+			// Keep last known catalog on transient read/network errors.
+		}
+		return this.packCatalogCache;
+	}
+
+	async ensurePackCatalog(target?: ExecutionTarget): Promise<PackCatalog> {
+		if (!this.packCatalogLoaded) return await this.loadPackCatalogFresh(target);
+		return this.packCatalogCache;
+	}
+
+	readProjectModeFrontmatter(projectKey: string | null | undefined): ProjectModeFrontmatter | null {
+		const key = normalizeProjectKey(projectKey);
+		if (!key) return null;
+		const canonical = canonicalProjectKey(key, this.projectCatalog) ?? key;
+		const inner = canonical.replace(/^\[\[|\]\]$/g, "").split("|")[0]?.trim();
+		if (!inner) return null;
+		const file =
+			this.app.vault.getAbstractFileByPath(inner.endsWith(".md") ? inner : `${inner}.md`) ??
+			this.app.metadataCache.getFirstLinkpathDest(inner, "");
+		if (!(file instanceof TFile)) return null;
+		const fm = this.app.metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown> | undefined;
+		return parseProjectModeFrontmatter(fm);
+	}
+
+	seedModeStateForProject(projectKey: string | null | undefined): TabModeState {
+		const fm = this.readProjectModeFrontmatter(projectKey);
+		return seedTabModeState(this.packCatalogCache, this.settings.modeDefaults, fm);
+	}
+
+	async saveModeDefaults(defaults: ModeDefaults | null, target?: ExecutionTarget): Promise<void> {
+		this.settings.modeDefaults = defaults ? normalizeModeDefaults(defaults) : null;
+		await this.saveSettings();
+		if (this.useRemote(target)) {
+			await this.remoteClient.saveModeDefaults(this.settings.modeDefaults).catch(() => {});
+		}
+	}
+
+	resolveModeForTab(state: TabModeState | null | undefined, backend: AgentBackend): ResolvedModeRuntime {
+		const effective = state ?? this.seedModeStateForProject(this.activeProject);
+		return resolveModeRuntime(this.packCatalogCache, effective, backend);
+	}
 
 	scheduleIdleReap(delayMs = 800): void {
 		if (!this.hasLocalFs) return;
@@ -1099,8 +1173,8 @@ export default class PiAgentPlugin extends Plugin {
 				lastSessionFile: () => this.settings.lastSessionFile,
 				heldSessionFiles: () => this.heldSessionFiles(),
 				isSessionHeld: (file) => this.isSessionHeld(file),
-				buildSpawnOptions: (file, overrides) => this.buildLocalSpawnOptions(file, overrides),
-				buildAcpSpawnOptions: (file, overrides) => this.buildAcpSpawnOptions(file, overrides),
+				buildSpawnOptions: (file, overrides) => this.buildLocalSpawnOptions(file, overrides, true),
+				buildAcpSpawnOptions: (file, overrides) => this.buildAcpSpawnOptions(file, overrides, true),
 				piCommand: () => this.piCommand(),
 				installedPackages: () => this.requirements.installed(),
 				trashSession: (path) => shell.trashItem(path),
@@ -1114,6 +1188,14 @@ export default class PiAgentPlugin extends Plugin {
 						(cur) => mergeSyncedStates(cur, incoming),
 						{ pushRemote: false, refreshUi: true },
 					);
+				},
+				listPacks: async () => ({
+					catalog: await this.loadPackCatalogFresh("local"),
+					defaults: this.settings.modeDefaults,
+				}),
+				saveModeDefaults: async (defaults) => {
+					this.settings.modeDefaults = defaults ? normalizeModeDefaults(defaults) : null;
+					await this.saveSettings();
 				},
 				onSessionsChanged: () => this.chatViews().forEach((v) => v.refreshSessions()),
 			});
@@ -1829,6 +1911,7 @@ export default class PiAgentPlugin extends Plugin {
 		sessionFile: string | null,
 		backend: AgentBackend = this.settings.backend,
 		target?: ExecutionTarget,
+		modeState?: TabModeState,
 	): Promise<AgentSpawnOptions> {
 		if (this.useRemote(target)) {
 			const s = this.settings;
@@ -1842,20 +1925,25 @@ export default class PiAgentPlugin extends Plugin {
 					obsidianControl: s.obsidianControl,
 					trimToolOutput: s.trimToolOutput,
 					hashlineEdit: s.hashlineEdit,
+					...(modeState ? { modeState } : {}),
 				},
 				backend,
 			);
 		}
-		if (backend === "acp") return this.buildAcpSpawnOptions(sessionFile);
+		if (backend === "acp") return this.buildAcpSpawnOptions(sessionFile, modeState ? { modeState } : undefined);
 		const localSession =
 			sessionFile && !existsSync(sessionFile)
 				? (resolveLinked(normalizeSessionRef(sessionFile), this.sessionDirectories()) ?? sessionFile)
 				: sessionFile;
-		return this.buildLocalSpawnOptions(localSession);
+		return this.buildLocalSpawnOptions(localSession, modeState ? { modeState } : undefined);
 	}
 
-	private async buildAcpSpawnOptions(sessionFile: string | null, overrides?: RemoteSessionOverrides): Promise<AcpSpawnOptions> {
-		if (!overrides && sessionFile) await this.remoteServer?.reclaimDetachedSession(sessionFile);
+	private async buildAcpSpawnOptions(
+		sessionFile: string | null,
+		overrides?: RemoteSessionOverrides,
+		fromRemote = false,
+	): Promise<AcpSpawnOptions> {
+		if (!fromRemote && sessionFile) await this.remoteServer?.reclaimDetachedSession(sessionFile);
 		const s = this.settings;
 		const env = await resolveEnv();
 		const mcp = await this.mcpBridge.stdioConfig({
@@ -1865,6 +1953,8 @@ export default class PiAgentPlugin extends Plugin {
 		const sessionId = sessionFile?.startsWith("acp:") ? sessionFile.slice(4) : null;
 		const model = overrides?.model ?? s.model;
 		const addendum = overrides?.systemPromptAddendum ?? s.systemPromptAddendum;
+		await this.loadPackCatalogFresh("local");
+		const resolvedMode = this.resolveModeForTab(overrides?.modeState, "acp");
 		return {
 			binary: s.agyPath,
 			args: s.agyArgs.split(/\s+/).filter(Boolean),
@@ -1872,14 +1962,18 @@ export default class PiAgentPlugin extends Plugin {
 			env,
 			sessionId,
 			model: model || undefined,
-			systemPromptAppend: buildSystemPrompt(this.app.vault.getName(), addendum),
+			systemPromptAppend: buildSystemPrompt(this.app.vault.getName(), addendum, resolvedMode.systemPromptSection),
 			skipPermissions: s.agySkipPermissions,
 			mcpServers: mcp ? [mcp] : [],
 		};
 	}
 
-	private async buildLocalSpawnOptions(sessionFile: string | null, overrides?: RemoteSessionOverrides): Promise<PiSpawnOptions> {
-		if (!overrides && sessionFile) await this.remoteServer?.reclaimDetachedSession(sessionFile);
+	private async buildLocalSpawnOptions(
+		sessionFile: string | null,
+		overrides?: RemoteSessionOverrides,
+		fromRemote = false,
+	): Promise<PiSpawnOptions> {
+		if (!fromRemote && sessionFile) await this.remoteServer?.reclaimDetachedSession(sessionFile);
 		const s = this.settings;
 		const vault = this.vaultPath;
 		const addendum = overrides?.systemPromptAddendum ?? s.systemPromptAddendum;
@@ -1890,7 +1984,12 @@ export default class PiAgentPlugin extends Plugin {
 		const trimToolOutput = overrides?.trimToolOutput ?? s.trimToolOutput;
 		const hashlineEdit = overrides?.hashlineEdit ?? s.hashlineEdit;
 
-		const args: string[] = ["--append-system-prompt", buildSystemPrompt(this.app.vault.getName(), addendum)];
+		await this.loadPackCatalogFresh("local");
+		const resolvedMode = this.resolveModeForTab(overrides?.modeState, "pi");
+		const args: string[] = [
+			"--append-system-prompt",
+			buildSystemPrompt(this.app.vault.getName(), addendum, resolvedMode.systemPromptSection),
+		];
 		const extraTokens = extraArgs.split(/\s+/).filter(Boolean);
 		const hasExplicitSessionDir = extraTokens.some((t) => t === "--session-dir" || t.startsWith("--session-dir="));
 
@@ -1937,6 +2036,8 @@ export default class PiAgentPlugin extends Plugin {
 			const mcpConfig = join(vault, ".mcp.json");
 			if (!s.inherit.mcpServers && existsSync(mcpConfig) && packages.some((pkg) => basename(pkg.path) === MCP_ADAPTER)) args.push("--mcp-config", mcpConfig);
 		}
+		// Inject active pack skill directories individually so per-skill overrides work cleanly.
+		skillDirs.push(...resolvedMode.skillDirs);
 		for (const dir of new Set(skillDirs)) if (existsSync(dir)) args.push("--skill", dir);
 
 		// pi's browser_* tools for Obsidian's web viewer; the file is unpacked next to main.js (see bundled.ts).

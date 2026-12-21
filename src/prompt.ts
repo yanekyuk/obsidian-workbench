@@ -2,10 +2,11 @@ import { MarkdownView, type App } from "obsidian";
 
 const CONTEXT_TAG = "obsidian-context";
 const CONTEXT_RE = new RegExp(`^<${CONTEXT_TAG}>\\n([\\s\\S]*?)\\n</${CONTEXT_TAG}>\\n\\n`);
+const MODE_DELTA_RE = /^<agent-mode-update>\n[\s\S]*?\n<\/agent-mode-update>\n\n/;
 const MAX_SELECTION_CHARS = 8000;
 export const MAX_PROJECT_BRIEF_CHARS = 700;
 
-export function buildSystemPrompt(vaultName: string, userAddendum: string): string {
+export function buildSystemPrompt(vaultName: string, userAddendum: string, modeSection = ""): string {
 	const base = `You are running inside Obsidian as the "Agent Workbench" plugin. The working directory is the root of the user's vault "${vaultName}". Notes are Markdown files; the user sees your replies rendered as Obsidian Markdown in a side panel.
 
 - When you refer to a note, write it as a wikilink such as [[Folder/Note name]] so the user can click it. Wikilinks in the user's messages refer to vault files: [[Folder/Note]] is Folder/Note.md.
@@ -15,8 +16,12 @@ export function buildSystemPrompt(vaultName: string, userAddendum: string): stri
 - If required files, sources, or repositories are not located within the vault, ask the user which folder or repository to look in instead of scanning the machine.
 - Leave the vault's configuration folder (.obsidian) alone unless the user asks you to change it.
 - Keep replies compact; this panel is narrow.`;
+	const parts = [base];
+	const mode = modeSection.trim();
+	if (mode) parts.push(mode);
 	const extra = userAddendum.trim();
-	return extra ? `${base}\n\n${extra}` : base;
+	if (extra) parts.push(extra);
+	return parts.join("\n\n");
 }
 
 export interface ActiveContext {
@@ -31,6 +36,7 @@ export interface PromptContext {
 	projectMode?: ProjectScopeMode;
 	projectBrief?: string | null;
 	note?: ActiveContext | null;
+	modeDelta?: string | null;
 }
 
 export interface ProjectScopePlan {
@@ -70,7 +76,8 @@ export function planProjectScopeInjection(
 }
 
 export function extractProjectScope(message: string): { present: true; project: string | null } | { present: false } {
-	const match = message.match(CONTEXT_RE);
+	const stripped = message.replace(MODE_DELTA_RE, "");
+	const match = stripped.match(CONTEXT_RE);
 	if (!match) return { present: false };
 	const block = match[1];
 	const scopeMatch = block.match(/^Project scope(?: changed to)?: (.+)$/m);
@@ -123,43 +130,58 @@ export function withContext(message: string, ctx: ActiveContext | PromptContext 
 	const projectMode = isLegacy ? undefined : ctx.projectMode;
 	const projectBrief = isLegacy ? null : ctx.projectBrief?.trim() || null;
 	const note = isLegacy ? ctx : ctx.note ?? null;
+	const modeDelta = isLegacy ? null : ctx.modeDelta?.trim() || null;
 	const hasProjectLine = projectMode === "cleared" || Boolean(project);
-	if (!hasProjectLine && !note) return message;
-	const lines: string[] = [];
-	if (projectMode === "cleared") {
-		lines.push("Project scope cleared");
-	} else if (project) {
-		const label = projectMode === "changed" ? "Project scope changed to" : "Project scope";
-		lines.push(`${label}: ${project}`);
-		if (projectBrief) {
-			const clipped = projectBrief.length > MAX_PROJECT_BRIEF_CHARS;
-			lines.push(
-				"Project brief:",
-				clipped ? projectBrief.slice(0, MAX_PROJECT_BRIEF_CHARS).trimEnd() + "…" : projectBrief,
-			);
+	if (!hasProjectLine && !note && !modeDelta) return message;
+	const prefixParts: string[] = [];
+	if (modeDelta) prefixParts.push(modeDelta);
+	if (hasProjectLine || note) {
+		const lines: string[] = [];
+		if (projectMode === "cleared") {
+			lines.push("Project scope cleared");
+		} else if (project) {
+			const label = projectMode === "changed" ? "Project scope changed to" : "Project scope";
+			lines.push(`${label}: ${project}`);
+			if (projectBrief) {
+				const clipped = projectBrief.length > MAX_PROJECT_BRIEF_CHARS;
+				lines.push(
+					"Project brief:",
+					clipped ? projectBrief.slice(0, MAX_PROJECT_BRIEF_CHARS).trimEnd() + "…" : projectBrief,
+				);
+			}
 		}
-	}
-	if (note) {
-		lines.push(`Active note: ${note.path}`);
-		if (note.selection.trim()) {
-			const clipped = note.selection.length > MAX_SELECTION_CHARS;
-			lines.push("Selected text:", clipped ? note.selection.slice(0, MAX_SELECTION_CHARS) + "\n[selection truncated]" : note.selection);
+		if (note) {
+			lines.push(`Active note: ${note.path}`);
+			if (note.selection.trim()) {
+				const clipped = note.selection.length > MAX_SELECTION_CHARS;
+				lines.push("Selected text:", clipped ? note.selection.slice(0, MAX_SELECTION_CHARS) + "\n[selection truncated]" : note.selection);
+			}
 		}
+		prefixParts.push(`<${CONTEXT_TAG}>\n${lines.join("\n")}\n</${CONTEXT_TAG}>`);
 	}
-	return `<${CONTEXT_TAG}>\n${lines.join("\n")}\n</${CONTEXT_TAG}>\n\n${message}`;
+	return `${prefixParts.join("\n\n")}\n\n${message}`;
 }
 
 // A sent message with its words replaced, keeping the note context it went out with.
 export function rewordMessage(original: string, text: string): string {
-	const match = original.match(CONTEXT_RE);
-	if (!match || text.startsWith("/")) return text;
-	return match[0] + text;
+	if (text.startsWith("/")) return text;
+	let rest = original;
+	let prefix = "";
+	const delta = rest.match(MODE_DELTA_RE);
+	if (delta) {
+		prefix += delta[0];
+		rest = rest.slice(delta[0].length);
+	}
+	const ctx = rest.match(CONTEXT_RE);
+	if (ctx) prefix += ctx[0];
+	return prefix ? prefix + text : text;
 }
 
 // Inverse of withContext, for rendering stored user messages.
 export function splitContext(message: string): { text: string; notePath: string | null; hasSelection: boolean } {
-	const match = message.match(CONTEXT_RE);
-	if (!match) return { text: message, notePath: null, hasSelection: false };
+	const rest = message.replace(MODE_DELTA_RE, "");
+	const match = rest.match(CONTEXT_RE);
+	if (!match) return { text: rest, notePath: null, hasSelection: false };
 	const notePath = match[1].match(/^Active note: (.*)$/m)?.[1] ?? null;
-	return { text: message.slice(match[0].length), notePath, hasSelection: match[1].includes("\nSelected text:") };
+	return { text: rest.slice(match[0].length), notePath, hasSelection: match[1].includes("\nSelected text:") };
 }

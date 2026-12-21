@@ -1,3 +1,4 @@
+import { normalizeTabModeState, type TabModeState } from "../modes";
 import type { AgentBackend } from "../rpc/AgentClient";
 import type { ExecutionTarget } from "../syncedState";
 
@@ -6,20 +7,33 @@ export interface SavedTab {
 	title: string;
 	backend?: AgentBackend;
 	target?: ExecutionTarget;
+	modeState?: TabModeState;
 }
 
 // The tabs as the workspace layout keeps them. Older layouts held a single session.
 export function savedTabsFrom(state: unknown): { tabs: SavedTab[]; active: number } | null {
 	const saved = state as { tabs?: unknown; active?: unknown; sessionFile?: unknown; fresh?: unknown } | null;
 	if (Array.isArray(saved?.tabs)) {
-		const tabs = (saved.tabs as { sessionFile?: unknown; title?: unknown; backend?: unknown; target?: unknown }[])
+		const tabs = (
+			saved.tabs as {
+				sessionFile?: unknown;
+				title?: unknown;
+				backend?: unknown;
+				target?: unknown;
+				modeState?: unknown;
+			}[]
+		)
 			.filter((tab) => typeof tab?.sessionFile === "string")
-			.map((tab) => ({
-				sessionFile: tab.sessionFile as string,
-				title: typeof tab.title === "string" ? tab.title : "",
-				backend: tab.backend === "acp" || tab.backend === "pi" ? (tab.backend as AgentBackend) : undefined,
-				target: tab.target === "local" || tab.target === "remote" ? (tab.target as ExecutionTarget) : undefined,
-			}));
+			.map((tab) => {
+				const modeState = normalizeTabModeState(tab.modeState) ?? undefined;
+				return {
+					sessionFile: tab.sessionFile as string,
+					title: typeof tab.title === "string" ? tab.title : "",
+					backend: tab.backend === "acp" || tab.backend === "pi" ? (tab.backend as AgentBackend) : undefined,
+					target: tab.target === "local" || tab.target === "remote" ? (tab.target as ExecutionTarget) : undefined,
+					...(modeState ? { modeState } : {}),
+				};
+			});
 		return { tabs, active: typeof saved.active === "number" ? saved.active : 0 };
 	}
 	if (typeof saved?.sessionFile === "string") return { tabs: [{ sessionFile: saved.sessionFile, title: "" }], active: 0 };

@@ -6,6 +6,7 @@ import { join, resolve } from "path";
 import { StringDecoder } from "string_decoder";
 import { readAdvisorConfig, writeAdvisorConfig } from "../advisor";
 import { normalizeSessionRef } from "../conversationBriefs";
+import { normalizeModeDefaults, type ModeDefaults, type PackCatalog, type TabModeState } from "../modes";
 import { unusableMcpServers } from "../mcp";
 import { resolveLinked } from "../noteLink";
 import type { InstalledPackage } from "../requirements";
@@ -32,6 +33,7 @@ export interface RemoteSessionOverrides {
 	obsidianControl?: boolean;
 	trimToolOutput?: boolean;
 	hashlineEdit?: boolean;
+	modeState?: TabModeState;
 }
 
 export interface RemoteServerHost {
@@ -53,6 +55,8 @@ export interface RemoteServerHost {
 	swapVersion(snapshot: FileSnapshot): Promise<FileSnapshot>;
 	getSyncedState?(): Promise<SyncedWorkbenchState> | SyncedWorkbenchState;
 	mergeSyncedState?(incoming: SyncedWorkbenchState): Promise<SyncedWorkbenchState>;
+	listPacks?(): Promise<{ catalog: PackCatalog; defaults: ModeDefaults | null }>;
+	saveModeDefaults?(defaults: ModeDefaults | null): Promise<void>;
 	onSessionsChanged?(): void;
 }
 
@@ -370,6 +374,15 @@ export class PiRemoteServer {
 				const snap = payload.snapshot as FileSnapshot | undefined;
 				if (!snap) throw new Error("Missing file snapshot.");
 				return { snapshot: await this.host.swapVersion(snap) };
+			}
+			case "list_packs": {
+				if (!this.host.listPacks) return { catalog: null, defaults: null };
+				return await this.host.listPacks();
+			}
+			case "save_mode_defaults": {
+				const defaults = payload.defaults === null ? null : normalizeModeDefaults(payload.defaults);
+				if (this.host.saveModeDefaults) await this.host.saveModeDefaults(defaults);
+				return { saved: true };
 			}
 			default:
 				throw new Error(`Unknown API action: ${action}`);
