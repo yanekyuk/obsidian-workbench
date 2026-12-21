@@ -37,6 +37,8 @@ export interface PromptContext {
 	projectBrief?: string | null;
 	note?: ActiveContext | null;
 	modeDelta?: string | null;
+	/** Allow prepending `<agent-mode-update>` even when the message starts with `/` (e.g. Agy pack-skill invocations). */
+	allowSlashModeDelta?: boolean;
 }
 
 export interface ProjectScopePlan {
@@ -123,14 +125,21 @@ export function readActiveContext(app: App): ActiveContext | null {
 }
 
 export function withContext(message: string, ctx: ActiveContext | PromptContext | null): string {
-	// Slash commands must stay at the start of the message for pi to expand them.
-	if (!ctx || message.startsWith("/")) return message;
+	if (!ctx) return message;
 	const isLegacy = "path" in ctx;
+	const modeDelta = isLegacy ? null : ctx.modeDelta?.trim() || null;
+	// Slash commands must stay at the start of the message for Pi/Agy built-ins to expand them,
+	// unless the caller explicitly allows prepending a mode delta (e.g. Agy pack-skill prompts).
+	if (message.startsWith("/")) {
+		if (!isLegacy && ctx.allowSlashModeDelta && modeDelta) {
+			return `${modeDelta}\n\n${message}`;
+		}
+		return message;
+	}
 	const project = isLegacy ? null : ctx.project?.trim() || null;
 	const projectMode = isLegacy ? undefined : ctx.projectMode;
 	const projectBrief = isLegacy ? null : ctx.projectBrief?.trim() || null;
 	const note = isLegacy ? ctx : ctx.note ?? null;
-	const modeDelta = isLegacy ? null : ctx.modeDelta?.trim() || null;
 	const hasProjectLine = projectMode === "cleared" || Boolean(project);
 	if (!hasProjectLine && !note && !modeDelta) return message;
 	const prefixParts: string[] = [];

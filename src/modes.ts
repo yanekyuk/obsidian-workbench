@@ -680,16 +680,21 @@ export function resolveModeRuntime(
  */
 export function formatModeDeltaBlock(resolved: ResolvedModeRuntime): string {
 	const lines: string[] = [
-		`Mode switched to: ${resolved.mode === "opinionated" ? "Opinionated" : "Functional (non-opinionated)"}`,
+		`Mode is now: ${resolved.mode === "opinionated" ? "Opinionated" : "Functional (non-opinionated)"}`,
+		"This update replaces any earlier <opinionated-mode> and <active-pack-skills> blocks for this tab. Only the packs and skills listed below are currently active; treat any previously listed pack rules or skills omitted here as OFF and do not use them.",
 	];
 	if (resolved.mode === "functional") {
 		lines.push("All opinionated pack rules, stances, and opinionated skills are now OFF. Follow strictly functional vault rules.");
 	}
 	if (resolved.activeOpinionatedPacks.length) {
 		lines.push(`Active opinionated packs: ${resolved.activeOpinionatedPacks.map((p) => p.label).join(", ")}`);
+	} else if (resolved.mode === "opinionated") {
+		lines.push("Active opinionated packs: none.");
 	}
 	if (resolved.activeToolPacks.length) {
 		lines.push(`Active tool packs: ${resolved.activeToolPacks.map((p) => p.label).join(", ")}`);
+	} else {
+		lines.push("Active tool packs: none.");
 	}
 	if (resolved.systemPromptSection) {
 		lines.push("", resolved.systemPromptSection);
@@ -766,7 +771,7 @@ export function describeModePill(resolved: ResolvedModeRuntime, pending: boolean
 	const names = nonBaseline.map((p) => p.label).join(", ");
 	const modeLabel = opinionated ? "Opinionated" : "Functional";
 	const baseTooltip = names ? `Mode: ${modeLabel} · ${names}` : `Mode: ${modeLabel}`;
-	const tooltip = pending ? `${baseTooltip} (applies after turn)` : baseTooltip;
+	const tooltip = pending ? `${baseTooltip} (syncs on send)` : baseTooltip;
 	const label = count > 0 ? `${count}${pending ? "·" : ""}` : pending ? "·" : "";
 	return { opinionated, count, label, tooltip };
 }

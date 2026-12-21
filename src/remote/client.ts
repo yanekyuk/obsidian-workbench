@@ -1,4 +1,5 @@
 import * as obsidian from "obsidian";
+import type { BriefSuggestion } from "../conversationBriefs";
 import type { ModeDefaults, PackCatalog } from "../modes";
 import type { InstalledPackage } from "../requirements";
 import type { AgentBackend } from "../rpc/AgentClient";
@@ -178,6 +179,15 @@ export class PiRemoteClient {
 
 	async saveModeDefaults(defaults: ModeDefaults | null): Promise<void> {
 		await this.call("save_mode_defaults", { defaults });
+	}
+
+	async suggestBrief(opts: {
+		backend: AgentBackend;
+		input: string;
+		model?: { provider: string; id: string } | null;
+	}): Promise<BriefSuggestion | null> {
+		const res = await this.call<{ suggestion: BriefSuggestion | null }>("suggest_brief", opts);
+		return res.suggestion ?? null;
 	}
 
 	buildSpawnOptions(

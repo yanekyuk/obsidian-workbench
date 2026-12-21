@@ -38,6 +38,12 @@ export interface BriefDraft {
 	editedFiles: string[];
 }
 
+export interface BriefSuggestion {
+	title: string;
+	goal: string;
+	tags: string[];
+}
+
 export interface BriefMarkdownInput {
 	date: string;
 	updated: string;
@@ -75,6 +81,49 @@ export function todayStamp(date = new Date()): string {
 	const m = String(date.getMonth() + 1).padStart(2, "0");
 	const d = String(date.getDate()).padStart(2, "0");
 	return `${y}-${m}-${d}`;
+}
+
+export function dateTimeStamp(date = new Date()): string {
+	const h = String(date.getHours()).padStart(2, "0");
+	const min = String(date.getMinutes()).padStart(2, "0");
+	return `${todayStamp(date)} ${h}:${min}`;
+}
+
+const CONTINUATION_STAMP_RE = /(?:\s+(?:·\s*\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}|\(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}\)))+$/;
+const CONTINUE_HEADER_RE = /^Continue from conversation brief\s+\[\[([^\]|#]+?)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\](?:\s*\("([^"]+)"\))?\.?/i;
+const ORIENT_LINE_RE = /Orient directly from this brief[^\n]*/i;
+
+export function stripContinuationTimestamp(title: string): string {
+	return title.replace(CONTINUATION_STAMP_RE, "").trim();
+}
+
+export function formatBriefContinuationTitle(title: string, date = new Date()): string {
+	const base = stripContinuationTimestamp(stripDatePrefix(title.replace(/\s+/g, " ").trim())) || "Conversation brief";
+	return `${base} · ${dateTimeStamp(date)}`;
+}
+
+export function extractBriefContinuationInfo(text: string): { title: string; goal: string; focus: string } | null {
+	const trimmed = text.trim();
+	const match = trimmed.match(CONTINUE_HEADER_RE);
+	if (!match) return null;
+	const linkPath = match[1].trim();
+	const linkBase = linkPath.split("/").pop() ?? linkPath;
+	const rawTitle = (match[2] ?? "").trim() || stripDatePrefix(linkBase);
+	const title = stripContinuationTimestamp(stripDatePrefix(rawTitle)) || "Conversation brief";
+	const goalMatch = trimmed.match(/^-\s*\*\*Goal:\*\*\s*(.+)$/m);
+	const goal = goalMatch ? cleanSingleLine(goalMatch[1], 160) : "";
+
+	let focus = "";
+	const orient = trimmed.match(ORIENT_LINE_RE);
+	if (orient && orient.index !== undefined) {
+		const after = trimmed.slice(orient.index + orient[0].length).trim();
+		if (after) focus = cleanSingleLine(after, 160);
+	}
+	return { title, goal, focus };
+}
+
+export function extractBriefContinuationTitle(text: string): string | null {
+	return extractBriefContinuationInfo(text)?.title ?? null;
 }
 
 export function sanitizeFileName(name: string, maxChars = MAX_FILENAME_CHARS): string {
@@ -201,8 +250,16 @@ export function inferBriefDraft(opts: {
 		})
 		.filter(Boolean);
 
-	const title = sanitizeFileName(opts.title || cleanSingleLine(userTexts[0] ?? "", 64) || "Conversation brief");
-	const goal = cleanSingleLine(userTexts[0] ?? opts.title, 160);
+	const firstUser = userTexts[0] ?? "";
+	const contInfo = extractBriefContinuationInfo(firstUser);
+	const cleanedInputTitle = stripContinuationTimestamp(
+		extractBriefContinuationTitle(opts.title) ?? stripDatePrefix(opts.title.trim()),
+	);
+	const fallbackUserTitle = contInfo?.title || cleanSingleLine(firstUser, 64);
+	const title = sanitizeFileName(cleanedInputTitle || fallbackUserTitle || "Conversation brief");
+	const goal = contInfo
+		? contInfo.focus || contInfo.goal || contInfo.title
+		: cleanSingleLine(firstUser || cleanedInputTitle, 160);
 
 	const latestAssistant = assistantTexts[assistantTexts.length - 1] ?? "";
 	const decisions = latestAssistant
@@ -340,10 +397,134 @@ export function buildPolishBriefPrompt(briefPath: string): string {
 		`Please distill and polish the conversation brief at \`${briefPath}\` (${link}) based on our conversation so far.`,
 		"",
 		"Update the note directly with crisp, high-signal content so a fresh future Agy or Pi session can resume seamlessly:",
-		"- Keep existing frontmatter keys (`type`, `date`, `updated`, `status`, `backend`, `sessions`, `private`), and refine `goal`, `project`, and 2–5 concise `tags` if helpful.",
+		"- Keep existing frontmatter keys (`type`, `date`, `updated`, `status`, `backend`, `sessions`, `private`), and refine `goal` into a crisp, immediately recognizable 1-sentence summary (<= 140 chars), plus `project` and 2–5 concise `tags` if helpful.",
 		"- Tighten `## Goal`, `## Decisions & findings`, `## Open questions & next steps`, `## Dead ends`, and `## Key notes & files` (using Obsidian `[[wikilinks]]` for vault notes).",
 		"- Keep it scannable (~1 page, no raw transcript dump, no `# H1` heading since the file name is the title).",
 	].join("\n");
+}
+
+export const BRIEF_SUGGESTION_SYSTEM_PROMPT = `You name and summarize a chat session for an Obsidian conversation brief index.
+
+Return ONLY valid JSON with no markdown fences and no extra prose:
+{"title":"...","goal":"...","tags":["..."]}
+
+Rules:
+- title: 3 to 7 concrete words that make this thread instantly recognizable in a long list of briefs. Name the specific feature, bug, topic, note, or decision (e.g. "Agent Workbench brief title & skill scoping", "Vulkan frame pacing regression", "FLAP vault layout migration"). No date prefix, no quotes, no prefixes like "Brief:", "Summary:", or "Continue from".
+- goal: One crisp, specific sentence (max 140 characters) describing what this thread is trying to figure out, decide, or build.
+- tags: 2 to 4 short lowercase topic tags (letters, numbers, hyphens only, no #).
+- Do not call any tools.`;
+
+export function buildBriefSuggestionInput(opts: {
+	messages: AgentMessage[];
+	editedFiles: string[];
+	project?: string | null;
+	existingTitle?: string | null;
+	existingGoal?: string | null;
+	keyNotes?: string[];
+}): string {
+	const turns: Array<{ role: "User" | "Assistant"; text: string }> = [];
+	for (const msg of opts.messages) {
+		if (msg.role === "user") {
+			const raw = splitContext(contentText(msg.content)).text.trim();
+			if (!raw) continue;
+			const cont = extractBriefContinuationInfo(raw);
+			const text = cont
+				? [
+						`[Continued from brief "${cont.title}"]`,
+						cont.goal ? `Goal: ${cont.goal}` : "",
+						cont.focus ? `Focus: ${cont.focus}` : "",
+					]
+						.filter(Boolean)
+						.join(" ")
+				: raw;
+			turns.push({ role: "User", text });
+		} else if (msg.role === "assistant") {
+			const blocks = Array.isArray(msg.content) ? (msg.content as ContentBlock[]) : [];
+			const text = blocks
+				.filter((b): b is Extract<ContentBlock, { type: "text" }> => b.type === "text" && Boolean(b.text?.trim()))
+				.map((b) => b.text.trim())
+				.join("\n")
+				.trim();
+			if (text) turns.push({ role: "Assistant", text });
+		}
+	}
+
+	// Keep the opening turns and the most recent turns so long chats stay compact and fast.
+	const selected =
+		turns.length <= 8
+			? turns
+			: [...turns.slice(0, 3), ...turns.slice(-5)];
+
+	const sections: string[] = [];
+	if (opts.project) sections.push(`Project: ${opts.project}`);
+	if (opts.existingTitle) sections.push(`Current title: ${opts.existingTitle}`);
+	if (opts.existingGoal) sections.push(`Current goal: ${opts.existingGoal}`);
+	if (opts.keyNotes?.length) sections.push(`Referenced notes: ${opts.keyNotes.slice(0, 8).join(", ")}`);
+	if (opts.editedFiles.length) sections.push(`Edited files: ${opts.editedFiles.slice(0, 8).join(", ")}`);
+
+	const transcriptLines: string[] = [];
+	let budget = 4200;
+	for (const turn of selected) {
+		const clipped = turn.text.length > 700 ? `${turn.text.slice(0, 699).trimEnd()}…` : turn.text;
+		const line = `${turn.role}: ${clipped}`;
+		if (budget - line.length < 0 && transcriptLines.length >= 2) break;
+		transcriptLines.push(line);
+		budget -= line.length;
+	}
+	if (transcriptLines.length) {
+		sections.push("Conversation excerpt:\n" + transcriptLines.join("\n\n"));
+	}
+	return sections.join("\n\n");
+}
+
+export function parseBriefSuggestionResponse(raw: string): BriefSuggestion | null {
+	const cleaned = raw
+		.trim()
+		.replace(/^```(?:json)?\s*/i, "")
+		.replace(/\s*```$/i, "")
+		.trim();
+	if (!cleaned) return null;
+
+	const tryParse = (candidate: string): Record<string, unknown> | null => {
+		try {
+			const parsed: unknown = JSON.parse(candidate);
+			return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+				? (parsed as Record<string, unknown>)
+				: null;
+		} catch {
+			return null;
+		}
+	};
+
+	let obj = tryParse(cleaned);
+	if (!obj) {
+		const start = cleaned.indexOf("{");
+		const end = cleaned.lastIndexOf("}");
+		if (start !== -1 && end > start) {
+			obj = tryParse(cleaned.slice(start, end + 1));
+		}
+	}
+	if (!obj) return null;
+
+	const rawTitle = typeof obj.title === "string" ? obj.title : "";
+	const rawGoal = typeof obj.goal === "string" ? obj.goal : "";
+	const strippedTitle = stripContinuationTimestamp(
+		stripDatePrefix(
+			rawTitle
+				.replace(/^(?:brief|conversation brief|summary|continuation(?:\s+of|\s+from)?)\s*:\s*/i, "")
+				.trim(),
+		),
+	);
+	const title = sanitizeFileName(strippedTitle, MAX_FILENAME_CHARS);
+	const goal = cleanSingleLine(rawGoal, 160);
+	const tags = Array.isArray(obj.tags)
+		? parseTagInput(obj.tags.map((t) => String(t ?? "")).join(",")).slice(0, 5)
+		: typeof obj.tags === "string"
+			? parseTagInput(obj.tags).slice(0, 5)
+			: [];
+
+	if (!title && !goal) return null;
+	return { title, goal, tags };
 }
 
 // ---------------------------------------------------------------- Obsidian vault operations

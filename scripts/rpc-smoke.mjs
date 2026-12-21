@@ -64,7 +64,9 @@ export { DEFAULT_SERVER_PORT, generateServerToken, tokensMatch, normalizeHttpUrl
 export { DEFAULT_PROJECT_CATALOG, normalizeProjectCatalog, applyProjectCatalogPatch, canonicalProjectKey, sameProject, projectDisplayName, isProjectLoaded, isProjectHidden, projectGroupOf, resolveSessionProject, inheritSessionProjectEntry, renameProjectKeyInSettings, buildOrganizeProjectsPrompt, extractProjectBrief } from ${JSON.stringify(join(root, "src/projectScope.ts"))};
 export { extractIntentLine } from ${JSON.stringify(join(root, "src/view/blocks.ts"))};
 export { pickIdleTabsToUnload } from ${JSON.stringify(join(root, "src/view/idleReaper.ts"))};
-export { createEmptySyncedState, normalizeSyncedState, mergeSyncedStates, seedSyncedStateFromLegacy, projectMapFromSyncedState, acpTitlesFromSyncedState, sessionHostsFromSyncedState, setSyncedProjectCatalog, setSyncedSessionProject, setSyncedAcpTitle, setSyncedSessionHost, upsertKnownHost } from ${JSON.stringify(join(root, "src/syncedState.ts"))};`,
+export { createEmptySyncedState, normalizeSyncedState, mergeSyncedStates, seedSyncedStateFromLegacy, projectMapFromSyncedState, acpTitlesFromSyncedState, sessionHostsFromSyncedState, setSyncedProjectCatalog, setSyncedSessionProject, setSyncedAcpTitle, setSyncedSessionHost, upsertKnownHost } from ${JSON.stringify(join(root, "src/syncedState.ts"))};
+export { buildBriefSuggestionInput, buildContinuePrompt, extractBriefContinuationInfo, extractBriefContinuationTitle, formatBriefContinuationTitle, inferBriefDraft, parseBriefSuggestionResponse, stripContinuationTimestamp } from ${JSON.stringify(join(root, "src/conversationBriefs.ts"))};
+export { extractAgyPrintOutput, extractPiJsonOutput } from ${JSON.stringify(join(root, "src/briefSuggest.ts"))};`,
 );
 // sessions.ts reaches prompt.ts, which imports the Obsidian API; outside the app a stub will do.
 const obsidianStub = {
@@ -80,7 +82,7 @@ const obsidianStub = {
 };
 const outfile = join(work, "bundle.mjs");
 await esbuild.build({ entryPoints: [entry], bundle: true, platform: "node", format: "esm", outfile, logLevel: "error", plugins: [obsidianStub, bundledFiles] });
-const { PiRpcClient, Requirements, resolveEnv, sharedPiEnvironment, environmentForShell, DEFAULT_SETTINGS, listSessions, splitHeader, splitPreviews, parseOptions, parseMultiSelect, parseElicitationFields, parsePiList, findRequired, manualInstallCommands, REQUIRED_PACKAGES, SKILLS_PACKAGE, OBSIDIAN_SKILLS, tasksFrom, TOOL_RENDERERS, vaultMcpServers, probeMcp, unusableMcpServers, hasLegacyMcpCommand, summarize, scopeModels, backendLabel, savedTabsFrom, panelsIn, extractBundledFiles, USER_AGENT_DIR, HARNESS_AGENT_DIR, prepareAgentDir, sessionDirFor, vaultSessionDirFor, migratePiSessionsToVault, disabled, enabled, isDisabled, loadsAllSkills, readPackageEntries, replacePackageEntry, splitTitle, markdownOf, commandAllowed, snapshotBefore, snapshotAfter, unchangedSince, transcriptMarkdown, resolveLinked, sessionDirs, activeBranchesOf, activePathOf, branchTurnsOf, cleanBranchSummary, entryIdOf, BRANCH_ANCHOR_TYPE, BRANCH_START_TYPE, buildSystemPrompt, extractProjectScope, lastInjectedProjectFromMessages, planProjectScopeInjection, DEFAULT_SHELL_TIMEOUT_SECONDS, TREE_COMMAND, rewordMessage, splitContext, withContext, SearchIndex, trimToolOutput, lineHash, formatHashlines, applyHashlineEdits, capMcpText, extractTouchedPath, runVerifyCommand, formatVerifyRetryPrompt, LoopGuard, appendFriction, buildRetroPrompt, buildHandoffPrompt, buildEvaluatorPrompt, parseTranscript, isTranscriptFinished, parentTranscriptReceivedFrom, findSubagentConversationIdInParent, resolveSubagentTranscriptPath, checkSubagentFinished, AcpClient, classifyAcpCommands, loadPackCatalog, parseProjectModeFrontmatter, seedTabModeState, setTabMode, togglePackInState, toggleSkillInState, resolveModeRuntime, formatModeDeltaBlock, packSkillsAsSlashCommands, parseModeCommand, describeModePill, commandItemsOf, filterCommandItems, formatUnifiedDiff, buildPriorConversationContext, PiRemoteServer, PiRemoteClient, DEFAULT_SERVER_PORT, generateServerToken, tokensMatch, normalizeHttpUrl, normalizeWsUrl, DEFAULT_PROJECT_CATALOG, normalizeProjectCatalog, applyProjectCatalogPatch, canonicalProjectKey, sameProject, projectDisplayName, isProjectLoaded, isProjectHidden, projectGroupOf, resolveSessionProject, inheritSessionProjectEntry, renameProjectKeyInSettings, buildOrganizeProjectsPrompt, extractProjectBrief, extractIntentLine, pickIdleTabsToUnload, createEmptySyncedState, normalizeSyncedState, mergeSyncedStates, seedSyncedStateFromLegacy, projectMapFromSyncedState, acpTitlesFromSyncedState, sessionHostsFromSyncedState, setSyncedProjectCatalog, setSyncedSessionProject, setSyncedAcpTitle, setSyncedSessionHost, upsertKnownHost } =
+const { PiRpcClient, Requirements, resolveEnv, sharedPiEnvironment, environmentForShell, DEFAULT_SETTINGS, listSessions, splitHeader, splitPreviews, parseOptions, parseMultiSelect, parseElicitationFields, parsePiList, findRequired, manualInstallCommands, REQUIRED_PACKAGES, SKILLS_PACKAGE, OBSIDIAN_SKILLS, tasksFrom, TOOL_RENDERERS, vaultMcpServers, probeMcp, unusableMcpServers, hasLegacyMcpCommand, summarize, scopeModels, backendLabel, savedTabsFrom, panelsIn, extractBundledFiles, USER_AGENT_DIR, HARNESS_AGENT_DIR, prepareAgentDir, sessionDirFor, vaultSessionDirFor, migratePiSessionsToVault, disabled, enabled, isDisabled, loadsAllSkills, readPackageEntries, replacePackageEntry, splitTitle, markdownOf, commandAllowed, snapshotBefore, snapshotAfter, unchangedSince, transcriptMarkdown, resolveLinked, sessionDirs, activeBranchesOf, activePathOf, branchTurnsOf, cleanBranchSummary, entryIdOf, BRANCH_ANCHOR_TYPE, BRANCH_START_TYPE, buildSystemPrompt, extractProjectScope, lastInjectedProjectFromMessages, planProjectScopeInjection, DEFAULT_SHELL_TIMEOUT_SECONDS, TREE_COMMAND, rewordMessage, splitContext, withContext, SearchIndex, trimToolOutput, lineHash, formatHashlines, applyHashlineEdits, capMcpText, extractTouchedPath, runVerifyCommand, formatVerifyRetryPrompt, LoopGuard, appendFriction, buildRetroPrompt, buildHandoffPrompt, buildEvaluatorPrompt, parseTranscript, isTranscriptFinished, parentTranscriptReceivedFrom, findSubagentConversationIdInParent, resolveSubagentTranscriptPath, checkSubagentFinished, AcpClient, classifyAcpCommands, loadPackCatalog, parseProjectModeFrontmatter, seedTabModeState, setTabMode, togglePackInState, toggleSkillInState, resolveModeRuntime, formatModeDeltaBlock, packSkillsAsSlashCommands, parseModeCommand, describeModePill, commandItemsOf, filterCommandItems, formatUnifiedDiff, buildPriorConversationContext, PiRemoteServer, PiRemoteClient, DEFAULT_SERVER_PORT, generateServerToken, tokensMatch, normalizeHttpUrl, normalizeWsUrl, DEFAULT_PROJECT_CATALOG, normalizeProjectCatalog, applyProjectCatalogPatch, canonicalProjectKey, sameProject, projectDisplayName, isProjectLoaded, isProjectHidden, projectGroupOf, resolveSessionProject, inheritSessionProjectEntry, renameProjectKeyInSettings, buildOrganizeProjectsPrompt, extractProjectBrief, extractIntentLine, pickIdleTabsToUnload, createEmptySyncedState, normalizeSyncedState, mergeSyncedStates, seedSyncedStateFromLegacy, projectMapFromSyncedState, acpTitlesFromSyncedState, sessionHostsFromSyncedState, setSyncedProjectCatalog, setSyncedSessionProject, setSyncedAcpTitle, setSyncedSessionHost, upsertKnownHost, buildBriefSuggestionInput, buildContinuePrompt, extractBriefContinuationInfo, extractBriefContinuationTitle, formatBriefContinuationTitle, inferBriefDraft, parseBriefSuggestionResponse, stripContinuationTimestamp, extractAgyPrintOutput, extractPiJsonOutput } =
 	await import(pathToFileURL(outfile).href);
 
 const withPrompt = process.argv.includes("--prompt");
@@ -2442,4 +2444,159 @@ rl.on("line", (line) => {
 		"modes: remote server list_packs and save_mode_defaults round-trip for Obsidian Mobile parity",
 	);
 	await modeServer.stop();
+}
+
+// ---- Conversation briefs: continuation titles, model suggestion parsing, and mode delta replacement
+{
+	const fixedDate = new Date(2026, 11, 21, 20, 18);
+	const contTitle = formatBriefContinuationTitle("2026-12-20 Vulkan frame pacing", fixedDate);
+	check(
+		contTitle === "Vulkan frame pacing · 2026-12-21 20:18" &&
+			formatBriefContinuationTitle(contTitle, new Date(2026, 11, 22, 9, 5)) === "Vulkan frame pacing · 2026-12-22 09:05" &&
+			stripContinuationTimestamp("Vulkan frame pacing · 2026-12-21 20:18") === "Vulkan frame pacing",
+		"briefs: formatBriefContinuationTitle uses original title + datetime without stacking timestamps",
+	);
+
+	const continuePrompt =
+		buildContinuePrompt({
+			briefPath: "Conversations/2026-12-20 Vulkan frame pacing.md",
+			title: "Vulkan frame pacing",
+			goal: "Eliminate micro-stutter on swapchain present",
+			project: "[[Projects/Vulkan]]",
+			tags: ["vulkan"],
+			body: "## Decisions\n\nTried FIFO vs Mailbox.",
+		}) + "\n\nNow test present wait2 extension.";
+	const info = extractBriefContinuationInfo(continuePrompt);
+	check(
+		info?.title === "Vulkan frame pacing" &&
+			info?.goal === "Eliminate micro-stutter on swapchain present" &&
+			info?.focus === "Now test present wait2 extension." &&
+			extractBriefContinuationTitle(continuePrompt) === "Vulkan frame pacing",
+		"briefs: extractBriefContinuationInfo parses title, goal, and user focus from continuation prompts",
+	);
+
+	const draft = inferBriefDraft({
+		title: "Vulkan frame pacing · 2026-12-21 20:18",
+		messages: [
+			{ role: "user", content: continuePrompt },
+			{ role: "assistant", content: [{ type: "text", text: "Tested VK_KHR_present_wait2; pacing stabilized." }] },
+		],
+		editedFiles: [],
+	});
+	check(
+		draft.title === "Vulkan frame pacing" &&
+			!draft.title.startsWith("Continue from") &&
+			draft.goal === "Now test present wait2 extension.",
+		"briefs: inferBriefDraft strips continuation timestamps and avoids 'Continue from...' boilerplate",
+	);
+
+	const briefDir = join(work, "brief-history");
+	mkdirSync(briefDir);
+	writeFileSync(
+		join(briefDir, "cont.jsonl"),
+		JSON.stringify({ type: "session", version: 3, id: "c1", timestamp: "2026-12-21T00:00:00Z", cwd: "/v" }) +
+			"\n" +
+			JSON.stringify({ type: "message", id: "u1", parentId: null, message: { role: "user", content: continuePrompt } }) +
+			"\n",
+	);
+	const listedBriefHistory = await listSessions(briefDir);
+	check(
+		listedBriefHistory[0]?.title === "Vulkan frame pacing",
+		"briefs: listSessions falls back to original brief title instead of 'Continue from...'",
+	);
+
+	const parsedPlain = parseBriefSuggestionResponse('{"title":"Brief: Skill scoping live sync","goal":"Ensure Send always applies active packs.","tags":["skills","#workbench"]}');
+	const parsedFenced = parseBriefSuggestionResponse('Here is your JSON:\n```json\n{"title":"2026-12-21 Agy brief suggestions","goal":"Suggest scannable titles and goals in /brief.","tags":"brief, agy"}\n```');
+	check(
+		parsedPlain?.title === "Skill scoping live sync" &&
+			parsedPlain.goal === "Ensure Send always applies active packs." &&
+			parsedPlain.tags.includes("skills") &&
+			parsedPlain.tags.includes("workbench") &&
+			parsedFenced?.title === "Agy brief suggestions" &&
+			parsedFenced.tags.length === 2,
+		"briefs: parseBriefSuggestionResponse parses plain/fenced JSON and strips boilerplate prefixes",
+	);
+
+	const agyOut = extractAgyPrintOutput('{"result":"{\\"title\\":\\"Test\\",\\"goal\\":\\"Goal\\"}","session_id":"abc-123"}');
+	const piOut = extractPiJsonOutput(
+		'{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"{\\"title\\":\\"Pi\\""}}\n' +
+			'{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"{\\"title\\":\\"Pi Title\\",\\"goal\\":\\"Pi Goal\\"}"}]}}',
+	);
+	check(
+		agyOut.conversationId === "abc-123" &&
+			parseBriefSuggestionResponse(agyOut.text)?.title === "Test" &&
+			!piOut.error &&
+			parseBriefSuggestionResponse(piOut.text)?.title === "Pi Title",
+		"briefs: extractAgyPrintOutput and extractPiJsonOutput parse CLI responses and capture Agy cleanup ID",
+	);
+
+	const suggestDigest = buildBriefSuggestionInput({
+		messages: [
+			{ role: "user", content: continuePrompt },
+			{ role: "assistant", content: [{ type: "text", text: "Switched to present wait2." }] },
+		],
+		editedFiles: ["src/swapchain.cpp"],
+		project: "[[Projects/Vulkan]]",
+	});
+	check(
+		suggestDigest.includes("Project: [[Projects/Vulkan]]") &&
+			suggestDigest.includes('[Continued from brief "Vulkan frame pacing"]') &&
+			suggestDigest.includes("Edited files: src/swapchain.cpp"),
+		"briefs: buildBriefSuggestionInput builds compact high-signal digest for model title/goal suggestion",
+	);
+
+	// Mode delta explicitly declares replacement and supports pack-skill slash prompts when opted in.
+	const emptyFuncDelta = formatModeDeltaBlock({
+		mode: "functional",
+		backend: "acp",
+		activePacks: [],
+		activeOpinionatedPacks: [],
+		activeToolPacks: [],
+		activeSkills: [],
+		skillDirs: [],
+		systemPromptSection: "",
+		signature: "sig-func",
+	});
+	const slashRegular = withContext("/compact", { modeDelta: emptyFuncDelta });
+	const slashPack = withContext("/daily-notes summarize today", { modeDelta: emptyFuncDelta, allowSlashModeDelta: true });
+	check(
+		emptyFuncDelta.includes("replaces any earlier <opinionated-mode> and <active-pack-skills>") &&
+			emptyFuncDelta.includes("Active tool packs: none.") &&
+			slashRegular === "/compact" &&
+			slashPack.startsWith("<agent-mode-update>") &&
+			splitContext(slashPack).text === "/daily-notes summarize today",
+		"modes: formatModeDeltaBlock enforces full replacement and allows pack-skill slash deltas while keeping native slash commands intact",
+	);
+
+	// Remote suggest_brief HTTP API round-trip.
+	const briefToken = generateServerToken();
+	const briefServer = new PiRemoteServer({
+		vaultName: () => "BriefVault",
+		vaultPath: () => work,
+		enabledModelPatterns: async () => [],
+		sessionDirectories: () => [],
+		lastSessionFile: () => "",
+		heldSessionFiles: () => [],
+		isSessionHeld: () => false,
+		buildSpawnOptions: async () => ({ binary: "pi", args: [], cwd: work, env: process.env }),
+		piCommand: async () => ({ binary: "pi", env: process.env, cwd: work }),
+		installedPackages: async () => [],
+		trashSession: async () => {},
+		swapVersion: async (s) => s,
+		suggestBrief: async ({ backend, input }) => ({
+			title: `${backend.toUpperCase()} brief title`,
+			goal: `Goal from ${input.slice(0, 20)}`,
+			tags: ["remote", "brief"],
+		}),
+	});
+	const briefPort = await briefServer.start({ port: 0, bindHost: "127.0.0.1", token: briefToken });
+	const briefClient = new PiRemoteClient(() => ({ url: `ws://127.0.0.1:${briefPort}`, token: briefToken }));
+	const remoteSuggestion = await briefClient.suggestBrief({ backend: "acp", input: "Conversation excerpt" });
+	check(
+		remoteSuggestion?.title === "ACP brief title" &&
+			remoteSuggestion.goal.startsWith("Goal from Conversation") &&
+			remoteSuggestion.tags.includes("remote"),
+		"briefs: remote server suggest_brief round-trips model suggestions for Mobile/remote clients",
+	);
+	await briefServer.stop();
 }

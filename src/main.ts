@@ -26,14 +26,17 @@ import {
 	appendSessionToBrief,
 	buildContinuePrompt,
 	findBriefForSession,
+	formatBriefContinuationTitle,
 	isConversationBrief,
 	listConversationBriefs,
 	normalizeFolderPath,
 	normalizeSessionRef,
 	readConversationBrief,
 	stripFrontmatter,
+	type BriefSuggestion,
 	type ConversationBrief,
 } from "./conversationBriefs";
+import { suggestBriefMetadata } from "./briefSuggest";
 import {
 	DEFAULT_PROJECT_CATALOG,
 	DEFAULT_PROJECT_FOLDERS,
@@ -1197,6 +1200,7 @@ export default class PiAgentPlugin extends Plugin {
 					this.settings.modeDefaults = defaults ? normalizeModeDefaults(defaults) : null;
 					await this.saveSettings();
 				},
+				suggestBrief: async (opts) => await this.suggestBriefMetadataForTab({ ...opts, target: "local" }),
 				onSessionsChanged: () => this.chatViews().forEach((v) => v.refreshSessions()),
 			});
 		}
@@ -1862,13 +1866,54 @@ export default class PiAgentPlugin extends Plugin {
 			tags: brief.tags,
 			body,
 		});
+		const continuationTitle = formatBriefContinuationTitle(brief.title);
 		await view.openFreshTabWithPrompt(prompt, {
 			backend,
 			autoSend: false,
 			briefFile: file,
 			project: briefProj ?? this.activeProject,
+			title: continuationTitle,
 		});
 		new Notice(`Brief loaded in a fresh ${backend === "acp" ? "Agy" : "Pi"} tab. Add your focus and press Enter.`);
+	}
+
+	async suggestBriefMetadataForTab(opts: {
+		backend: AgentBackend;
+		input: string;
+		model?: { provider: string; id: string } | null;
+		target?: ExecutionTarget;
+		signal?: AbortSignal;
+	}): Promise<BriefSuggestion | null> {
+		if (!opts.input.trim() || opts.signal?.aborted) return null;
+		if (this.useRemote(opts.target)) {
+			try {
+				return await this.remoteClient.suggestBrief({
+					backend: opts.backend,
+					input: opts.input,
+					model: opts.model ?? null,
+				});
+			} catch {
+				return null;
+			}
+		}
+		if (!this.hasLocalFs) return null;
+		const [piEnv, agyEnv] = await Promise.all([this.piEnv(), resolveEnv()]);
+		const piModel =
+			opts.backend === "pi" && opts.model && opts.model.provider !== "antigravity"
+				? opts.model
+				: null;
+		return await suggestBriefMetadata({
+			backend: opts.backend,
+			input: opts.input,
+			cwd: this.vaultPath,
+			piBinary: this.settings.piPath,
+			piEnv,
+			piModel,
+			agyBinary: this.settings.agyPath,
+			agyArgs: this.settings.agyArgs.split(/\s+/).filter(Boolean),
+			agyEnv,
+			signal: opts.signal,
+		});
 	}
 
 	async pickAndContinueBrief(backend: AgentBackend): Promise<void> {

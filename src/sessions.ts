@@ -1,5 +1,6 @@
 import { promises as fs } from "fs";
 import { basename, join, sep } from "path";
+import { extractBriefContinuationTitle } from "./conversationBriefs";
 import { splitContext } from "./prompt";
 
 export interface SessionSummary {
@@ -110,7 +111,9 @@ async function readTitle(path: string): Promise<{ title: string; named: boolean 
 		try {
 			const entry = JSON.parse(buffer.toString("utf8", start, end)) as { type?: string; message?: { role?: string; content?: unknown } };
 			if (entry.type === "message" && entry.message?.role === "user") {
-				const text = clean(splitContext(contentText(entry.message.content)).text);
+				const rawText = splitContext(contentText(entry.message.content)).text;
+				const contTitle = extractBriefContinuationTitle(rawText);
+				const text = clean(contTitle ?? rawText);
 				if (text) return { title: text, named: false };
 			}
 		} catch {

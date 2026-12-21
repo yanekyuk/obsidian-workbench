@@ -51,8 +51,10 @@ import { transcriptMarkdown } from "../exportNote";
 import { linkedSession, sessionLinkValue, writeLink } from "../noteLink";
 import {
 	appendSessionToBrief,
+	buildBriefSuggestionInput,
 	buildPolishBriefPrompt,
 	createConversationBriefFile,
+	extractBriefContinuationTitle,
 	findBriefForSession,
 	inferBriefDraft,
 	updateConversationBriefMeta,
@@ -139,7 +141,7 @@ export interface SessionHost {
 	sessionsChanged(): void;
 	closeDrawer(): void;
 	// Open a fresh empty tab prefilled (and optionally auto-sent) with a clean prompt.
-	openFreshTab(prompt: string, opts?: { backend?: AgentBackend; autoSend?: boolean }): void;
+	openFreshTab(prompt: string, opts?: { backend?: AgentBackend; autoSend?: boolean; briefFile?: TFile; project?: string | null; title?: string }): void;
 }
 
 type ActiveSubagent = SubagentInfo;
@@ -184,6 +186,10 @@ export class ChatSession {
 	private pendingLink: TFile | null = null;
 	// A conversation brief waiting to record this tab's session ID once assigned.
 	private pendingBrief: TFile | null = null;
+	// A session title (e.g. brief continuation title) waiting to be applied to the backend session.
+	private pendingSessionName: string | null = null;
+	// Pi writes the session .jsonl file on the first user message; re-apply the name after the first turn so it persists.
+	private pendingPiNamePersist: string | null = null;
 	// A project waiting to be saved once this tab gets a session file/ID.
 	private pendingProject: string | null = null;
 	// Once a tab has sent a message (or had its project explicitly set/cleared), stop
@@ -247,7 +253,7 @@ export class ChatSession {
 	private hasSavedModeState = false;
 	private lastAppliedModeSig: string | null = null;
 	private pendingModeApply = false;
-	private pendingModeDelta: string | null = null;
+	private modeSyncPromise: Promise<void> | null = null;
 	private lastRawAgentCommands: SlashCommand[] = [];
 	private statsEl!: HTMLElement;
 	private compactBtn!: HTMLElement;
@@ -364,10 +370,14 @@ export class ChatSession {
 			const seeded = this.plugin.seedModeStateForProject(norm);
 			if (!modeStatesEqual(seeded, this.modeState)) {
 				this.modeState = seeded;
+				if (this.lastRawAgentCommands.length || this.backend === "acp") {
+					this.applyAgentCommands(this.lastRawAgentCommands);
+				}
+				const resolved = this.plugin.resolveModeForTab(this.modeState, this.backend);
+				this.pendingModeApply = this.client.running && resolved.signature !== this.lastAppliedModeSig;
 				this.renderModePill();
-				if (this.client.running && this.replaceable) {
-					const resolved = this.plugin.resolveModeForTab(this.modeState, this.backend);
-					if (resolved.signature !== this.lastAppliedModeSig) void this.applyPendingModeChange();
+				if (this.client.running && this.replaceable && resolved.signature !== this.lastAppliedModeSig) {
+					void this.startModeSync();
 				}
 			}
 		}
@@ -689,6 +699,7 @@ export class ChatSession {
 			vaultDefaults: () => this.plugin.settings.modeDefaults,
 			projectHasDefaults: () => Boolean(this.plugin.readProjectModeFrontmatter(this.effectiveProjectScope())),
 			refreshCatalog: () => this.plugin.loadPackCatalogFresh(this.target),
+			onChange: (next) => this.updateModeStateDraft(next),
 			onCommit: (next) => this.commitModeState(next),
 			onSaveDefault: async (defaults) => {
 				await this.plugin.saveModeDefaults(defaults, this.target);
@@ -787,8 +798,17 @@ export class ChatSession {
 	private async buildOutgoingPrompt(
 		text: string,
 		noteOverride?: ActiveContext | null,
+		modeSync?: { modeDelta: string | null; allowSlashModeDelta: boolean },
 	): Promise<{ message: string; nextLastInjected: string | null | undefined }> {
+		const modeDelta = modeSync?.modeDelta ?? null;
+		const allowSlashModeDelta = Boolean(modeSync?.allowSlashModeDelta);
 		if (text.startsWith("/")) {
+			if (allowSlashModeDelta && modeDelta) {
+				return {
+					message: withContext(text, { modeDelta, allowSlashModeDelta: true }),
+					nextLastInjected: this.lastInjectedProject,
+				};
+			}
 			return { message: text, nextLastInjected: this.lastInjectedProject };
 		}
 		const scope = this.snapshotProjectOnSend();
@@ -800,7 +820,6 @@ export class ChatSession {
 		if (plan.inject && plan.project && (plan.mode === "initial" || plan.mode === "changed")) {
 			projectBrief = await readProjectBrief(this.app, plan.project);
 		}
-		const modeDelta = this.pendingModeDelta;
 		const ctx: PromptContext | null =
 			plan.inject || note || modeDelta
 				? {
@@ -868,7 +887,7 @@ export class ChatSession {
 		this.modeBtn.setAttr("aria-label", info.tooltip);
 	}
 
-	private commitModeState(next: TabModeState): void {
+	private updateModeStateDraft(next: TabModeState): void {
 		this.modeState = cloneTabModeState(next);
 		this.hasSavedModeState = true;
 		this.app.workspace.requestSaveLayout();
@@ -876,12 +895,23 @@ export class ChatSession {
 			this.applyAgentCommands(this.lastRawAgentCommands);
 		}
 		const resolved = this.plugin.resolveModeForTab(this.modeState, this.backend);
-		if (!this.client.running) {
+		this.pendingModeApply = this.client.running && resolved.signature !== this.lastAppliedModeSig;
+		this.renderModePill();
+	}
+
+	private commitModeState(next: TabModeState): void {
+		this.updateModeStateDraft(next);
+		if (!this.client.running) return;
+		const resolved = this.plugin.resolveModeForTab(this.modeState, this.backend);
+		if (resolved.signature === this.lastAppliedModeSig) {
+			this.pendingModeApply = false;
 			this.renderModePill();
 			return;
 		}
-		if (resolved.signature === this.lastAppliedModeSig) {
-			this.pendingModeApply = false;
+		// Active Agy sessions apply mode/skill updates via `<agent-mode-update>` on the next Send
+		// without needing a slow process restart or `session/load` replay.
+		if (this.backend === "acp" && this.hasConversation) {
+			this.pendingModeApply = true;
 			this.renderModePill();
 			return;
 		}
@@ -890,17 +920,123 @@ export class ChatSession {
 			this.renderModePill();
 			return;
 		}
-		void this.applyPendingModeChange();
+		void this.startModeSync();
 	}
 
-	private async applyPendingModeChange(): Promise<void> {
-		this.pendingModeApply = false;
-		const resolved = this.plugin.resolveModeForTab(this.modeState, this.backend);
-		if (this.backend === "acp" && this.hasConversation) {
-			this.pendingModeDelta = formatModeDeltaBlock(resolved);
+	private startModeSync(): Promise<void> {
+		if (this.modeSyncPromise) return this.modeSyncPromise;
+		const run = (async () => {
+			while (this.client.running && this.replaceable) {
+				const resolved = this.plugin.resolveModeForTab(this.modeState, this.backend);
+				if (resolved.signature === this.lastAppliedModeSig) {
+					this.pendingModeApply = false;
+					this.renderModePill();
+					break;
+				}
+				if (this.backend === "acp" && this.hasConversation) {
+					this.pendingModeApply = true;
+					this.renderModePill();
+					break;
+				}
+				this.pendingModeApply = false;
+				this.renderModePill();
+				if (this.backend === "acp" && !this.hasConversation) {
+					// Empty Agy sessions already hold an `acp:<id>` from initial `session/new`.
+					// Calling `session/load` would keep the old system prompt, so force a fresh `session/new`
+					// while preserving any pending brief continuation title.
+					const preservedTitle = this.pendingSessionName ?? this.state?.sessionName ?? (this.savedTitle || null);
+					if (preservedTitle) {
+						this.pendingSessionName = preservedTitle;
+						this.savedTitle = preservedTitle;
+					}
+					this.sessionFile = null;
+					if (this.state) this.state.sessionFile = undefined;
+					await this.restart(null);
+				} else {
+					await this.restart();
+				}
+				if (this.failed) break;
+			}
+		})();
+		this.modeSyncPromise = run.finally(() => {
+			if (this.modeSyncPromise === run) this.modeSyncPromise = null;
+		});
+		return this.modeSyncPromise;
+	}
+
+	private async ensureModeSyncedForSend(text: string): Promise<{
+		ok: boolean;
+		modeDelta: string | null;
+		allowSlashModeDelta: boolean;
+		appliedSig: string | null;
+	}> {
+		if (this.modePopover.isOpen) {
+			this.modePopover.close(true, { skipCommit: true });
 		}
-		this.renderModePill();
-		await this.restart();
+		if (this.modeSyncPromise) await this.modeSyncPromise;
+		if (this.connecting && this.startup) await this.startup;
+		await this.plugin.ensurePackCatalog(this.target);
+
+		if (!this.client.running) {
+			return { ok: false, modeDelta: null, allowSlashModeDelta: false, appliedSig: null };
+		}
+
+		const resolved = this.plugin.resolveModeForTab(this.modeState, this.backend);
+		if (resolved.signature === this.lastAppliedModeSig) {
+			this.pendingModeApply = false;
+			this.renderModePill();
+			return { ok: true, modeDelta: null, allowSlashModeDelta: false, appliedSig: null };
+		}
+
+		if (this.backend === "pi") {
+			if (!this.busy && this.replaceable) {
+				await this.startModeSync();
+				if (!this.client.running) {
+					return { ok: false, modeDelta: null, allowSlashModeDelta: false, appliedSig: null };
+				}
+			} else {
+				this.pendingModeApply = true;
+				this.renderModePill();
+			}
+			return { ok: true, modeDelta: null, allowSlashModeDelta: false, appliedSig: null };
+		}
+
+		// Agy (`acp`): empty tab restarts cleanly with a fresh `session/new` so systemPromptAppend is exact.
+		if (!this.hasConversation && !this.busy && this.replaceable) {
+			await this.startModeSync();
+			if (!this.client.running) {
+				return { ok: false, modeDelta: null, allowSlashModeDelta: false, appliedSig: null };
+			}
+			const after = this.plugin.resolveModeForTab(this.modeState, "acp");
+			if (after.signature === this.lastAppliedModeSig) {
+				return { ok: true, modeDelta: null, allowSlashModeDelta: false, appliedSig: null };
+			}
+		}
+
+		// Active Agy session: inject an explicit `<agent-mode-update>` replacement delta on this turn.
+		// Keep native Agy slash commands (e.g. `/compact`) at index 0; pack-skill slash prompts can carry the delta.
+		if (text.startsWith("/")) {
+			const cmd = text.match(/^\/(\S+)/)?.[1] ?? "";
+			const isNativeAgyCmd = Boolean(cmd && this.lastRawAgentCommands.some((c) => c.name === cmd));
+			if (isNativeAgyCmd) {
+				this.pendingModeApply = true;
+				this.renderModePill();
+				return { ok: true, modeDelta: null, allowSlashModeDelta: false, appliedSig: null };
+			}
+			return {
+				ok: true,
+				modeDelta: formatModeDeltaBlock(resolved),
+				allowSlashModeDelta: true,
+				appliedSig: resolved.signature,
+			};
+		}
+
+		return {
+			ok: true,
+			modeDelta: formatModeDeltaBlock(resolved),
+			allowSlashModeDelta: false,
+			appliedSig: resolved.signature,
+		};
 	}
 
 	private stopSubagentPolling(): void {
@@ -1200,8 +1336,8 @@ export class ChatSession {
 
 	// ---------------------------------------------------------------- lifecycle
 
-	// `session` is an explicit choice by the user; without it the tab resumes its own.
-	private async connect(session?: string): Promise<void> {
+	// `session` is an explicit choice by the user (`null` forces a fresh session); `undefined` resumes this tab's own.
+	private async connect(session?: string | null): Promise<void> {
 		this.started = true;
 		this.connecting = true;
 		this.failed = false;
@@ -1218,7 +1354,7 @@ export class ChatSession {
 		}
 		this.setActivity(this.isRemote ? `Starting ${this.backendLabel} on ${this.hostName}…` : `Starting ${this.backendLabel}…`);
 		try {
-			const target = session ?? this.resumeTarget();
+			const target = session === undefined ? this.resumeTarget() : session;
 			const requestedProject = target ? this.plugin.projectOfSession(target) : null;
 			const requestedTitle =
 				target && this.backend === "acp" ? (this.plugin.acpSessionTitle(target) ?? (this.savedTitle || null)) : null;
@@ -1238,6 +1374,14 @@ export class ChatSession {
 					? { inheritFrom: { sessionFile: target, project: requestedProject, acpTitle: requestedTitle } }
 					: undefined,
 			);
+			// Resuming an existing Agy session uses `session/load`, which keeps that session's original
+			// system prompt. Invalidate `lastAppliedModeSig` so the next Send always syncs the tab's
+			// currently selected mode & skills into the session via `<agent-mode-update>`.
+			if (this.backend === "acp" && target && this.hasConversation) {
+				this.lastAppliedModeSig = null;
+				this.pendingModeApply = true;
+				this.renderModePill();
+			}
 			this.applyAgentCommands(await this.client.getCommands());
 			if (this.backend === "pi") {
 				void this.plugin.refreshAdvisorModel(this.target);
@@ -1353,7 +1497,7 @@ export class ChatSession {
 		if (!this.failed) this.renderNotice(`${this.backendLabel} reloaded`);
 	}
 
-	async restart(session?: string): Promise<void> {
+	async restart(session?: string | null): Promise<void> {
 		await this.client.stop();
 		await this.connect(session);
 	}
@@ -1396,11 +1540,29 @@ export class ChatSession {
 		});
 		const scopedProj = this.effectiveProjectScope();
 		if (scopedProj) draft.project = scopedProj;
+		const suggestInput = buildBriefSuggestionInput({
+			messages,
+			editedFiles: [...this.editedFilesSession],
+			project: draft.project,
+			existingTitle: existing?.title ?? null,
+			existingGoal: existing?.goal ?? null,
+			keyNotes: draft.keyNotes,
+		});
 		const chosen = await promptConversationBrief(this.app, {
 			draft,
 			existing,
 			canPolish: this.client.running && !this.busy,
 			folder,
+			suggest: suggestInput
+				? (signal) =>
+						this.plugin.suggestBriefMetadataForTab({
+							backend: this.backend,
+							input: suggestInput,
+							model: this.state?.model ?? null,
+							target: this.target,
+							signal,
+						})
+				: undefined,
 		});
 		if (!chosen) return null;
 
@@ -1560,6 +1722,9 @@ export class ChatSession {
 		} finally {
 			this.verifying = false;
 			if (!this.busy) this.setActivity(null);
+			if (!this.busy && this.pendingModeApply && this.replaceable) {
+				void this.startModeSync();
+			}
 		}
 	}
 
@@ -1572,6 +1737,45 @@ export class ChatSession {
 		}
 		this.pendingBrief = null;
 		void appendSessionToBrief(this.app, brief, sessionFile, this.backend).then(() => this.host.sessionsChanged());
+	}
+
+	// Sets an initial title for a fresh tab (e.g. continuing from a previous brief) so the tab and
+	// history show `<original title> · YYYY-MM-DD HH:mm` instead of the raw prompt text.
+	setInitialSessionTitle(title: string): void {
+		const trimmed = title.trim();
+		if (!trimmed) return;
+		this.pendingSessionName = trimmed;
+		this.savedTitle = trimmed;
+		if (this.state && !this.state.sessionName) {
+			this.state = { ...this.state, sessionName: trimmed };
+		}
+		this.host.changed(this);
+		if (this.client.running) {
+			void this.flushPendingSessionName();
+		}
+	}
+
+	private async flushPendingSessionName(): Promise<void> {
+		const name = this.pendingSessionName;
+		if (!name || !this.client.running) return;
+		const sessionFile = this.state?.sessionFile ?? this.sessionFile;
+		try {
+			await this.client.setSessionName(name);
+			if (this.state) this.state = { ...this.state, sessionName: name };
+			if (this.backend === "acp") {
+				if (sessionFile) {
+					await this.plugin.setAcpSessionTitle(sessionFile, name);
+					this.pendingSessionName = null;
+				}
+			} else {
+				if (!this.hasConversation) this.pendingPiNamePersist = name;
+				this.pendingSessionName = null;
+			}
+			this.host.changed(this);
+			this.host.sessionsChanged();
+		} catch {
+			// Keep pendingSessionName so the next sync retries.
+		}
 	}
 
 	private async flushPendingBrief(): Promise<void> {
@@ -1640,13 +1844,14 @@ export class ChatSession {
 			this.linkToNote(note);
 		}
 		await this.flushPendingBrief();
+		await this.flushPendingSessionName();
 		if (this.state.sessionFile && this.state.sessionFile !== this.plugin.settings.lastSessionFile) {
 			this.plugin.settings.lastSessionFile = this.state.sessionFile;
 			await this.plugin.saveSettings();
 		}
 		this.todos.setHidden(this.plugin.hiddenTodosFor(this.sessionFile));
 		this.firstPrompt = "";
-		this.savedTitle = "";
+		this.savedTitle = this.pendingSessionName ?? "";
 		if (wasBusy && !this.state.isStreaming && !this.host.isShowing(this)) {
 			this.unread = true;
 		}
@@ -1717,7 +1922,8 @@ export class ChatSession {
 			this.autoGrow();
 			return;
 		}
-		if (!this.client.running) {
+		const modeSync = await this.ensureModeSyncedForSend(text);
+		if (!modeSync.ok || !this.client.running) {
 			new Notice(`${this.backendLabel} isn't running. Start it again with the panel's ↻ button.`);
 			return;
 		}
@@ -1739,12 +1945,15 @@ export class ChatSession {
 			return this.renderQueue();
 		}
 		const prevLastInjected = this.lastInjectedProject;
-		const prevModeDelta = this.pendingModeDelta;
-		const { message, nextLastInjected } = await this.buildOutgoingPrompt(text);
+		const { message, nextLastInjected } = await this.buildOutgoingPrompt(text, undefined, modeSync);
 		this.lastInjectedProject = nextLastInjected;
-		if (!text.startsWith("/")) this.pendingModeDelta = null;
 		try {
 			await this.client.prompt(message, { streamingBehavior: this.busy ? whileBusy : undefined, images });
+			if (modeSync.appliedSig) {
+				this.lastAppliedModeSig = modeSync.appliedSig;
+				this.pendingModeApply = false;
+				this.renderModePill();
+			}
 			// Extension commands can change anything (model, session name) without emitting events.
 			if (text.startsWith("/")) {
 				this.state = await this.client.getState();
@@ -1752,7 +1961,6 @@ export class ChatSession {
 			}
 		} catch (err) {
 			this.lastInjectedProject = prevLastInjected;
-			this.pendingModeDelta = prevModeDelta;
 			this.inputEl.value = text;
 			this.attachments.restore(images);
 			this.autoGrow();
@@ -2013,8 +2221,16 @@ export class ChatSession {
 		this.stickToBottom = true;
 		let branchAnchorId: string | null = null;
 		const prevLastInjected = this.lastInjectedProject;
+		const modeSync = await this.ensureModeSyncedForSend(text);
+		if (!modeSync.ok || !this.client.running) {
+			this.inputEl.value = text;
+			this.attachments.restore(images);
+			this.autoGrow();
+			new Notice(`${this.backendLabel} isn't running. Start it again with the panel's ↻ button.`);
+			return;
+		}
 		try {
-			const { message, nextLastInjected } = await this.buildOutgoingPrompt(text);
+			const { message, nextLastInjected } = await this.buildOutgoingPrompt(text, undefined, modeSync);
 			await this.client.startBranch();
 			const { entries, leafId } = await this.client.getEntries();
 			this.activeBranches = activeBranchesOf(entries, leafId);
@@ -2024,6 +2240,11 @@ export class ChatSession {
 			this.renderComposerMode();
 			this.lastInjectedProject = nextLastInjected;
 			await this.client.prompt(message, { images });
+			if (modeSync.appliedSig) {
+				this.lastAppliedModeSig = modeSync.appliedSig;
+				this.pendingModeApply = false;
+				this.renderModePill();
+			}
 		} catch (err) {
 			this.lastInjectedProject = prevLastInjected;
 			if (branchAnchorId) {
@@ -2106,6 +2327,8 @@ export class ChatSession {
 	async newSession(): Promise<void> {
 		this.clearSubagents();
 		this.pendingProject = null;
+		this.pendingSessionName = null;
+		this.pendingPiNamePersist = null;
 		this.projectLocked = false;
 		this.lastInjectedProject = undefined;
 		if (!this.client.running) {
@@ -2127,6 +2350,8 @@ export class ChatSession {
 		const prevProjectLocked = this.projectLocked;
 		const prevLastInjected = this.lastInjectedProject;
 		this.pendingProject = null;
+		this.pendingSessionName = null;
+		this.pendingPiNamePersist = null;
 		this.projectLocked = false;
 		this.lastInjectedProject = undefined;
 		this.sessionFile = path;
@@ -2142,6 +2367,23 @@ export class ChatSession {
 			const { cancelled } = await this.client.switchSession(path);
 			if (!cancelled) {
 				await this.syncSession();
+				const loadedProject = this.plugin.projectOfSession(path);
+				if (!this.modeState.manualOverride && loadedProject) {
+					const seeded = this.plugin.seedModeStateForProject(loadedProject);
+					if (!modeStatesEqual(seeded, this.modeState)) {
+						this.modeState = seeded;
+					}
+				}
+				if (this.backend === "acp") {
+					// Loaded Agy sessions keep their original system prompt; force a mode delta on next Send.
+					this.lastAppliedModeSig = null;
+					this.pendingModeApply = true;
+					this.applyAgentCommands(this.lastRawAgentCommands);
+				} else {
+					const resolved = this.plugin.resolveModeForTab(this.modeState, this.backend);
+					this.pendingModeApply = resolved.signature !== this.lastAppliedModeSig;
+				}
+				this.renderModePill();
 				return;
 			}
 		} catch (err) {
@@ -2162,6 +2404,8 @@ export class ChatSession {
 		if (!name?.trim()) return;
 		try {
 			const trimmed = name.trim();
+			this.pendingSessionName = null;
+			this.pendingPiNamePersist = null;
 			await this.client.setSessionName(trimmed);
 			if (this.backend === "acp" && this.heldSessionFile) {
 				await this.plugin.setAcpSessionTitle(this.heldSessionFile, trimmed);
@@ -2319,6 +2563,18 @@ export class ChatSession {
 				this.live = null;
 				void this.refreshStats();
 				if (!this.host.isShowing(this)) this.plugin.scheduleIdleReap();
+				if (this.pendingPiNamePersist && this.backend === "pi" && this.client.running && this.hasConversation) {
+					const persistName = this.pendingPiNamePersist;
+					this.pendingPiNamePersist = null;
+					void this.client
+						.setSessionName(persistName)
+						.then(() => {
+							if (this.state) this.state = { ...this.state, sessionName: persistName };
+							this.host.changed(this);
+							this.host.sessionsChanged();
+						})
+						.catch(() => {});
+				}
 				if (
 					!e.aborted &&
 					!this.verifying &&
@@ -2329,7 +2585,7 @@ export class ChatSession {
 				) {
 					void this.runVerifyOnStop();
 				} else if (this.pendingModeApply && this.replaceable) {
-					void this.applyPendingModeChange();
+					void this.startModeSync();
 				}
 				break;
 			case "message_start":
@@ -2820,7 +3076,8 @@ export class ChatSession {
 		}
 		const { text, notePath, hasSelection } = splitContext(contentText(message.content));
 		if (!this.firstPrompt && container === this.messagesEl) {
-			this.firstPrompt = text.replace(/\s+/g, " ").trim().slice(0, 60);
+			const contTitle = extractBriefContinuationTitle(text);
+			this.firstPrompt = (contTitle ?? text).replace(/\s+/g, " ").trim().slice(0, 60);
 			this.host.changed(this);
 		}
 		if (container === this.messagesEl) this.messagesEl.querySelector(".pi-empty")?.remove();

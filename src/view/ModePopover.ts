@@ -22,6 +22,7 @@ export interface ModePopoverHost {
 	vaultDefaults: () => ModeDefaults | null;
 	projectHasDefaults: () => boolean;
 	refreshCatalog: () => Promise<PackCatalog>;
+	onChange?: (next: TabModeState) => void;
 	onCommit: (next: TabModeState) => void;
 	onSaveDefault: (defaults: ModeDefaults) => Promise<void>;
 }
@@ -95,7 +96,7 @@ export class ModePopover {
 		}, 0);
 	}
 
-	close(commit = true): void {
+	close(commit = true, opts?: { skipCommit?: boolean }): void {
 		if (!this.openState) return;
 		this.openState = false;
 		this.el.hide();
@@ -111,9 +112,15 @@ export class ModePopover {
 		const initial = this.initial;
 		this.draft = null;
 		this.initial = null;
-		if (commit && draft && initial && !modeStatesEqual(draft, initial)) {
+		if (commit && !opts?.skipCommit && draft && initial && !modeStatesEqual(draft, initial)) {
 			this.host.onCommit(draft);
 		}
+	}
+
+	private applyDraft(next: TabModeState): void {
+		this.draft = next;
+		this.host.onChange?.(cloneTabModeState(next));
+		this.render();
 	}
 
 	destroy(): void {
@@ -138,8 +145,7 @@ export class ModePopover {
 				attr: { type: "button", role: "radio", "aria-checked": String(draft.mode === mode) },
 			});
 			btn.addEventListener("click", () => {
-				this.draft = setTabMode(draft, mode, catalog, this.host.vaultDefaults());
-				this.render();
+				this.applyDraft(setTabMode(draft, mode, catalog, this.host.vaultDefaults()));
 			});
 		};
 		makeSegBtn("functional", "Functional");
@@ -252,8 +258,7 @@ export class ModePopover {
 		cb.checked = active;
 		cb.indeterminate = partial;
 		cb.addEventListener("change", () => {
-			this.draft = togglePackInState(draft, pack.id, catalog, cb.checked);
-			this.render();
+			this.applyDraft(togglePackInState(draft, pack.id, catalog, cb.checked));
 		});
 
 		const labelBtn = row.createEl("button", {
@@ -262,8 +267,7 @@ export class ModePopover {
 			attr: { type: "button" },
 		});
 		labelBtn.addEventListener("click", () => {
-			this.draft = togglePackInState(draft, pack.id, catalog);
-			this.render();
+			this.applyDraft(togglePackInState(draft, pack.id, catalog));
 		});
 
 		const hasRules = Boolean(pack.rulesContent || pack.stance);
@@ -304,8 +308,7 @@ export class ModePopover {
 					});
 					sCb.checked = skillOn;
 					sCb.addEventListener("change", () => {
-						this.draft = toggleSkillInState(draft, pack.id, skill.name, catalog, backend, sCb.checked);
-						this.render();
+						this.applyDraft(toggleSkillInState(draft, pack.id, skill.name, catalog, backend, sCb.checked));
 					});
 					const sLabel = sRow.createEl("button", {
 						cls: "pi-mode-skill-name",
@@ -313,8 +316,7 @@ export class ModePopover {
 						attr: { type: "button" },
 					});
 					sLabel.addEventListener("click", () => {
-						this.draft = toggleSkillInState(draft, pack.id, skill.name, catalog, backend);
-						this.render();
+						this.applyDraft(toggleSkillInState(draft, pack.id, skill.name, catalog, backend));
 					});
 					if (skill.backends?.length === 1) {
 						sRow.createSpan({

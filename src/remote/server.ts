@@ -5,8 +5,8 @@ import { homedir, hostname, tmpdir } from "os";
 import { join, resolve } from "path";
 import { StringDecoder } from "string_decoder";
 import { readAdvisorConfig, writeAdvisorConfig } from "../advisor";
-import { normalizeSessionRef } from "../conversationBriefs";
-import { normalizeModeDefaults, type ModeDefaults, type PackCatalog, type TabModeState } from "../modes";
+import { normalizeSessionRef, type BriefSuggestion } from "../conversationBriefs";
+import { normalizeModeDefaults, normalizeTabModeState, type ModeDefaults, type PackCatalog, type TabModeState } from "../modes";
 import { unusableMcpServers } from "../mcp";
 import { resolveLinked } from "../noteLink";
 import type { InstalledPackage } from "../requirements";
@@ -57,7 +57,25 @@ export interface RemoteServerHost {
 	mergeSyncedState?(incoming: SyncedWorkbenchState): Promise<SyncedWorkbenchState>;
 	listPacks?(): Promise<{ catalog: PackCatalog; defaults: ModeDefaults | null }>;
 	saveModeDefaults?(defaults: ModeDefaults | null): Promise<void>;
+	suggestBrief?(opts: {
+		backend: AgentBackend;
+		input: string;
+		model?: { provider: string; id: string } | null;
+	}): Promise<BriefSuggestion | null>;
 	onSessionsChanged?(): void;
+}
+
+function remoteModeSignature(raw?: TabModeState): string {
+	const norm = normalizeTabModeState(raw);
+	if (!norm) return "";
+	const enabledPacks = [...new Set(norm.enabledPacks)].sort();
+	const disabledSkills = Object.fromEntries(
+		Object.entries(norm.disabledSkills)
+			.filter(([, list]) => list.length > 0)
+			.sort(([a], [b]) => a.localeCompare(b))
+			.map(([k, list]) => [k, [...new Set(list)].sort()]),
+	);
+	return JSON.stringify({ mode: norm.mode, enabledPacks, disabledSkills });
 }
 
 interface ActiveToolStream {
@@ -69,6 +87,7 @@ interface ActiveRemoteSession {
 	id: number;
 	backend: AgentBackend;
 	clientId: string;
+	modeSig: string;
 	sessionFile: string | null;
 	proc: ChildProcessWithoutNullStreams | null;
 	acp: AcpClient | null;
@@ -383,6 +402,18 @@ export class PiRemoteServer {
 				const defaults = payload.defaults === null ? null : normalizeModeDefaults(payload.defaults);
 				if (this.host.saveModeDefaults) await this.host.saveModeDefaults(defaults);
 				return { saved: true };
+			}
+			case "suggest_brief": {
+				if (!this.host.suggestBrief) return { suggestion: null };
+				const backend: AgentBackend = payload.backend === "acp" ? "acp" : "pi";
+				const input = typeof payload.input === "string" ? payload.input : "";
+				const rawModel = payload.model && typeof payload.model === "object" ? (payload.model as { provider?: unknown; id?: unknown }) : null;
+				const model =
+					rawModel && typeof rawModel.provider === "string" && typeof rawModel.id === "string"
+						? { provider: rawModel.provider, id: rawModel.id }
+						: null;
+				const suggestion = await this.host.suggestBrief({ backend, input, model });
+				return { suggestion };
 			}
 			default:
 				throw new Error(`Unknown API action: ${action}`);
@@ -722,6 +753,7 @@ export class PiRemoteServer {
 
 		const backend: AgentBackend = init.backend === "acp" ? "acp" : "pi";
 		const clientId = typeof init.clientId === "string" && init.clientId ? init.clientId : "";
+		const requestedModeSig = remoteModeSignature(init.overrides?.modeState);
 		const requested = typeof init.sessionFile === "string" && init.sessionFile ? init.sessionFile : null;
 		const usable = requested
 			? backend === "acp"
@@ -734,7 +766,12 @@ export class PiRemoteServer {
 		if (clientId) {
 			const existing = [...this.sessions.values()].find((s) => s.clientId === clientId && s.backend === backend);
 			if (existing) {
-				if (this.isSessionAlive(existing) && !existing.stopping && (!usable || !existing.sessionFile || existing.sessionFile === usable)) {
+				if (
+					this.isSessionAlive(existing) &&
+					!existing.stopping &&
+					existing.modeSig === requestedModeSig &&
+					(!usable || !existing.sessionFile || existing.sessionFile === usable)
+				) {
 					this.attachSocket(existing, ws, true);
 					return;
 				}
@@ -749,9 +786,14 @@ export class PiRemoteServer {
 				(s) => s.backend === backend && s.sessionFile === usable && s.ws === null && this.isSessionAlive(s) && !s.stopping,
 			);
 			if (detached) {
-				if (clientId) detached.clientId = clientId;
-				this.attachSocket(detached, ws, true);
-				return;
+				if (detached.modeSig === requestedModeSig) {
+					if (clientId) detached.clientId = clientId;
+					this.attachSocket(detached, ws, true);
+					return;
+				}
+				this.clearTimers(detached);
+				this.sessions.delete(detached.id);
+				await detached.stop().catch(() => {});
 			}
 		}
 
@@ -788,6 +830,7 @@ export class PiRemoteServer {
 			id,
 			backend,
 			clientId,
+			modeSig: requestedModeSig,
 			sessionFile: usable,
 			proc: null,
 			acp: null,

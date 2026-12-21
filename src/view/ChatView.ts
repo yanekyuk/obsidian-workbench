@@ -882,7 +882,7 @@ export class ChatView extends ItemView {
 
 	async openFreshTabWithPrompt(
 		prompt: string,
-		opts?: { backend?: AgentBackend; autoSend?: boolean; briefFile?: TFile; project?: string | null },
+		opts?: { backend?: AgentBackend; autoSend?: boolean; briefFile?: TFile; project?: string | null; title?: string },
 	): Promise<void> {
 		this.init();
 		this.drawer.close();
@@ -890,6 +890,7 @@ export class ChatView extends ItemView {
 		this.newTab(targetBackend, opts?.project);
 		const tab = this.current();
 		if (opts?.briefFile) tab.attachToBrief(opts.briefFile);
+		if (opts?.title) tab.setInitialSessionTitle(opts.title);
 		tab.insertText(prompt);
 		if (opts?.autoSend) await tab.sendDraft();
 	}
