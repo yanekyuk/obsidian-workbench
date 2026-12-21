@@ -1595,7 +1595,9 @@ export class ChatSession {
 		new Notice(existing && !chosen.createNew ? `Updated brief: ${file.basename}` : `Saved brief: ${file.basename}`);
 
 		if (chosen.polishWithAgent && this.client.running && !this.busy) {
-			this.insertText(buildPolishBriefPrompt(file.path));
+			const allowRename = !chosen.titleEdited && (!existing || chosen.createNew);
+			const datePrefix = file.basename.match(/^(\d{4}-\d{2}-\d{2})\s+/)?.[1];
+			this.insertText(buildPolishBriefPrompt(file.path, { allowRename, datePrefix }));
 			await this.sendDraft();
 		}
 		return file;
@@ -1945,15 +1947,19 @@ export class ChatSession {
 			return this.renderQueue();
 		}
 		const prevLastInjected = this.lastInjectedProject;
+		const prevAppliedModeSig = this.lastAppliedModeSig;
+		const prevPendingModeApply = this.pendingModeApply;
 		const { message, nextLastInjected } = await this.buildOutgoingPrompt(text, undefined, modeSync);
 		this.lastInjectedProject = nextLastInjected;
+		// Optimistically record appliedSig before awaiting prompt() so mid-turn steering
+		// messages do not re-inject a duplicate <agent-mode-update> block.
+		if (modeSync.appliedSig) {
+			this.lastAppliedModeSig = modeSync.appliedSig;
+			this.pendingModeApply = false;
+			this.renderModePill();
+		}
 		try {
 			await this.client.prompt(message, { streamingBehavior: this.busy ? whileBusy : undefined, images });
-			if (modeSync.appliedSig) {
-				this.lastAppliedModeSig = modeSync.appliedSig;
-				this.pendingModeApply = false;
-				this.renderModePill();
-			}
 			// Extension commands can change anything (model, session name) without emitting events.
 			if (text.startsWith("/")) {
 				this.state = await this.client.getState();
@@ -1961,6 +1967,9 @@ export class ChatSession {
 			}
 		} catch (err) {
 			this.lastInjectedProject = prevLastInjected;
+			this.lastAppliedModeSig = prevAppliedModeSig;
+			this.pendingModeApply = prevPendingModeApply;
+			this.renderModePill();
 			this.inputEl.value = text;
 			this.attachments.restore(images);
 			this.autoGrow();

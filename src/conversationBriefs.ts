@@ -391,14 +391,23 @@ export function buildContinuePrompt(opts: {
 	return parts.join("\n\n");
 }
 
-export function buildPolishBriefPrompt(briefPath: string): string {
+export function buildPolishBriefPrompt(
+	briefPath: string,
+	opts?: { allowRename?: boolean; datePrefix?: string },
+): string {
 	const link = `[[${briefPath.replace(/\.md$/i, "")}]]`;
+	const folder = briefPath.includes("/") ? briefPath.slice(0, briefPath.lastIndexOf("/")) : DEFAULT_CONVERSATIONS_FOLDER;
+	const datePrefix = opts?.datePrefix || todayStamp();
+	const renameInstruction = opts?.allowRename
+		? `- **Title (rename file):** Choose a concrete, immediately recognizable 3–7 word title naming the specific topic, feature, or decision (no quotes, no "Brief:" / "Summary:" / "Continue from" boilerplate), and rename \`${briefPath}\` to \`${folder}/${datePrefix} <Title>.md\` (preserving the \`${datePrefix} \` date prefix).`
+		: null;
 	return [
 		`Please distill and polish the conversation brief at \`${briefPath}\` (${link}) based on our conversation so far.`,
 		"",
 		"Update the note directly with crisp, high-signal content so a fresh future Agy or Pi session can resume seamlessly:",
-		"- Keep existing frontmatter keys (`type`, `date`, `updated`, `status`, `backend`, `sessions`, `private`), and refine `goal` into a crisp, immediately recognizable 1-sentence summary (<= 140 chars), plus `project` and 2–5 concise `tags` if helpful.",
-		"- Tighten `## Goal`, `## Decisions & findings`, `## Open questions & next steps`, `## Dead ends`, and `## Key notes & files` (using Obsidian `[[wikilinks]]` for vault notes).",
+		...(renameInstruction ? [renameInstruction] : []),
+		"- **Frontmatter & goal:** Keep existing frontmatter keys (`type`, `date`, `updated`, `status`, `backend`, `sessions`, `private`), and write a crisp, easily detectable 1-sentence `goal` (<= 140 chars) stating what this thread is trying to figure out, decide, or build, plus `project` and 2–5 concise lowercase `tags`.",
+		"- **Body:** Tighten `## Goal`, `## Decisions & findings`, `## Open questions & next steps`, `## Dead ends`, and `## Key notes & files` (using Obsidian `[[wikilinks]]` for vault notes).",
 		"- Keep it scannable (~1 page, no raw transcript dump, no `# H1` heading since the file name is the title).",
 	].join("\n");
 }

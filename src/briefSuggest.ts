@@ -22,7 +22,48 @@ export interface BriefSuggestRunnerOpts {
 	timeoutMs?: number;
 }
 
-const DEFAULT_TIMEOUT_MS = 25_000;
+const DEFAULT_TIMEOUT_MS = 35_000;
+
+export function buildPiSuggestArgs(opts: Pick<BriefSuggestRunnerOpts, "input" | "piModel">): string[] {
+	const args = [
+		"-p",
+		"--mode",
+		"json",
+		"--no-session",
+		"--no-tools",
+		"--no-skills",
+		"--no-context-files",
+		"--no-prompt-templates",
+		"--thinking",
+		"off",
+		"--system-prompt",
+		BRIEF_SUGGESTION_SYSTEM_PROMPT,
+	];
+	if (opts.piModel?.provider && opts.piModel?.id) {
+		args.push("--model", `${opts.piModel.provider}/${opts.piModel.id}`);
+	}
+	args.push("--", opts.input);
+	return args;
+}
+
+export function buildAgySuggestArgs(
+	opts: Pick<BriefSuggestRunnerOpts, "input" | "agyModel" | "agyArgs">,
+	timeoutMs = DEFAULT_TIMEOUT_MS,
+): string[] {
+	const prompt = `${BRIEF_SUGGESTION_SYSTEM_PROMPT}\n\n${opts.input}`;
+	const args = [
+		"--output-format",
+		"json",
+		"--disable-slash-commands",
+		"--print-timeout",
+		`${Math.max(5, Math.ceil(timeoutMs / 1000))}s`,
+	];
+	if (opts.agyModel) args.push("--model", opts.agyModel);
+	if (opts.agyArgs?.length) args.push(...opts.agyArgs);
+	// Attach the prompt directly to `--print=` so agy's flag parser never misparses a separate arg.
+	args.push(`--print=${prompt}`);
+	return args;
+}
 
 /** Extracts assistant text and optional conversation ID from `agy --output-format json` stdout. */
 export function extractAgyPrintOutput(stdout: string): { text: string; conversationId: string | null } {
@@ -191,25 +232,7 @@ function runCommandWithSignal(
 
 async function runPiSuggest(opts: BriefSuggestRunnerOpts, timeoutMs: number): Promise<BriefSuggestion | null> {
 	if (!opts.piBinary) return null;
-	const args = [
-		"-p",
-		"--mode",
-		"json",
-		"--no-session",
-		"--no-tools",
-		"--no-skills",
-		"--no-context-files",
-		"--no-prompt-templates",
-		"--no-extensions",
-		"--thinking",
-		"off",
-		"--system-prompt",
-		BRIEF_SUGGESTION_SYSTEM_PROMPT,
-	];
-	if (opts.piModel?.provider && opts.piModel?.id) {
-		args.push("--model", `${opts.piModel.provider}/${opts.piModel.id}`);
-	}
-	args.push("--", opts.input);
+	const args = buildPiSuggestArgs(opts);
 
 	const res = await runCommandWithSignal(opts.piBinary, args, {
 		cwd: opts.cwd,
@@ -219,25 +242,16 @@ async function runPiSuggest(opts: BriefSuggestRunnerOpts, timeoutMs: number): Pr
 	});
 	if (res.aborted) return null;
 	const parsed = extractPiJsonOutput(res.stdout);
-	if (parsed.error || !parsed.text.trim()) return null;
+	if (parsed.error || !parsed.text.trim()) {
+		console.warn("[agent-workbench] pi brief suggest returned no suggestion", parsed.error || res.stderr.trim() || `exit=${res.code}`);
+		return null;
+	}
 	return parseBriefSuggestionResponse(parsed.text);
 }
 
 async function runAgySuggest(opts: BriefSuggestRunnerOpts, timeoutMs: number): Promise<BriefSuggestion | null> {
 	if (!opts.agyBinary) return null;
-	const prompt = `${BRIEF_SUGGESTION_SYSTEM_PROMPT}\n\n${opts.input}`;
-	const args = [
-		"--output-format",
-		"json",
-		"--disable-slash-commands",
-		"--effort",
-		"low",
-		"--print-timeout",
-		`${Math.max(5, Math.ceil(timeoutMs / 1000))}s`,
-	];
-	if (opts.agyModel) args.push("--model", opts.agyModel);
-	if (opts.agyArgs?.length) args.push(...opts.agyArgs);
-	args.push("-p", prompt);
+	const args = buildAgySuggestArgs(opts, timeoutMs);
 
 	const res = await runCommandWithSignal(opts.agyBinary, args, {
 		cwd: opts.cwd,
@@ -259,7 +273,12 @@ async function runAgySuggest(opts: BriefSuggestRunnerOpts, timeoutMs: number): P
 			// Best-effort cleanup
 		}
 	}
-	if (res.aborted || !extracted.text.trim()) return null;
+	if (res.aborted || !extracted.text.trim()) {
+		if (!res.aborted) {
+			console.warn("[agent-workbench] agy brief suggest returned no suggestion", res.stderr.trim() || res.stdout.slice(0, 300) || `exit=${res.code}`);
+		}
+		return null;
+	}
 	return parseBriefSuggestionResponse(extracted.text);
 }
 

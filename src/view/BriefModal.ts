@@ -15,6 +15,7 @@ export interface BriefModalResult {
 	status: BriefStatus;
 	createNew: boolean;
 	polishWithAgent: boolean;
+	titleEdited: boolean;
 }
 
 export function promptConversationBrief(
@@ -169,10 +170,6 @@ export function promptConversationBrief(
 
 		if (suggestBtn) {
 			suggestBtn.addEventListener("click", () => void runSuggest(true));
-			// Auto-suggest right away for new briefs or existing briefs without a crisp goal yet.
-			if (!opts.existing || !opts.existing.goal.trim()) {
-				void runSuggest(false);
-			}
 		}
 
 		new Setting(modal.contentEl)
@@ -209,30 +206,32 @@ export function promptConversationBrief(
 				status,
 				createNew,
 				polishWithAgent,
+				titleEdited: titleTouched,
 			};
 			modal.close();
 		};
 
 		const buttons = modal.contentEl.createDiv({ cls: "modal-button-container" });
-		const saveBtn = buttons.createEl("button", {
-			text: opts.existing ? "Save" : "Save brief",
-			cls: "mod-cta",
-		});
-		saveBtn.addEventListener("click", () => submit(false));
-
 		if (opts.canPolish) {
 			const polishBtn = buttons.createEl("button", {
-				text: "Save & polish with agent",
+				text: opts.existing ? "Update & polish with agent" : "Save & polish with agent",
+				cls: "mod-cta",
 			});
 			polishBtn.addEventListener("click", () => submit(true));
 		}
+
+		const saveBtn = buttons.createEl("button", {
+			text: opts.canPolish ? (opts.existing ? "Update metadata only" : "Save draft only") : opts.existing ? "Save" : "Save brief",
+			cls: opts.canPolish ? undefined : "mod-cta",
+		});
+		saveBtn.addEventListener("click", () => submit(false));
 
 		buttons.createEl("button", { text: "Cancel" }).addEventListener("click", () => modal.close());
 
 		modal.contentEl.addEventListener("keydown", (evt) => {
 			if (evt.key === "Enter" && (evt.metaKey || evt.ctrlKey)) {
 				evt.preventDefault();
-				submit(false);
+				submit(opts.canPolish);
 			}
 		});
 
