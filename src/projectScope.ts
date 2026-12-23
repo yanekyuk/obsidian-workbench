@@ -374,53 +374,6 @@ export function projectForNote(
 	return null;
 }
 
-/**
- * Determine whether `file` belongs to `projectKey` so we only auto-inject relevant active notes
- * into `<obsidian-context>` when a project scope is active.
- */
-export function isNoteInProjectScope(
-	app: App,
-	file: TFile | null,
-	projectKey: string | null,
-	catalog?: ProjectCatalogConfig,
-): boolean {
-	if (!file || !projectKey) return true;
-	const canonicalScope = canonicalProjectKey(projectKey, catalog) ?? projectKey;
-	const projectFile = resolveProjectFile(app, canonicalScope);
-	const fileLink = `[[${file.path.replace(/\.md$/i, "")}]]`;
-
-	// 1. Exact match with the project note itself (or merged into it via catalog.merges)
-	if (projectFile && file.path === projectFile.path) return true;
-	if (sameProject(fileLink, canonicalScope, catalog)) return true;
-
-	// 2. Frontmatter `project:` or `up:` points to this project
-	const fm = app.metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown> | undefined;
-	if (typeof fm?.project === "string" && sameProject(fm.project, canonicalScope, catalog)) return true;
-	if (typeof fm?.up === "string" && sameProject(fm.up, canonicalScope, catalog)) return true;
-
-	// 3. Direct link between this file and the project note (either direction)
-	if (projectFile) {
-		const resolved = app.metadataCache.resolvedLinks;
-		if (resolved[file.path]?.[projectFile.path] || resolved[projectFile.path]?.[file.path]) return true;
-	}
-
-	// 4. Folder match for custom folder-named projects (e.g. project key "Nemara" and file under "Nemara/")
-	const label = projectDisplayName(canonicalScope, catalog).toLowerCase();
-	if (label) {
-		const lowerPath = file.path.toLowerCase();
-		if (lowerPath.startsWith(`${label}/`)) return true;
-		// Check if file basename starts with the project prefix (e.g. "Project Nemara - World and lore.md" for "Project Nemara")
-		if (projectFile) {
-			const basePrefix = projectFile.basename.split(/\s+[-–—]\s+/)[0]?.trim().toLowerCase();
-			if (basePrefix && basePrefix.length >= 4 && file.basename.toLowerCase().startsWith(`${basePrefix} -`)) {
-				return true;
-			}
-		}
-	}
-
-	return false;
-}
-
 function noteStatus(app: App, file: TFile | null): string | null {
 	if (!file) return null;
 	const fm = app.metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown> | undefined;

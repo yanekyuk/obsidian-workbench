@@ -1,6 +1,6 @@
 {
   "name": "obsidian-pi",
-  "version": "0.1.60",
+  "version": "0.1.61",
   "description": "Obsidian harness for Pi and Agy coding agents",
   "main": "main.js",
   "type": "module",

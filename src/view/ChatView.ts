@@ -118,13 +118,11 @@ export class ChatView extends ItemView {
 		this.buildDom();
 		this.registerEvent(
 			this.app.workspace.on("active-leaf-change", () => {
-				this.active?.renderNoteChip();
 				if (this.drawer.isOpen) void this.drawer.refresh();
 			}),
 		);
 		this.registerEvent(
 			this.app.workspace.on("file-open", () => {
-				this.active?.renderNoteChip();
 				if (this.drawer.isOpen) void this.drawer.refresh();
 			}),
 		);
@@ -460,7 +458,6 @@ export class ChatView extends ItemView {
 	refreshProjectUi(): void {
 		if (!this.titleEl) return;
 		this.renderTitle();
-		this.active?.renderNoteChip();
 		this.switcher.update();
 		this.projectSwitcher.update();
 		if (this.drawer.isOpen) void this.drawer.refresh();

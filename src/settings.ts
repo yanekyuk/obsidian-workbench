@@ -20,7 +20,6 @@ export interface PiAgentSettings {
 	agySkipPermissions: boolean;
 	model: string;
 	extraSkillPaths: string;
-	includeActiveNote: boolean;
 	resumeLastSession: boolean;
 	showThinking: boolean;
 	expandTools: boolean;
@@ -85,7 +84,6 @@ export const DEFAULT_SETTINGS: PiAgentSettings = {
 	agySkipPermissions: true,
 	model: "",
 	extraSkillPaths: "",
-	includeActiveNote: true,
 	resumeLastSession: true,
 	showThinking: true,
 	expandTools: false,
@@ -396,16 +394,6 @@ export class PiAgentSettingTab extends PluginSettingTab {
 					}),
 				);
 		}
-
-		new Setting(containerEl)
-			.setName("Share the active note")
-			.setDesc("Tell the agent which note is open and what text is selected. Can be toggled per message in the composer.")
-			.addToggle((t) =>
-				t.setValue(s.includeActiveNote).onChange(async (v) => {
-					s.includeActiveNote = v;
-					await save();
-				}),
-			);
 
 		new Setting(containerEl)
 			.setName("Trim old tool output")

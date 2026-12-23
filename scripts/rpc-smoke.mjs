@@ -601,11 +601,13 @@ const check = (ok, label, detail = "") => {
 	check(entryIdOf(user(1), entries, "b2") === "u1", "edit: a message is found by its timestamp, walking back from the leaf");
 	check(entryIdOf(user(3), entries, "b2") === "b2", "edit: a message is looked up on the branch the session is on, not an abandoned one");
 	check(entryIdOf(user(2), entries, "b2") === null && entryIdOf(user(1), entries, null) === null && entryIdOf({ role: "user", content: "" }, entries, "b2") === null, "edit: not found for an assistant's timestamp, an empty session, or a message without a timestamp");
-	const sent = withContext("What's this?", { path: "Inbox/Todo.md", selection: "buy milk" });
-	check(rewordMessage(sent, "And that?") === withContext("And that?", { path: "Inbox/Todo.md", selection: "buy milk" }), "edit: the new words go out with the note context of the original");
+	const sent = withContext("What's this?", { project: "[[Projects/Alpha]]", projectMode: "initial" });
+	check(rewordMessage(sent, "And that?") === withContext("And that?", { project: "[[Projects/Alpha]]", projectMode: "initial" }), "edit: the new words go out with the context prefix of the original");
+	const legacySent = "<obsidian-context>\nActive note: Inbox/Todo.md\nSelected text:\nbuy milk\n</obsidian-context>\n\nWhat's this?";
+	check(rewordMessage(legacySent, "And that?") === "<obsidian-context>\nActive note: Inbox/Todo.md\nSelected text:\nbuy milk\n</obsidian-context>\n\nAnd that?", "edit: legacy active-note context blocks are preserved when rewording historical messages");
 	check(rewordMessage(sent, "/compact") === "/compact" && rewordMessage("plain", "new") === "new", "edit: a slash command goes out bare, as does a message that had no context");
 	const sysPrompt = buildSystemPrompt("Notes", "");
-	check(sysPrompt.includes("vault root ('.')") && sysPrompt.includes("recursive searches across the home directory"), "buildSystemPrompt: scopes searches to the vault and forbids home directory scans");
+	check(sysPrompt.includes("vault root ('.')") && sysPrompt.includes("recursive searches across the home directory") && !sysPrompt.includes("the active note"), "buildSystemPrompt: scopes searches to the vault, forbids home directory scans, and no longer advertises active-note injection");
 	check(typeof DEFAULT_SHELL_TIMEOUT_SECONDS === "number" && DEFAULT_SHELL_TIMEOUT_SECONDS > 0, "DEFAULT_SHELL_TIMEOUT_SECONDS is configured", `${DEFAULT_SHELL_TIMEOUT_SECONDS}s`);
 
 	// Delta project scope injection, brief cards, and transcript state reconstruction.

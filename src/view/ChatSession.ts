@@ -9,11 +9,9 @@ import {
 	extractProjectScope,
 	lastInjectedProjectFromMessages,
 	planProjectScopeInjection,
-	readActiveContext,
 	rewordMessage,
 	splitContext,
 	withContext,
-	type ActiveContext,
 	type PromptContext,
 } from "../prompt";
 import { findRequired, manualInstallCommands, OBSIDIAN_SKILLS, SKILLS_PACKAGE } from "../requirements";
@@ -59,7 +57,7 @@ import {
 	inferBriefDraft,
 	updateConversationBriefMeta,
 } from "../conversationBriefs";
-import { isNoteInProjectScope, normalizeProjectKey, projectDisplayName, readProjectBrief, sameProject } from "../projectScope";
+import { normalizeProjectKey, projectDisplayName, readProjectBrief, sameProject } from "../projectScope";
 import { promptConversationBrief } from "./BriefModal";
 import { EDITING_TOOLS, type FileSnapshot } from "./revert";
 import { activeBranchesOf, activePathOf, branchTurnsOf, cleanBranchSummary, editInPlace, entryIdOf, TREE_COMMAND, type ActiveBranch } from "./editMessage";
@@ -111,7 +109,6 @@ type DeliveryMode = "steer" | "followUp";
 // back the same way), so the tab keeps them and sends them on once compaction ends.
 interface HeldMessage {
 	text: string;
-	note: ActiveContext | null;
 	images: ImageContent[];
 	mode: DeliveryMode;
 }
@@ -173,9 +170,6 @@ export class ChatSession {
 	private scrollRaf: number | null = null;
 	private currentActivity: string | null = null;
 	private lastActiveAt = Date.now();
-	private shareNote: boolean;
-	private noteOverridePath: string | null = null;
-	private noteOverrideValue: boolean | null = null;
 
 	// The session this tab should hold. Comes from the saved workspace layout before
 	// pi starts, and tracks pi's actual session file afterwards.
@@ -243,7 +237,6 @@ export class ChatSession {
 	private mcpCheckedAt = 0;
 	// Server names whose "reconnected" notice is ours to swallow, because the panel asked for it.
 	private quietReconnects = new Set<string>();
-	private noteChipEl!: HTMLElement;
 	private inputEl!: HTMLTextAreaElement;
 	private modelBtn!: HTMLElement;
 	private thinkingBtn!: HTMLElement;
@@ -294,7 +287,6 @@ export class ChatSession {
 		} else {
 			this.modeState = host.plugin.seedModeStateForProject(this.pendingProject ?? host.plugin.activeProject);
 		}
-		this.shareNote = host.plugin.settings.includeActiveNote;
 		this.el = parent.createDiv({ cls: "pi-tab" });
 		this.el.hide();
 		host.view.addChild(this.component);
@@ -381,7 +373,6 @@ export class ChatSession {
 				}
 			}
 		}
-		this.renderNoteChip();
 	}
 
 	get tabModeState(): TabModeState {
@@ -484,7 +475,6 @@ export class ChatSession {
 		this.el.show();
 		this.lastActiveAt = Date.now();
 		this.unread = false;
-		this.renderNoteChip();
 		// A hidden element measures as nothing, so whatever changed meanwhile is sized now.
 		this.autoGrow();
 		this.messagesEl.scrollTop = this.stickToBottom ? this.messagesEl.scrollHeight : this.scrollTop;
@@ -630,21 +620,6 @@ export class ChatSession {
 		);
 
 		const composer = dock.createDiv({ cls: "pi-composer" });
-		this.noteChipEl = composer.createDiv({ cls: "pi-note-chip" });
-		this.noteChipEl.addEventListener("click", () => {
-			const file = this.app.workspace.getActiveFile();
-			if (!file) return;
-			const state = this.shouldShareActiveNote(file);
-			if (state.guarded) {
-				this.noteOverridePath = file.path;
-				this.noteOverrideValue = true;
-			} else if (this.noteOverridePath === file.path && this.noteOverrideValue !== null) {
-				this.noteOverrideValue = !this.noteOverrideValue;
-			} else {
-				this.shareNote = !this.shareNote;
-			}
-			this.renderNoteChip();
-		});
 
 		this.attachments = new AttachmentTray(composer, () => this.renderComposerMode());
 		this.inputEl = composer.createEl("textarea", { cls: "pi-input", attr: { rows: "1", placeholder: `Ask ${this.backendLabel}…  / for commands, [[ or @ for notes` } });
@@ -729,7 +704,6 @@ export class ChatSession {
 		this.sendBtn.addEventListener("click", () => void this.send());
 
 		this.widgetsBelowEl = dock.createDiv({ cls: "pi-widgets" });
-		this.renderNoteChip();
 		this.renderControls();
 		this.renderComposerMode();
 	}
@@ -776,28 +750,8 @@ export class ChatSession {
 		return scope;
 	}
 
-	private shouldShareActiveNote(file: TFile | null): { shared: boolean; guarded: boolean } {
-		if (!file) return { shared: false, guarded: false };
-		if (this.noteOverridePath === file.path && this.noteOverrideValue !== null) {
-			return { shared: this.noteOverrideValue, guarded: false };
-		}
-		if (!this.shareNote) return { shared: false, guarded: false };
-		const scope = this.effectiveProjectScope();
-		if (scope && !isNoteInProjectScope(this.app, file, scope, this.plugin.projectCatalog)) {
-			return { shared: false, guarded: true };
-		}
-		return { shared: true, guarded: false };
-	}
-
-	private captureActiveNote(): ActiveContext | null {
-		const file = this.app.workspace.getActiveFile();
-		const { shared } = this.shouldShareActiveNote(file);
-		return shared ? readActiveContext(this.app) : null;
-	}
-
 	private async buildOutgoingPrompt(
 		text: string,
-		noteOverride?: ActiveContext | null,
 		modeSync?: { modeDelta: string | null; allowSlashModeDelta: boolean },
 	): Promise<{ message: string; nextLastInjected: string | null | undefined }> {
 		const modeDelta = modeSync?.modeDelta ?? null;
@@ -812,7 +766,6 @@ export class ChatSession {
 			return { message: text, nextLastInjected: this.lastInjectedProject };
 		}
 		const scope = this.snapshotProjectOnSend();
-		const note = noteOverride !== undefined ? noteOverride : this.captureActiveNote();
 		const plan = planProjectScopeInjection(scope, this.lastInjectedProject, (a, b) =>
 			sameProject(a, b, this.plugin.projectCatalog),
 		);
@@ -821,38 +774,15 @@ export class ChatSession {
 			projectBrief = await readProjectBrief(this.app, plan.project);
 		}
 		const ctx: PromptContext | null =
-			plan.inject || note || modeDelta
+			plan.inject || modeDelta
 				? {
 						project: plan.inject ? plan.project : null,
 						projectMode: plan.inject ? plan.mode : undefined,
 						projectBrief,
-						note,
 						modeDelta,
 					}
 				: null;
 		return { message: withContext(text, ctx), nextLastInjected: plan.nextLastInjected };
-	}
-
-	renderNoteChip(): void {
-		const file = this.app.workspace.getActiveFile();
-		this.noteChipEl.empty();
-		this.noteChipEl.toggle(file !== null);
-		if (!file) return;
-		const { shared, guarded } = this.shouldShareActiveNote(file);
-		const scope = this.effectiveProjectScope();
-		this.noteChipEl.toggleClass("is-off", !shared);
-		this.noteChipEl.toggleClass("is-guarded", guarded);
-		const ariaLabel = guarded && scope
-			? `Outside project scope (${projectDisplayName(scope, this.plugin.projectCatalog)}) — not shared with ${this.backendLabel}. Click to share anyway.`
-			: shared
-				? `Shared with ${this.backendLabel}, along with your selection. Click to stop sharing.`
-				: `Not shared with ${this.backendLabel}. Click to share.`;
-		this.noteChipEl.setAttr("aria-label", ariaLabel);
-		setIcon(this.noteChipEl.createSpan({ cls: "pi-icon" }), shared ? "file-text" : "file-x");
-		this.noteChipEl.createSpan({ text: file.basename });
-		if (guarded) {
-			this.noteChipEl.createSpan({ cls: "pi-note-chip-guard", text: "out of scope" });
-		}
 	}
 
 	private renderControls(): void {
@@ -1942,14 +1872,13 @@ export class ChatSession {
 		// pi runs extension commands at any time, but turns prompts away while it compacts.
 		// Behind messages that are already waiting, a new one waits too, so the order holds.
 		if (!isExtensionCommand && (this.compacting || this.flushing || this.held.length)) {
-			const note = text.startsWith("/") ? null : this.captureActiveNote();
-			this.held.push({ text, note, images, mode: whileBusy });
+			this.held.push({ text, images, mode: whileBusy });
 			return this.renderQueue();
 		}
 		const prevLastInjected = this.lastInjectedProject;
 		const prevAppliedModeSig = this.lastAppliedModeSig;
 		const prevPendingModeApply = this.pendingModeApply;
-		const { message, nextLastInjected } = await this.buildOutgoingPrompt(text, undefined, modeSync);
+		const { message, nextLastInjected } = await this.buildOutgoingPrompt(text, modeSync);
 		this.lastInjectedProject = nextLastInjected;
 		// Optimistically record appliedSig before awaiting prompt() so mid-turn steering
 		// messages do not re-inject a duplicate <agent-mode-update> block.
@@ -2125,9 +2054,9 @@ export class ChatSession {
 		let inRun = runExpected || this.busy;
 		try {
 			while (this.held.length && !this.compacting && this.client.running) {
-				const { text, note, images, mode } = this.held[0];
+				const { text, images, mode } = this.held[0];
 				const prevLastInjected = this.lastInjectedProject;
-				const { message, nextLastInjected } = await this.buildOutgoingPrompt(text, note);
+				const { message, nextLastInjected } = await this.buildOutgoingPrompt(text);
 				this.lastInjectedProject = nextLastInjected;
 				try {
 					if (!inRun) await this.client.prompt(message, { images, streamingBehavior: mode });
@@ -2239,7 +2168,7 @@ export class ChatSession {
 			return;
 		}
 		try {
-			const { message, nextLastInjected } = await this.buildOutgoingPrompt(text, undefined, modeSync);
+			const { message, nextLastInjected } = await this.buildOutgoingPrompt(text, modeSync);
 			await this.client.startBranch();
 			const { entries, leafId } = await this.client.getEntries();
 			this.activeBranches = activeBranchesOf(entries, leafId);

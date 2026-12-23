@@ -931,28 +931,6 @@
 	box-shadow: 0 0 0 2px var(--background-modifier-border-focus);
 }
 
-.pi-note-chip {
-	align-self: flex-start;
-	display: inline-flex;
-	align-items: center;
-	gap: var(--size-2-2);
-	max-width: 100%;
-	padding: var(--size-2-1) var(--size-4-2);
-	border-radius: var(--radius-s);
-	background: var(--background-modifier-hover);
-	font-size: var(--font-ui-smaller);
-	color: var(--text-muted);
-	cursor: pointer;
-	overflow: hidden;
-	text-overflow: ellipsis;
-	white-space: nowrap;
-}
-.pi-note-chip.is-off {
-	background: none;
-	color: var(--text-faint);
-	text-decoration: line-through;
-}
-
 textarea.pi-input {
 	width: 100%;
 	max-height: 40vh;
@@ -2210,16 +2188,6 @@ textarea.pi-input:active {
 }
 .pi-switcher-row.is-other-project {
 	opacity: 0.72;
-}
-.pi-note-chip.is-guarded {
-	border-style: dashed;
-}
-.pi-note-chip-guard {
-	margin-left: var(--size-2-1);
-	font-size: 10px;
-	text-transform: uppercase;
-	letter-spacing: 0.03em;
-	color: var(--text-faint);
 }
 .pi-toolbar-title:hover,
 .pi-toolbar-title.is-active,
