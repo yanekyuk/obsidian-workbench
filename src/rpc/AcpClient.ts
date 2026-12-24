@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "child_process";
 import { StringDecoder } from "string_decoder";
-import type { SessionSummary } from "../sessions";
+import { isInternalSessionTitle, type SessionSummary } from "../sessions";
 import {
 	capabilitiesForBackend,
 	type AcpSpawnOptions,
@@ -1403,12 +1403,14 @@ export class AcpClient implements AgentClient {
 			};
 			for (const s of res.sessions ?? []) {
 				if (!s.sessionId) continue;
-				const title = s.title?.trim() || "Agy session";
+				const rawTitle = s.title?.trim() || "";
+				if (rawTitle && isInternalSessionTitle(rawTitle)) continue;
+				const title = rawTitle || "Agy session";
 				const mtime = s.updatedAt ? Date.parse(s.updatedAt) || 0 : 0;
 				sessions.push({
 					path: `acp:${s.sessionId}`,
 					title,
-					named: Boolean(s.title?.trim()),
+					named: Boolean(rawTitle),
 					mtime,
 				});
 			}

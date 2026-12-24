@@ -23,6 +23,19 @@ const READ_CONCURRENCY = 8;
 const SESSION_INFO = typeof Buffer !== "undefined" ? Buffer.from('"type":"session_info"') : new TextEncoder().encode('"type":"session_info"');
 const NEWLINE = 0x0a;
 
+const INTERNAL_SESSION_TITLE_PREFIXES = [
+	"you are a concise background project-memory",
+	"you name and summarize a chat session for an obsidian conversation brief index",
+	"you are answering a quick side question while the user's main session carries on",
+];
+
+/** Returns true for ephemeral background helper prompts (memory maintainer, brief suggest, side question). */
+export function isInternalSessionTitle(title: string): boolean {
+	const normalized = title.replace(/\s+/g, " ").trim().toLowerCase();
+	if (!normalized) return false;
+	return INTERNAL_SESSION_TITLE_PREFIXES.some((prefix) => normalized.startsWith(prefix));
+}
+
 // Session files run to several MB, and the list is reopened often. A file's title
 // can only change when the file does, so remember it per (mtime, size).
 const titleCache = new Map<string, { stamp: string; title: string; named: boolean }>();
@@ -73,7 +86,7 @@ export async function listSessions(sessionDirs: string | string[]): Promise<Sess
 	await Promise.all(Array.from({ length: READ_CONCURRENCY }, worker));
 	const listed = new Set(files.map((file) => file.path));
 	for (const path of titleCache.keys()) if (dirs.some((dir) => path.startsWith(`${dir}${sep}`)) && !listed.has(path)) titleCache.delete(path);
-	return result;
+	return result.filter((s) => !isInternalSessionTitle(s.title));
 }
 
 function lineAt(buffer: Buffer, index: number): string {
