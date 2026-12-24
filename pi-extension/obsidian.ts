@@ -191,17 +191,46 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "obsidian_projects",
 		label: "Organize workbench projects",
-		description: "List or organize Agent Workbench projects: load/unload projects, group them into named categories, hide archives/sub-notes, assign shorter labels, or merge child notes into parent projects.",
+		description: "List or organize Agent Workbench projects: load/unload projects, assign composable labels and label->skill mappings, hide archives/sub-notes, assign shorter display names, or merge child notes into parent projects.",
 		parameters: Type.Object({
 			mode: Type.Optional(Type.Union([Type.Literal("list"), Type.Literal("organize")], { description: 'Use "list" to inspect projects or "organize" to update the catalog.' })),
-			loaded: Type.Optional(Type.Array(Type.String(), { description: "Project keys to keep loaded and prominent at the top of the project dropdown." })),
+			loaded: Type.Optional(Type.Array(Type.String(), { description: "Project keys to keep loaded and visible in the Navigator." })),
+			projectLabels: Type.Optional(
+				Type.Record(Type.String(), Type.Array(Type.String()), {
+					description: 'Composable lowercase labels per project key, e.g. { "[[Projects/vodka]]": ["gaming", "graphics", "linux"] }.',
+				}),
+			),
+			labelSkills: Type.Optional(
+				Type.Record(
+					Type.String(),
+					Type.Object({
+						functional: Type.Optional(Type.Array(Type.String())),
+						opinionated: Type.Optional(Type.Array(Type.String())),
+						defaultMode: Type.Optional(Type.Union([Type.Literal("functional"), Type.Literal("opinionated")])),
+					}),
+					{ description: "Label -> default functional/opinionated packs or skills inherited by projects." },
+				),
+			),
+			projectSkills: Type.Optional(
+				Type.Record(
+					Type.String(),
+					Type.Object({
+						mode: Type.Optional(Type.Union([Type.Literal("functional"), Type.Literal("opinionated")])),
+						addFunctional: Type.Optional(Type.Array(Type.String())),
+						removeFunctional: Type.Optional(Type.Array(Type.String())),
+						addOpinionated: Type.Optional(Type.Array(Type.String())),
+						removeOpinionated: Type.Optional(Type.Array(Type.String())),
+					}),
+					{ description: "Per-project skill & mode overrides layered on top of composable label defaults." },
+				),
+			),
 			groups: Type.Optional(
 				Type.Array(
 					Type.Object({
 						name: Type.String(),
 						projects: Type.Array(Type.String()),
 					}),
-					{ description: "Ordered list of named project groups." },
+					{ description: "Legacy named groups (prefer composable projectLabels)." },
 				),
 			),
 			hidden: Type.Optional(Type.Array(Type.String(), { description: "Project keys to hide from the default unloaded list." })),
@@ -215,7 +244,7 @@ export default function (pi: ExtensionAPI) {
 			const r = await ask(ctx, { action: "projects", ...params });
 			if ((params.mode ?? "list") === "organize") {
 				return text(
-					`Updated workbench project catalog: ${r.loadedCount ?? 0} loaded, ${r.groupCount ?? 0} groups, ${r.hiddenCount ?? 0} hidden, ${r.mergeCount ?? 0} merged.`,
+					`Updated workbench project catalog: ${r.loadedCount ?? 0} loaded, ${r.projectLabelCount ?? 0} labeled projects, ${r.labelSkillCount ?? 0} label skill rules, ${r.hiddenCount ?? 0} hidden, ${r.mergeCount ?? 0} merged.`,
 				);
 			}
 			return text(JSON.stringify({ activeProject: r.activeProject, catalog: r.catalog, projects: r.projects }, null, 2));

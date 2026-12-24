@@ -122,12 +122,43 @@ const OBSIDIAN_TOOLS: McpToolDef[] = [
 	},
 	{
 		name: "obsidian_projects",
-		description: "List or organize Agent Workbench projects (loaded/unloaded state, named groups, hidden projects, custom labels, and child-to-parent merges).",
+		description: "List or organize Agent Workbench projects (loaded/unloaded state, composable project labels, label->skill mappings, per-project skill overrides, hidden projects, custom display labels, and child-to-parent merges).",
 		inputSchema: {
 			type: "object",
 			properties: {
 				mode: { type: "string", enum: ["list", "organize"], description: '"list" to inspect projects and current organization, or "organize" to update the catalog.' },
-				loaded: { type: "array", items: { type: "string" }, description: "Project keys to keep loaded and prominent at the top of the project dropdown." },
+				loaded: { type: "array", items: { type: "string" }, description: "Project keys to keep loaded and visible in the Navigator." },
+				projectLabels: {
+					type: "object",
+					additionalProperties: { type: "array", items: { type: "string" } },
+					description: 'Composable lowercase labels per project key, e.g. { "[[Projects/vodka]]": ["gaming", "graphics", "linux"] }.',
+				},
+				labelSkills: {
+					type: "object",
+					additionalProperties: {
+						type: "object",
+						properties: {
+							functional: { type: "array", items: { type: "string" } },
+							opinionated: { type: "array", items: { type: "string" } },
+							defaultMode: { type: "string", enum: ["functional", "opinionated"] },
+						},
+					},
+					description: "Label -> default functional/opinionated packs or skill names inherited automatically by projects with that label.",
+				},
+				projectSkills: {
+					type: "object",
+					additionalProperties: {
+						type: "object",
+						properties: {
+							mode: { type: "string", enum: ["functional", "opinionated"] },
+							addFunctional: { type: "array", items: { type: "string" } },
+							removeFunctional: { type: "array", items: { type: "string" } },
+							addOpinionated: { type: "array", items: { type: "string" } },
+							removeOpinionated: { type: "array", items: { type: "string" } },
+						},
+					},
+					description: "Per-project skill & mode overrides layered on top of composable label defaults.",
+				},
 				groups: {
 					type: "array",
 					items: {
@@ -138,7 +169,7 @@ const OBSIDIAN_TOOLS: McpToolDef[] = [
 						},
 						required: ["name", "projects"],
 					},
-					description: "Ordered list of named project groups.",
+					description: "Legacy named groups (prefer composable projectLabels).",
 				},
 				hidden: { type: "array", items: { type: "string" }, description: "Project keys to hide from the default unloaded list (still searchable)." },
 				labels: { type: "object", additionalProperties: { type: "string" }, description: "Optional custom short display labels keyed by project key." },

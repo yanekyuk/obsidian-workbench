@@ -40,15 +40,18 @@ import { suggestBriefMetadata } from "./briefSuggest";
 import {
 	DEFAULT_PROJECT_CATALOG,
 	DEFAULT_PROJECT_FOLDERS,
+	allKnownProjectLabels,
 	applyProjectCatalogPatch,
 	buildOrganizeProjectsPrompt,
 	canonicalProjectKey,
 	inheritSessionProjectEntry,
 	listProjectOptions,
+	normalizeLabelList,
 	normalizeProjectCatalog,
 	normalizeProjectKey,
 	projectDisplayName,
 	projectForNote,
+	projectLabelsOf,
 	renameProjectKeyInSettings,
 	resolveSessionProject,
 	sameProject,
@@ -56,24 +59,44 @@ import {
 	type ProjectCatalogPatch,
 	type ProjectOption,
 } from "./projectScope";
+import {
+	applyProjectMemoryUpdate,
+	buildProjectMemoryPromptInput,
+	createEmptyProjectMemory,
+	formatProjectMemoryContext,
+	projectMemoryPath,
+	readProjectMemory,
+	runBackgroundMemoryModel,
+	writeProjectMemory,
+	type ConversationTurnExcerpt,
+	type ProjectMemory,
+	type ProjectTaskStatus,
+} from "./projectMemory";
 import { pickOne, pickProject } from "./view/modals";
-import { promptCreateProject, promptOrganizeProjects } from "./view/ProjectModals";
+import {
+	promptCreateProject,
+	promptEditProjectLabels,
+	promptManageLabelSkills,
+	promptOrganizeProjects,
+} from "./view/ProjectModals";
 import { resolveEnv } from "./env";
 import { unusableMcpServers } from "./mcp";
 import { modelsFlagPatterns, readEnabledModels } from "./models";
 import {
+	computeProjectSkillOverride,
 	emptyPackCatalog,
 	loadPackCatalog,
 	normalizeModeDefaults,
 	parseProjectModeFrontmatter,
 	resolveModeRuntime,
-	seedTabModeState,
+	resolveProjectTabModeState,
 	type ModeDefaults,
 	type PackCatalog,
 	type ProjectModeFrontmatter,
 	type ResolvedModeRuntime,
 	type TabModeState,
 } from "./modes";
+import type { ModePopoverProjectContext } from "./view/ModePopover";
 import { sharedPiEnvironment } from "./piEnvironment";
 import { buildSystemPrompt } from "./prompt";
 import { PiRemoteClient } from "./remote/client";
@@ -169,6 +192,7 @@ export default class PiAgentPlugin extends Plugin {
 	private remoteStateSyncInFlight = false;
 	private packCatalogCache: PackCatalog = emptyPackCatalog();
 	private packCatalogLoaded = false;
+	private memorySyncLocks = new Set<string>();
 
 	get packCatalog(): PackCatalog {
 		return this.packCatalogCache;
@@ -213,7 +237,297 @@ export default class PiAgentPlugin extends Plugin {
 
 	seedModeStateForProject(projectKey: string | null | undefined): TabModeState {
 		const fm = this.readProjectModeFrontmatter(projectKey);
-		return seedTabModeState(this.packCatalogCache, this.settings.modeDefaults, fm);
+		return resolveProjectTabModeState({
+			catalog: this.packCatalogCache,
+			projectKey,
+			projectCatalog: this.projectCatalog,
+			projectFrontmatter: fm,
+			savedDefaults: this.settings.modeDefaults,
+		}).state;
+	}
+
+	resolveProjectModeContext(projectKey: string | null | undefined, backend: AgentBackend): ModePopoverProjectContext | null {
+		const canonical = canonicalProjectKey(projectKey, this.projectCatalog);
+		if (!canonical) return null;
+		const fm = this.readProjectModeFrontmatter(canonical);
+		const resolved = resolveProjectTabModeState({
+			catalog: this.packCatalogCache,
+			projectKey: canonical,
+			projectCatalog: this.projectCatalog,
+			projectFrontmatter: fm,
+			savedDefaults: this.settings.modeDefaults,
+			backend,
+		});
+		return {
+			projectKey: canonical,
+			projectLabel: projectDisplayName(canonical, this.projectCatalog),
+			labels: resolved.labels,
+			baseState: resolved.state,
+			provenance: resolved.provenance,
+		};
+	}
+
+	async saveProjectSkillState(projectKey: string, nextState: TabModeState): Promise<void> {
+		const catalog = this.projectCatalog;
+		const canonical = canonicalProjectKey(projectKey, catalog);
+		if (!canonical) return;
+		const fm = this.readProjectModeFrontmatter(canonical);
+		const override = computeProjectSkillOverride({
+			catalog: this.packCatalogCache,
+			tabState: nextState,
+			projectKey: canonical,
+			projectCatalog: catalog,
+			projectFrontmatter: fm,
+		});
+		const nextProjectSkills = { ...catalog.projectSkills };
+		if (override) nextProjectSkills[canonical] = override;
+		else delete nextProjectSkills[canonical];
+		const nextCatalog = normalizeProjectCatalog({ ...catalog, projectSkills: nextProjectSkills });
+		await this.updateSyncedState((cur) => setSyncedProjectCatalog(cur, nextCatalog, Date.now()));
+		this.refreshProjectSkillsAcrossTabs(canonical);
+		new Notice(`Saved skill profile for "${projectDisplayName(canonical, this.projectCatalog)}".`);
+	}
+
+	refreshProjectSkillsAcrossTabs(projectKey?: string | null): void {
+		const catalog = this.projectCatalog;
+		for (const view of this.chatViews()) {
+			for (const tab of view.allTabs()) {
+				if (!projectKey || sameProject(tab.project, projectKey, catalog)) {
+					tab.resyncProjectSkillsIfAutomatic();
+				}
+			}
+			view.refreshProjectUi();
+		}
+	}
+
+	async editProjectLabelsInteractive(projectKey: string): Promise<void> {
+		await this.ensurePackCatalog();
+		const catalog = this.projectCatalog;
+		const canonical = canonicalProjectKey(projectKey, catalog);
+		if (!canonical) return;
+		const currentLabels = projectLabelsOf(canonical, catalog);
+		const nextLabels = await promptEditProjectLabels(this.app, {
+			projectLabel: projectDisplayName(canonical, catalog),
+			currentLabels,
+			packCatalog: this.packCatalogCache,
+			projectCatalog: catalog,
+		});
+		if (!nextLabels) return;
+		const nextProjectLabels = { ...catalog.projectLabels };
+		if (nextLabels.length) nextProjectLabels[canonical] = nextLabels;
+		else delete nextProjectLabels[canonical];
+		const nextCatalog = normalizeProjectCatalog({ ...catalog, projectLabels: nextProjectLabels });
+		await this.updateSyncedState((cur) => setSyncedProjectCatalog(cur, nextCatalog, Date.now()));
+		this.refreshProjectSkillsAcrossTabs(canonical);
+		new Notice(
+			nextLabels.length
+				? `Updated labels for "${projectDisplayName(canonical, this.projectCatalog)}": ${nextLabels.join(", ")}`
+				: `Cleared labels for "${projectDisplayName(canonical, this.projectCatalog)}".`,
+		);
+	}
+
+	async manageLabelSkillsInteractive(initialLabel?: string): Promise<void> {
+		await this.ensurePackCatalog();
+		const catalog = this.projectCatalog;
+		const nextMap = await promptManageLabelSkills(this.app, {
+			packCatalog: this.packCatalogCache,
+			projectCatalog: catalog,
+			initialLabel,
+		});
+		if (!nextMap) return;
+		const nextCatalog = normalizeProjectCatalog({ ...catalog, labelSkills: nextMap });
+		await this.updateSyncedState((cur) => setSyncedProjectCatalog(cur, nextCatalog, Date.now()));
+		this.refreshProjectSkillsAcrossTabs();
+		new Notice("Updated label → skill mappings.");
+	}
+
+	// ---------------------------------------------------------------- Background Project Memory & Auto-Titling
+
+	async getProjectMemory(projectKey: string, target?: ExecutionTarget): Promise<ProjectMemory> {
+		const canonical = canonicalProjectKey(projectKey, this.projectCatalog) ?? projectKey;
+		if (!canonical) return createEmptyProjectMemory("");
+		if (this.useRemote(target)) {
+			const remote = await this.remoteClient.getProjectMemory(canonical).catch(() => null);
+			return remote ?? createEmptyProjectMemory(canonical);
+		}
+		if (!this.hasLocalFs) return createEmptyProjectMemory(canonical);
+		return await readProjectMemory(this.vaultPath, canonical);
+	}
+
+	async readProjectMemoryPromptContext(projectKey: string | null | undefined, target?: ExecutionTarget): Promise<string | null> {
+		if (!projectKey || !this.settings.projectMemoryEnabled) return null;
+		const mem = await this.getProjectMemory(projectKey, target).catch(() => null);
+		return formatProjectMemoryContext(mem);
+	}
+
+	async toggleProjectTask(
+		projectKey: string,
+		taskIndex: number,
+		nextStatus: ProjectTaskStatus,
+		target?: ExecutionTarget,
+	): Promise<ProjectMemory> {
+		const canonical = canonicalProjectKey(projectKey, this.projectCatalog) ?? projectKey;
+		if (this.useRemote(target)) {
+			const updated = await this.remoteClient.toggleProjectTask(canonical, taskIndex, nextStatus).catch(() => null);
+			for (const view of this.chatViews()) view.invalidateProjectMemory(canonical);
+			return updated ?? createEmptyProjectMemory(canonical);
+		}
+		const mem = await readProjectMemory(this.vaultPath, canonical);
+		if (taskIndex >= 0 && taskIndex < mem.tasks.length) {
+			mem.tasks[taskIndex] = { ...mem.tasks[taskIndex], status: nextStatus };
+			mem.updatedAt = Date.now();
+			await writeProjectMemory(this.vaultPath, mem);
+		}
+		for (const view of this.chatViews()) view.invalidateProjectMemory(canonical);
+		return mem;
+	}
+
+	openProjectMemoryFile(projectKey: string): void {
+		if (!this.hasLocalFs) {
+			new Notice("Project memory files live on the desktop host under .agent-workbench/memory/.");
+			return;
+		}
+		const canonical = canonicalProjectKey(projectKey, this.projectCatalog) ?? projectKey;
+		const fullPath = projectMemoryPath(this.vaultPath, canonical);
+		if (!existsSync(fullPath)) {
+			new Notice("No memory file written for this project yet — it creates automatically after your first synced chat.");
+			return;
+		}
+		void shell.openPath(fullPath);
+	}
+
+	async markSessionTitleLocked(sessionFile: string | null, projectKey: string | null): Promise<void> {
+		if (!this.hasLocalFs || !sessionFile || !projectKey) return;
+		const canonical = canonicalProjectKey(projectKey, this.projectCatalog);
+		if (!canonical) return;
+		const ref = normalizeSessionRef(sessionFile) || sessionFile;
+		const mem = await readProjectMemory(this.vaultPath, canonical);
+		const prev = mem.sessions[ref] ?? { messageCount: 0, updatedAt: Date.now() };
+		mem.sessions[ref] = { ...prev, titleLocked: true };
+		await writeProjectMemory(this.vaultPath, mem).catch(() => {});
+	}
+
+	async syncConversationMemory(opts: {
+		projectKey: string | null;
+		sessionFile: string;
+		backend: AgentBackend;
+		currentTitle: string;
+		turns: ConversationTurnExcerpt[];
+		messageCount: number;
+		titleLocked?: boolean;
+		target?: ExecutionTarget;
+	}): Promise<{ title?: string; memory?: ProjectMemory | null }> {
+		if (!this.settings.projectMemoryEnabled) return {};
+		if (!opts.sessionFile || !opts.turns.length) return {};
+
+		const canonical = opts.projectKey ? canonicalProjectKey(opts.projectKey, this.projectCatalog) : null;
+		if (this.useRemote(opts.target)) {
+			const res = await this.remoteClient
+				.syncConversationMemory({
+					projectKey: canonical,
+					sessionFile: opts.sessionFile,
+					backend: opts.backend,
+					currentTitle: opts.currentTitle,
+					turns: opts.turns,
+					messageCount: opts.messageCount,
+					titleLocked: opts.titleLocked,
+				})
+				.catch(() => ({} as { title?: string; memory?: ProjectMemory | null }));
+			if (canonical) {
+				for (const view of this.chatViews()) view.invalidateProjectMemory(canonical);
+			}
+			return res;
+		}
+
+		if (!this.hasLocalFs) return {};
+		const lockKey = `${canonical ?? "__unscoped__"}::${normalizeSessionRef(opts.sessionFile) || opts.sessionFile}`;
+		if (this.memorySyncLocks.has(lockKey)) return {};
+		this.memorySyncLocks.add(lockKey);
+
+		try {
+			const ref = normalizeSessionRef(opts.sessionFile) || opts.sessionFile;
+			const currentMem = canonical ? await readProjectMemory(this.vaultPath, canonical) : null;
+			const watermark = currentMem?.sessions[ref];
+			const prevCount = watermark?.messageCount ?? 0;
+			if (opts.messageCount <= prevCount && prevCount > 0) {
+				return { memory: currentMem };
+			}
+			const titleLocked = Boolean(opts.titleLocked || watermark?.titleLocked);
+			const newTurns = prevCount > 0 && prevCount < opts.turns.length ? opts.turns.slice(prevCount) : opts.turns;
+			if (!newTurns.length) return { memory: currentMem };
+
+			const input = buildProjectMemoryPromptInput({
+				project: canonical,
+				currentMemory: currentMem,
+				currentTitle: opts.currentTitle,
+				titleLocked,
+				newTurns,
+			});
+
+			const [piEnv, agyEnv] = await Promise.all([this.piEnv(), resolveEnv()]);
+			const update = await runBackgroundMemoryModel({
+				backend: opts.backend,
+				input,
+				cwd: this.vaultPath,
+				piBinary: this.settings.piPath || "pi",
+				piEnv,
+				piModel: this.settings.memoryBriefingModelPi || null,
+				agyBinary: this.settings.agyPath || "agy",
+				agyArgs: this.settings.agyArgs.split(/\s+/).filter(Boolean),
+				agyEnv,
+				agyModel: this.settings.memoryBriefingModelAgy || null,
+			});
+			if (!update) return { memory: currentMem };
+
+			let nextMem: ProjectMemory | null = currentMem;
+			if (canonical && currentMem) {
+				nextMem = applyProjectMemoryUpdate(currentMem, update, opts.sessionFile, opts.messageCount, Date.now());
+				await writeProjectMemory(this.vaultPath, nextMem);
+				for (const view of this.chatViews()) view.invalidateProjectMemory(canonical);
+			}
+
+			const nextTitle = !titleLocked && update.conversationTitle ? update.conversationTitle : undefined;
+			if (nextTitle) {
+				if (opts.backend === "acp") {
+					await this.setAcpSessionTitle(opts.sessionFile, nextTitle);
+				}
+				const holder = this.holderOf(opts.sessionFile);
+				if (holder) {
+					void holder.tab.applyAutoTitle(nextTitle);
+				}
+			}
+
+			return { title: nextTitle, memory: nextMem };
+		} finally {
+			this.memorySyncLocks.delete(lockKey);
+		}
+	}
+
+	async syncProjectMemoryNow(projectKey: string): Promise<void> {
+		const canonical = canonicalProjectKey(projectKey, this.projectCatalog);
+		if (!canonical) return;
+		const matchingTabs: ChatSession[] = [];
+		for (const view of this.chatViews()) {
+			for (const tab of view.allTabs()) {
+				if (sameProject(tab.project, canonical, this.projectCatalog)) {
+					matchingTabs.push(tab);
+				}
+			}
+		}
+		if (!matchingTabs.length) {
+			new Notice(`No open conversations in "${projectDisplayName(canonical, this.projectCatalog)}" to sync.`);
+			return;
+		}
+		let synced = 0;
+		for (const tab of matchingTabs) {
+			const ok = await tab.syncMemoryNow(true);
+			if (ok) synced++;
+		}
+		new Notice(
+			synced > 0
+				? `Synced project memory for "${projectDisplayName(canonical, this.projectCatalog)}".`
+				: `Project memory for "${projectDisplayName(canonical, this.projectCatalog)}" is already up to date.`,
+		);
 	}
 
 	async saveModeDefaults(defaults: ModeDefaults | null, target?: ExecutionTarget): Promise<void> {
@@ -574,10 +888,13 @@ export default class PiAgentPlugin extends Plugin {
 	}
 
 	async createProjectInteractive(initialName?: string): Promise<void> {
+		await this.ensurePackCatalog();
 		const catalog = this.projectCatalog;
 		const res = await promptCreateProject(this.app, {
 			initialName,
-			existingGroups: catalog.groups.map((g) => g.name),
+			existingLabels: allKnownProjectLabels(catalog, this.listProjects()),
+			packCatalog: this.packCatalogCache,
+			projectCatalog: catalog,
 		});
 		if (!res) return;
 
@@ -595,7 +912,8 @@ export default class PiAgentPlugin extends Plugin {
 			const existing = this.app.vault.getAbstractFileByPath(notePath);
 			if (!(existing instanceof TFile)) {
 				const today = new Date().toISOString().slice(0, 10);
-				const content = `---\ndate: ${today}\ntags:\n  - project\nstatus: active\n---\n\n`;
+				const labelYaml = res.labels.length ? `\nagent-labels:\n${res.labels.map((l) => `  - ${l}`).join("\n")}` : "";
+				const content = `---\ndate: ${today}\ntags:\n  - project\nstatus: active${labelYaml}\n---\n\n`;
 				await this.app.vault.create(notePath, content);
 			}
 			projectKey = `[[${notePath.replace(/\.md$/i, "")}]]`;
@@ -608,23 +926,15 @@ export default class PiAgentPlugin extends Plugin {
 
 		if (!projectKey) return;
 
-		const groups = catalog.groups.map((g) => ({ name: g.name, projects: [...g.projects] }));
-		if (res.group) {
-			const existingGroup = groups.find((g) => g.name.toLowerCase() === res.group!.toLowerCase());
-			if (existingGroup) {
-				if (!existingGroup.projects.some((k) => sameProject(k, projectKey, catalog))) {
-					existingGroup.projects.push(projectKey);
-				}
-			} else {
-				groups.push({ name: res.group, projects: [projectKey] });
-			}
-		}
+		const nextProjectLabels = { ...catalog.projectLabels };
+		const normLabels = normalizeLabelList(res.labels);
+		if (normLabels.length) nextProjectLabels[projectKey] = normLabels;
 
 		const nextCatalog = normalizeProjectCatalog({
 			...catalog,
 			loaded: [...catalog.loaded, projectKey],
 			custom,
-			groups,
+			projectLabels: nextProjectLabels,
 			hidden: catalog.hidden.filter((k) => !sameProject(k, projectKey, catalog)),
 		});
 		this.settings.activeProject = projectKey;
@@ -697,6 +1007,7 @@ export default class PiAgentPlugin extends Plugin {
 		}
 		this.settings.activeProject = nextActive;
 		await this.updateSyncedState((cur) => setSyncedProjectCatalog(cur, next, Date.now()));
+		this.refreshProjectSkillsAcrossTabs();
 		for (const view of this.chatViews()) view.onProjectScopeChanged();
 		return {
 			activeProject: this.activeProject,
@@ -1023,11 +1334,6 @@ export default class PiAgentPlugin extends Plugin {
 		this.registerEvent(
 			this.app.workspace.on("file-menu", (menu, file) => {
 				if (!(file instanceof TFile) || file.extension !== "md") return;
-				if (isConversationBrief(this.app, file, this.conversationsFolder)) {
-					menu.addItem((i) => i.setTitle("Continue brief in Agy").setIcon("sparkles").onClick(() => void this.continueFromBrief(file, "acp")));
-					menu.addItem((i) => i.setTitle("Continue brief in Pi").setIcon("terminal").onClick(() => void this.continueFromBrief(file, "pi")));
-					menu.addSeparator();
-				}
 				const proj = projectForNote(this.app, file);
 				if (proj) {
 					menu.addItem((i) =>
@@ -1045,8 +1351,8 @@ export default class PiAgentPlugin extends Plugin {
 		);
 		this.addCommand({
 			id: "switch-project",
-			name: "Switch project",
-			callback: async () => (await this.activateView())?.showProjects(),
+			name: "Open Navigator (projects & conversations)",
+			callback: async () => (await this.activateView())?.toggleNavigator(),
 		});
 		this.addCommand({
 			id: "new-project",
@@ -1065,6 +1371,13 @@ export default class PiAgentPlugin extends Plugin {
 			},
 		});
 		this.addCommand({
+			id: "manage-label-skills",
+			name: "Configure label → skill mappings",
+			callback: async () => {
+				await this.manageLabelSkillsInteractive();
+			},
+		});
+		this.addCommand({
 			id: "clear-project",
 			name: "Clear project scope (show all)",
 			callback: () => void this.setActiveProject(null),
@@ -1073,18 +1386,6 @@ export default class PiAgentPlugin extends Plugin {
 			id: "set-session-project",
 			name: "Set project for current tab",
 			callback: async () => (await this.activateView())?.setCurrentTabProject(),
-		});
-		this.addCommand({ id: "save-brief", name: "Save conversation brief", callback: async () => (await this.activateView())?.saveBriefCurrentTab() });
-		this.addCommand({ id: "browse-briefs", name: "Browse conversation briefs", callback: async () => (await this.activateView())?.openBriefsDrawer() });
-		this.addCommand({
-			id: "continue-brief-agy",
-			name: "Continue from conversation brief (Agy)",
-			callback: () => void this.pickAndContinueBrief("acp"),
-		});
-		this.addCommand({
-			id: "continue-brief-pi",
-			name: "Continue from conversation brief (Pi)",
-			callback: () => void this.pickAndContinueBrief("pi"),
 		});
 		this.addCommand({ id: "export-session", name: "Export conversation to a note", callback: async () => (await this.activateView())?.current().exportToNote() });
 		this.addCommand({ id: "handoff-tab", name: "Handoff to fresh tab", callback: async () => (await this.activateView())?.handoffCurrentTab() });
@@ -1201,6 +1502,10 @@ export default class PiAgentPlugin extends Plugin {
 					await this.saveSettings();
 				},
 				suggestBrief: async (opts) => await this.suggestBriefMetadataForTab({ ...opts, target: "local" }),
+				getProjectMemory: async (projectKey) => await this.getProjectMemory(projectKey, "local"),
+				toggleProjectTask: async (projectKey, taskIndex, nextStatus) =>
+					await this.toggleProjectTask(projectKey, taskIndex, nextStatus, "local"),
+				syncConversationMemory: async (opts) => await this.syncConversationMemory({ ...opts, target: "local" }),
 				onSessionsChanged: () => this.chatViews().forEach((v) => v.refreshSessions()),
 			});
 		}

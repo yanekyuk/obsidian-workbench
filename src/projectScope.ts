@@ -9,13 +9,38 @@ export interface ProjectGroup {
 	projects: string[];
 }
 
+export type ProjectModePreference = "functional" | "opinionated";
+
+export interface LabelSkillMapping {
+	/** Pack IDs or skill names/refs enabled in the functional layer for projects carrying this label. */
+	functional: string[];
+	/** Pack IDs or skill names/refs enabled in the opinionated layer (including pack rules/stance). */
+	opinionated: string[];
+	/** Optional default mode when a project carries this label. */
+	defaultMode?: ProjectModePreference;
+}
+
+export interface ProjectSkillOverride {
+	mode?: ProjectModePreference;
+	addFunctional?: string[];
+	removeFunctional?: string[];
+	addOpinionated?: string[];
+	removeOpinionated?: string[];
+}
+
 export interface ProjectCatalogConfig {
-	/** Canonical keys of projects currently loaded in the workbench (pronounced in left dropdown). */
+	/** Canonical keys of projects currently loaded in the workbench (pronounced in navigator). */
 	loaded: string[];
 	/** Virtual/custom projects explicitly created in workbench (persisted even with 0 sessions). */
 	custom: string[];
-	/** Optional named groups for organizing projects in display order. */
+	/** Legacy mutually-exclusive groups (migrated into composable `projectLabels`). */
 	groups: ProjectGroup[];
+	/** Composable labels per project: canonical project key -> normalized lowercase label slugs (e.g. ["gaming", "graphics", "linux"]). */
+	projectLabels: Record<string, string[]>;
+	/** Label -> default functional/opinionated skills & packs inherited by projects with that label. */
+	labelSkills: Record<string, LabelSkillMapping>;
+	/** Per-project skill & mode overrides layered on top of composable label defaults. */
+	projectSkills: Record<string, ProjectSkillOverride>;
 	/** Canonical keys of projects hidden from the default unloaded list (still searchable). */
 	hidden: string[];
 	/** Optional custom display labels (canonical key -> short label). */
@@ -28,6 +53,9 @@ export const DEFAULT_PROJECT_CATALOG: ProjectCatalogConfig = {
 	loaded: [],
 	custom: [],
 	groups: [],
+	projectLabels: {},
+	labelSkills: {},
+	projectSkills: {},
 	hidden: [],
 	labels: {},
 	merges: {},
@@ -37,6 +65,9 @@ export interface ProjectCatalogPatch {
 	loaded?: string[];
 	custom?: string[];
 	groups?: ProjectGroup[];
+	projectLabels?: Record<string, string[]>;
+	labelSkills?: Record<string, LabelSkillMapping>;
+	projectSkills?: Record<string, ProjectSkillOverride>;
 	hidden?: string[];
 	labels?: Record<string, string>;
 	merges?: Record<string, string>;
@@ -61,10 +92,65 @@ export interface ProjectOption {
 	loaded: boolean;
 	/** Whether this project is hidden from the default unloaded list. */
 	hidden: boolean;
-	/** Assigned organization group name, if any. */
+	/** Composable lowercase labels attached to this project (e.g. ["gaming", "graphics", "linux"]). */
+	tags: string[];
+	/** First composable label / legacy group name, if any. */
 	group: string | null;
 	/** Number of child project notes merged into this project via catalog.merges. */
 	mergedCount: number;
+}
+
+/** Normalize a composable label slug (e.g. "#Graphics & GPU" -> "graphics-gpu"). */
+export function normalizeLabelSlug(raw: string | null | undefined): string {
+	return (raw ?? "")
+		.trim()
+		.replace(/^#+/, "")
+		.toLowerCase()
+		.replace(/[^a-z0-9çğıöşü\-_\s]+/gi, " ")
+		.replace(/\s+/g, "-")
+		.replace(/-+/g, "-")
+		.replace(/^-|-$/g, "");
+}
+
+/** Split a legacy compound group name (e.g. "Gaming, Graphics & Linux") into composable label slugs. */
+export function splitLegacyGroupToLabels(groupName: string): string[] {
+	const parts = groupName
+		.split(/\s*(?:,|&|\+|\/|\band\b)\s*/i)
+		.map((part) => normalizeLabelSlug(part))
+		.filter(Boolean);
+	return [...new Set(parts)];
+}
+
+function normalizeSkillRefs(raw: unknown): string[] {
+	if (Array.isArray(raw)) {
+		return [...new Set(raw.map((v) => (typeof v === "string" ? v.trim() : "")).filter(Boolean))];
+	}
+	if (typeof raw === "string") {
+		return [...new Set(raw.split(",").map((s) => s.trim()).filter(Boolean))];
+	}
+	return [];
+}
+
+function normalizeModePref(raw: unknown): ProjectModePreference | undefined {
+	if (typeof raw !== "string") return undefined;
+	const v = raw.trim().toLowerCase();
+	if (v === "opinionated" || v === "on") return "opinionated";
+	if (v === "functional" || v === "off" || v === "non-opinionated") return "functional";
+	return undefined;
+}
+
+export function normalizeLabelList(raw: unknown): string[] {
+	const list = Array.isArray(raw) ? raw : typeof raw === "string" ? raw.split(",") : [];
+	const out: string[] = [];
+	const seen = new Set<string>();
+	for (const item of list) {
+		if (typeof item !== "string") continue;
+		const slug = normalizeLabelSlug(item);
+		if (!slug || seen.has(slug)) continue;
+		seen.add(slug);
+		out.push(slug);
+	}
+	return out.sort((a, b) => a.localeCompare(b));
 }
 
 /** Normalize a stored project string into a consistent canonical key (trimmed wikilink if note-like, or plain name). */
@@ -135,6 +221,69 @@ export function normalizeProjectCatalog(raw: unknown): ProjectCatalogConfig {
 		}
 	}
 
+	const projectLabels: Record<string, string[]> = {};
+	const hasExplicitProjectLabels = Boolean(obj.projectLabels && typeof obj.projectLabels === "object" && !Array.isArray(obj.projectLabels));
+	if (hasExplicitProjectLabels) {
+		for (const [k, v] of Object.entries(obj.projectLabels as Record<string, unknown>)) {
+			const normKey = normalizeProjectKey(k);
+			const list = normalizeLabelList(v);
+			if (normKey && list.length) projectLabels[normKey] = list;
+		}
+	}
+	// Automatically migrate legacy compound groups into composable labels when a project has none yet.
+	for (const group of groups) {
+		const split = splitLegacyGroupToLabels(group.name);
+		if (!split.length) continue;
+		for (const proj of group.projects) {
+			const existing = projectLabels[proj];
+			if (!existing || existing.length === 0) {
+				projectLabels[proj] = normalizeLabelList([...(existing ?? []), ...split]);
+			}
+		}
+	}
+
+	const labelSkills: Record<string, LabelSkillMapping> = {};
+	if (obj.labelSkills && typeof obj.labelSkills === "object" && !Array.isArray(obj.labelSkills)) {
+		for (const [rawLabel, val] of Object.entries(obj.labelSkills as Record<string, unknown>)) {
+			const slug = normalizeLabelSlug(rawLabel);
+			if (!slug || !val || typeof val !== "object" || Array.isArray(val)) continue;
+			const entry = val as Record<string, unknown>;
+			const functional = normalizeSkillRefs(entry.functional);
+			const opinionated = normalizeSkillRefs(entry.opinionated);
+			const defaultMode = normalizeModePref(entry.defaultMode);
+			if (functional.length || opinionated.length || defaultMode) {
+				labelSkills[slug] = {
+					functional,
+					opinionated,
+					...(defaultMode ? { defaultMode } : {}),
+				};
+			}
+		}
+	}
+
+	const projectSkills: Record<string, ProjectSkillOverride> = {};
+	if (obj.projectSkills && typeof obj.projectSkills === "object" && !Array.isArray(obj.projectSkills)) {
+		for (const [rawKey, val] of Object.entries(obj.projectSkills as Record<string, unknown>)) {
+			const normKey = normalizeProjectKey(rawKey);
+			if (!normKey || !val || typeof val !== "object" || Array.isArray(val)) continue;
+			const entry = val as Record<string, unknown>;
+			const mode = normalizeModePref(entry.mode);
+			const addFunctional = normalizeSkillRefs(entry.addFunctional);
+			const removeFunctional = normalizeSkillRefs(entry.removeFunctional);
+			const addOpinionated = normalizeSkillRefs(entry.addOpinionated);
+			const removeOpinionated = normalizeSkillRefs(entry.removeOpinionated);
+			if (mode || addFunctional.length || removeFunctional.length || addOpinionated.length || removeOpinionated.length) {
+				projectSkills[normKey] = {
+					...(mode ? { mode } : {}),
+					...(addFunctional.length ? { addFunctional } : {}),
+					...(removeFunctional.length ? { removeFunctional } : {}),
+					...(addOpinionated.length ? { addOpinionated } : {}),
+					...(removeOpinionated.length ? { removeOpinionated } : {}),
+				};
+			}
+		}
+	}
+
 	const labels: Record<string, string> = {};
 	if (obj.labels && typeof obj.labels === "object") {
 		for (const [k, v] of Object.entries(obj.labels as Record<string, unknown>)) {
@@ -155,7 +304,7 @@ export function normalizeProjectCatalog(raw: unknown): ProjectCatalogConfig {
 		}
 	}
 
-	return { loaded, custom, groups, hidden, labels, merges };
+	return { loaded, custom, groups, projectLabels, labelSkills, projectSkills, hidden, labels, merges };
 }
 
 /** Merge a partial or full patch onto an existing project catalog, returning a normalized copy. */
@@ -168,12 +317,18 @@ export function applyProjectCatalogPatch(current: ProjectCatalogConfig, patch: P
 			? dedupeProjectKeys(patch.hidden)
 			: base.hidden.filter((k) => !nextLoaded.some((l) => sameProject(l, k)));
 	const nextGroups = patch.groups !== undefined ? patch.groups : base.groups;
+	const nextProjectLabels = patch.projectLabels !== undefined ? patch.projectLabels : base.projectLabels;
+	const nextLabelSkills = patch.labelSkills !== undefined ? patch.labelSkills : base.labelSkills;
+	const nextProjectSkills = patch.projectSkills !== undefined ? patch.projectSkills : base.projectSkills;
 	const nextLabels = patch.labels !== undefined ? patch.labels : base.labels;
 	const nextMerges = patch.merges !== undefined ? patch.merges : base.merges;
 	return normalizeProjectCatalog({
 		loaded: nextLoaded,
 		custom: nextCustom,
 		groups: nextGroups,
+		projectLabels: nextProjectLabels,
+		labelSkills: nextLabelSkills,
+		projectSkills: nextProjectSkills,
 		hidden: nextHidden,
 		labels: nextLabels,
 		merges: nextMerges,
@@ -196,6 +351,10 @@ interface CatalogIndex {
 	labelBase: Map<string, string>;
 	groupExact: Map<string, string>;
 	groupBase: Map<string, string>;
+	tagsExact: Map<string, string[]>;
+	tagsBase: Map<string, string[]>;
+	skillOverrideExact: Map<string, ProjectSkillOverride>;
+	skillOverrideBase: Map<string, ProjectSkillOverride>;
 	canonicalCache: Map<string, string>;
 }
 
@@ -257,6 +416,28 @@ function indexOf(catalog: ProjectCatalogConfig): CatalogIndex {
 		}
 	}
 
+	const tagsExact = new Map<string, string[]>();
+	const tagsBase = new Map<string, string[]>();
+	for (const [k, tags] of Object.entries(catalog.projectLabels)) {
+		const mk = projectMatchKey(k);
+		if (!mk || !tags.length) continue;
+		const prev = tagsExact.get(mk) ?? [];
+		tagsExact.set(mk, normalizeLabelList([...prev, ...tags]));
+		const base = matchBase(mk);
+		const prevBase = tagsBase.get(base) ?? [];
+		tagsBase.set(base, normalizeLabelList([...prevBase, ...tags]));
+	}
+
+	const skillOverrideExact = new Map<string, ProjectSkillOverride>();
+	const skillOverrideBase = new Map<string, ProjectSkillOverride>();
+	for (const [k, ov] of Object.entries(catalog.projectSkills)) {
+		const mk = projectMatchKey(k);
+		if (!mk) continue;
+		if (!skillOverrideExact.has(mk)) skillOverrideExact.set(mk, ov);
+		const base = matchBase(mk);
+		if (!skillOverrideBase.has(base)) skillOverrideBase.set(base, ov);
+	}
+
 	idx = {
 		loadedExact,
 		loadedBase,
@@ -268,6 +449,10 @@ function indexOf(catalog: ProjectCatalogConfig): CatalogIndex {
 		labelBase,
 		groupExact,
 		groupBase,
+		tagsExact,
+		tagsBase,
+		skillOverrideExact,
+		skillOverrideBase,
 		canonicalCache: new Map(),
 	};
 	catalogIndexes.set(catalog, idx);
@@ -318,7 +503,56 @@ export function projectGroupOf(key: string | null | undefined, catalog: ProjectC
 	if (!norm) return null;
 	const mk = projectMatchKey(norm);
 	const idx = indexOf(catalog);
-	return idx.groupExact.get(mk) ?? idx.groupBase.get(matchBase(mk)) ?? null;
+	return idx.groupExact.get(mk) ?? idx.groupBase.get(matchBase(mk)) ?? idx.tagsExact.get(mk)?.[0] ?? idx.tagsBase.get(matchBase(mk))?.[0] ?? null;
+}
+
+/** Composable lowercase labels for a project (from catalog.projectLabels + optional note frontmatter `agent-labels`). */
+export function projectLabelsOf(
+	key: string | null | undefined,
+	catalog: ProjectCatalogConfig,
+	frontmatter?: Record<string, unknown> | null,
+): string[] {
+	const norm = canonicalProjectKey(key, catalog);
+	const fromCat: string[] = [];
+	if (norm) {
+		const mk = projectMatchKey(norm);
+		const idx = indexOf(catalog);
+		const exact = idx.tagsExact.get(mk) ?? idx.tagsBase.get(matchBase(mk));
+		if (exact) fromCat.push(...exact);
+	}
+	const fmRaw = frontmatter?.["agent-labels"] ?? frontmatter?.["agentLabels"];
+	const fromFm = fmRaw !== undefined ? normalizeLabelList(fmRaw) : [];
+	return normalizeLabelList([...fromCat, ...fromFm]);
+}
+
+/** Lookup per-project skill override from catalog.projectSkills. */
+export function projectSkillOverrideOf(
+	key: string | null | undefined,
+	catalog: ProjectCatalogConfig,
+): ProjectSkillOverride | null {
+	const norm = canonicalProjectKey(key, catalog);
+	if (!norm) return null;
+	const mk = projectMatchKey(norm);
+	const idx = indexOf(catalog);
+	return idx.skillOverrideExact.get(mk) ?? idx.skillOverrideBase.get(matchBase(mk)) ?? null;
+}
+
+/** Returns sorted list of all distinct composable labels across project assignments, label skill rules, and optional options. */
+export function allKnownProjectLabels(catalog: ProjectCatalogConfig, options?: ReadonlyArray<ProjectOption>): string[] {
+	const set = new Set<string>();
+	for (const tags of Object.values(catalog.projectLabels)) {
+		for (const t of tags) set.add(t);
+	}
+	for (const label of Object.keys(catalog.labelSkills)) {
+		const slug = normalizeLabelSlug(label);
+		if (slug) set.add(slug);
+	}
+	if (options) {
+		for (const opt of options) {
+			for (const t of opt.tags) set.add(t);
+		}
+	}
+	return [...set].sort((a, b) => a.localeCompare(b));
 }
 
 /** Short human-readable label for a project key (never includes [[ ]] or folder prefix). */
@@ -428,6 +662,8 @@ export function listProjectOptions(
 			return;
 		}
 		const loaded = isProjectLoaded(key, catalog) || (Boolean(opts.activeProject) && sameProject(key, opts.activeProject, catalog));
+		const fm = file ? (app.metadataCache.getFileCache(file)?.frontmatter as Record<string, unknown> | undefined) : undefined;
+		const tags = projectLabelsOf(key, catalog, fm);
 		byMatch.set(mk, {
 			key,
 			label: projectDisplayName(key, catalog),
@@ -437,7 +673,8 @@ export function listProjectOptions(
 			count: bumpCount,
 			loaded,
 			hidden: !loaded && isProjectHidden(key, catalog),
-			group: projectGroupOf(key, catalog),
+			tags,
+			group: projectGroupOf(key, catalog) ?? tags[0] ?? null,
 			mergedCount: 0,
 		});
 	};
@@ -472,6 +709,10 @@ export function listProjectOptions(
 			const file = resolveProjectFile(app, proj);
 			upsert(proj, file?.path ?? null, 0);
 		}
+	}
+	for (const proj of Object.keys(catalog.projectLabels)) {
+		const file = resolveProjectFile(app, proj);
+		upsert(proj, file?.path ?? null, 0);
 	}
 
 	// 4. Vault notes inside Projects/ (and Works/ Research/)
@@ -604,6 +845,18 @@ export function renameProjectKeyInSettings(
 	const hidden = cat.hidden.map(rewrite);
 	const groups = cat.groups.map((g) => ({ name: g.name, projects: g.projects.map(rewrite) }));
 
+	const projectLabels: Record<string, string[]> = {};
+	for (const [k, tags] of Object.entries(cat.projectLabels)) {
+		const nextKey = rewrite(k);
+		projectLabels[nextKey] = normalizeLabelList([...(projectLabels[nextKey] ?? []), ...tags]);
+	}
+
+	const projectSkills: Record<string, ProjectSkillOverride> = {};
+	for (const [k, ov] of Object.entries(cat.projectSkills)) {
+		const nextKey = rewrite(k);
+		projectSkills[nextKey] = ov;
+	}
+
 	const labels: Record<string, string> = {};
 	for (const [k, v] of Object.entries(cat.labels)) {
 		if (matchesOld(k)) {
@@ -628,7 +881,17 @@ export function renameProjectKeyInSettings(
 		changed: true,
 		activeProject,
 		sessionProjects,
-		projectCatalog: normalizeProjectCatalog({ loaded, custom, groups, hidden, labels, merges }),
+		projectCatalog: normalizeProjectCatalog({
+			loaded,
+			custom,
+			groups,
+			projectLabels,
+			labelSkills: cat.labelSkills,
+			projectSkills,
+			hidden,
+			labels,
+			merges,
+		}),
 	};
 }
 
@@ -644,18 +907,26 @@ export function buildOrganizeProjectsPrompt(opts: {
 		if (opts.activeProject && sameProject(p.key, opts.activeProject, opts.catalog)) flags.push("ACTIVE");
 		flags.push(p.loaded ? "loaded" : "unloaded");
 		if (p.hidden) flags.push("hidden");
-		if (p.group) flags.push(`group:${p.group}`);
+		if (p.tags?.length) flags.push(`labels:${p.tags.join("+")}`);
+		else if (p.group) flags.push(`group:${p.group}`);
 		if (p.folder) flags.push(`folder:${p.folder}`);
 		if (p.status) flags.push(`status:${p.status}`);
 		if (p.count > 0) flags.push(`refs:${p.count}`);
 		if (p.mergedCount > 0) flags.push(`merged:${p.mergedCount}`);
-		const labelPart = p.label !== projectDisplayName(p.key) ? ` (label: "${p.label}")` : "";
+		const labelPart = p.label !== projectDisplayName(p.key) ? ` (display: "${p.label}")` : "";
 		return `- ${p.key}${labelPart} [${flags.join(", ")}]`;
 	});
 
 	const existingMerges = Object.entries(opts.catalog.merges);
 	const mergesSection = existingMerges.length
 		? `\nCurrent merges (child -> parent):\n${existingMerges.map(([c, p]) => `- ${c} -> ${p}`).join("\n")}\n`
+		: "";
+
+	const existingLabelSkills = Object.entries(opts.catalog.labelSkills);
+	const labelSkillsSection = existingLabelSkills.length
+		? `\nCurrent label -> skill mappings:\n${existingLabelSkills
+				.map(([l, m]) => `- ${l}: functional=[${m.functional.join(", ")}], opinionated=[${m.opinionated.join(", ")}]${m.defaultMode ? `, defaultMode=${m.defaultMode}` : ""}`)
+				.join("\n")}\n`
 		: "";
 
 	return [
@@ -666,16 +937,18 @@ export function buildOrganizeProjectsPrompt(opts: {
 		`Current project catalog (${opts.projects.length} projects, ${opts.projects.filter((p) => p.loaded).length} loaded, ${opts.projects.filter((p) => p.hidden).length} hidden):`,
 		...lines,
 		mergesSection,
+		labelSkillsSection,
 		`Apply the organization directly using the \`obsidian_projects\` tool with \`mode: "organize"\`.`,
 		`Guidelines:`,
 		`- Use the exact project keys listed above (e.g. \`[[Projects/...]]\` or plain custom names).`,
-		`- \`loaded\`: projects that should stay loaded and pronounced at the top of the project dropdown.`,
-		`- \`groups\`: ordered array of \`{ name, projects }\` for organizing projects cleanly into categories.`,
+		`- \`loaded\`: projects that should stay loaded and visible in the Navigator (unloaded projects stay hidden until searched).`,
+		`- \`projectLabels\`: map of \`{ projectKey: ["label1", "label2"] }\` using short, **composable** lowercase labels (e.g. \`["gaming", "graphics", "linux"]\` instead of a compound group like "Gaming, Graphics & Linux"). Leave \`groups: []\` empty.`,
+		`- \`labelSkills\`: optional map of \`{ label: { functional: [...], opinionated: [...], defaultMode?: "functional" | "opinionated" } }\` mapping each label to domain pack IDs or skill names so projects inherit skills automatically.`,
 		`- \`hidden\`: projects to hide from the default unloaded list (e.g. archives, logs, finished/reference notes). Never put loaded projects in \`hidden\`.`,
 		`- \`merges\`: optional map of \`{ childKey: parentKey }\` to collapse related sub-notes/logs into one parent project.`,
 		`- \`labels\`: optional map of \`{ key: "Short Name" }\` for cleaner display names.`,
 		`- Inspect note frontmatter/contents with \`obsidian_note_info\` only if genuinely ambiguous.`,
-		`- After calling \`obsidian_projects\`, give a brief, clear summary of the changes (loaded projects, groups, merged notes, hidden count).`,
+		`- After calling \`obsidian_projects\`, give a brief, clear summary of the changes (loaded projects, composable labels, label->skill mappings, merged notes, hidden count).`,
 	].join("\n");
 }
 

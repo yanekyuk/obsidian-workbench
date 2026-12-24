@@ -1,22 +1,21 @@
 import { ItemView, Menu, Notice, TFile, setIcon, type ViewStateResult, type WorkspaceLeaf } from "obsidian";
 import type PiAgentPlugin from "../main";
-import { normalizeSessionRef, updateBriefStatus, type BriefStatus, type ConversationBrief } from "../conversationBriefs";
-import { projectDisplayName, projectForNote, resolveProjectFile, sameProject, type ProjectOption } from "../projectScope";
+import { normalizeSessionRef } from "../conversationBriefs";
+import { projectDisplayName, resolveProjectFile, sameProject, type ProjectOption } from "../projectScope";
 import { backendLabel, type AgentBackend } from "../rpc/AgentClient";
 import type { SessionSummary } from "../sessions";
 import type { ExecutionTarget } from "../syncedState";
 import { ChatSession, type SessionHost } from "./ChatSession";
 import { confirmAction } from "./modals";
-import { ProjectSwitcher } from "./ProjectSwitcher";
 import type { TabModeState } from "../modes";
 import { savedTabsFrom, type SavedTab } from "./savedTabs";
-import { SessionsDrawer, type DrawerMode } from "./SessionsDrawer";
-import { TabSwitcher, renderStatus, summarize } from "./TabSwitcher";
+import { renderStatus, summarize } from "./TabSwitcher";
+import { UnifiedNavigator } from "./UnifiedNavigator";
 
 export const VIEW_TYPE_PI = "pi-workbench-chat";
 
-// The chat panel: a toolbar, the session history, and one or more tabs, each a conversation
-// with its own pi. One tab is on screen; the others keep working behind the title's dropdown.
+// The chat panel: a slim breadcrumb header, a single Unified Navigator for projects & conversations,
+// and one or more tabs, each a conversation with its own agent.
 export class ChatView extends ItemView {
 	private tabs: ChatSession[] = [];
 	private active: ChatSession | null = null;
@@ -26,26 +25,24 @@ export class ChatView extends ItemView {
 	private sessionHost: SessionHost;
 
 	private tabsEl!: HTMLElement;
-	private projectEl!: HTMLElement;
-	private projectSepEl!: HTMLElement;
+	private navBtn!: HTMLElement;
+	private navAttentionEl!: HTMLElement;
 	private titleEl!: HTMLElement;
+	private projectLabelEl!: HTMLElement;
+	private projectSepEl!: HTMLElement;
 	private backendEl!: HTMLElement;
 	private hostEl!: HTMLElement;
 	private nameEl!: HTMLElement;
-	private othersEl!: HTMLElement;
-	private othersCountEl!: HTMLElement;
-	private sessionsBtn!: HTMLElement;
 	private reloadBtn!: HTMLElement;
-	private drawer!: SessionsDrawer;
-	private projectSwitcher!: ProjectSwitcher;
-	private switcher!: TabSwitcher;
+	private navigator!: UnifiedNavigator;
+
 	private tabChangedRaf: number | null = null;
 	private lastHeaderText = "";
-	private lastProjectBtnSig = "";
+	private lastProjectSig = "";
 	private lastBackend = "";
 	private lastHostSig = "";
 	private lastTitleText = "";
-	private lastOthersSig = "";
+	private lastAttentionSig = "";
 
 	constructor(
 		leaf: WorkspaceLeaf,
@@ -57,14 +54,14 @@ export class ChatView extends ItemView {
 			plugin,
 			view: this,
 			viewType: VIEW_TYPE_PI,
-			isShowing: (tab) => tab === this.active && this.contentEl.isShown() && !this.drawer.isOpen,
+			isShowing: (tab) => tab === this.active && this.contentEl.isShown() && !this.navigator.isOpen,
 			changed: (tab) => this.onTabChanged(tab),
 			reveal: (tab) => void this.revealTab(tab),
 			sessionsChanged: () => {
 				this.app.workspace.requestSaveLayout();
-				void this.drawer.refresh();
+				void this.navigator.refresh();
 			},
-			closeDrawer: () => this.drawer.close(),
+			closeDrawer: () => this.navigator.close(),
 			openFreshTab: (prompt, opts) => void this.openFreshTabWithPrompt(prompt, opts),
 		};
 	}
@@ -81,8 +78,6 @@ export class ChatView extends ItemView {
 		return "pi";
 	}
 
-	// The open tabs live in the view state, so Obsidian's workspace layout brings them back.
-	// A session that was never written to has no file yet and nothing to come back to.
 	getState(): Record<string, unknown> {
 		const kept = this.tabs.filter((tab) => tab.heldSessionFile !== null);
 		return {
@@ -105,9 +100,6 @@ export class ChatView extends ItemView {
 		await super.setState(state, result);
 	}
 
-	// Takes on tabs from somewhere else (a panel left over from before the plugin was renamed).
-	// A session that is already open in some tab is not opened twice.
-	// Before the panel has opened its own tabs they wait here, where the state Obsidian is about to apply can't overwrite them.
 	adoptTabs(tabs: SavedTab[]): void {
 		if (!this.ready) return void this.adopted.push(...tabs);
 		for (const tab of tabs) if (this.plugin.canRestoreTab(tab.sessionFile, undefined, tab.target)) this.addTab(tab, false);
@@ -116,18 +108,7 @@ export class ChatView extends ItemView {
 
 	async onOpen(): Promise<void> {
 		this.buildDom();
-		this.registerEvent(
-			this.app.workspace.on("active-leaf-change", () => {
-				if (this.drawer.isOpen) void this.drawer.refresh();
-			}),
-		);
-		this.registerEvent(
-			this.app.workspace.on("file-open", () => {
-				if (this.drawer.isOpen) void this.drawer.refresh();
-			}),
-		);
 		this.watchStatusBar();
-		// Obsidian applies the saved view state right after onOpen resolves; open the tabs once it has.
 		window.setTimeout(() => this.init());
 	}
 
@@ -136,14 +117,10 @@ export class ChatView extends ItemView {
 			window.cancelAnimationFrame(this.tabChangedRaf);
 			this.tabChangedRaf = null;
 		}
-		this.projectSwitcher.close();
-		this.switcher.close();
+		this.navigator.close();
 		await Promise.all(this.tabs.map((tab) => tab.dispose()));
 	}
 
-	// Obsidian's status bar floats over the bottom-right corner of the window, which is where
-	// this panel's composer buttons are when it sits in the right sidebar. How far the bar reaches
-	// into the panel is measured and handed to the stylesheet, which keeps the bottom edge clear.
 	private watchStatusBar(): void {
 		let raf: number | null = null;
 		let lastClearance = "";
@@ -161,7 +138,6 @@ export class ChatView extends ItemView {
 			if (raf !== null) return;
 			raf = window.requestAnimationFrame(runMeasure);
 		};
-		// The bar grows and shrinks with what plugins put in it; the panel moves with the layout.
 		const observer = new ResizeObserver(measure);
 		observer.observe(this.contentEl);
 		const bar = this.contentEl.ownerDocument.querySelector(".status-bar");
@@ -207,16 +183,30 @@ export class ChatView extends ItemView {
 		if (this.tabs.length > 1) menu.addItem((i) => i.setTitle("Close tab").setIcon("x").onClick(() => void this.closeTab(tab)));
 		menu.addSeparator();
 		menu.addItem((i) => i.setTitle("New project…").setIcon("folder-plus").onClick(() => void this.plugin.createProjectInteractive()));
+		if (tab.project) {
+			menu.addItem((i) =>
+				i
+					.setTitle(`Edit labels for "${projectDisplayName(tab.project, this.plugin.projectCatalog)}"…`)
+					.setIcon("tag")
+					.onClick(() => void this.plugin.editProjectLabelsInteractive(tab.project!)),
+			);
+		}
+		menu.addItem((i) =>
+			i
+				.setTitle("Label → Skill mappings…")
+				.setIcon("sliders-horizontal")
+				.onClick(() => void this.plugin.manageLabelSkillsInteractive()),
+		);
 		menu.addItem((i) => i.setTitle("Organize projects…").setIcon("sparkles").onClick(() => void this.plugin.organizeProjectsInteractive(tab.backend)));
 		menu.addItem((i) =>
 			i
 				.setTitle(tab.project ? `Move tab to project (${projectDisplayName(tab.project, this.plugin.projectCatalog)})…` : "Assign tab to project…")
-				.setIcon("tag")
+				.setIcon("folder-input")
 				.onClick(() => void tab.pickProject()),
 		);
 		menu.addSeparator();
 		menu.addItem((i) => i.setTitle("Rename session…").setIcon("pencil").onClick(() => void tab.renameCurrent()));
-		menu.addItem((i) => i.setTitle("Save conversation brief…").setIcon("bookmark-plus").onClick(() => void tab.saveBrief()));
+		menu.addItem((i) => i.setTitle("Sync project memory now").setIcon("brain").onClick(() => void tab.syncMemoryNow(true)));
 		menu.addItem((i) => i.setTitle("Fork to new tab").setIcon("git-fork").onClick(() => void this.forkCurrentTab()));
 		menu.addItem((i) => i.setTitle("Handoff to fresh tab").setIcon("arrow-right-circle").onClick(() => void tab.handoffToFreshTab()));
 		const otherBackend: AgentBackend = tab.backend === "pi" ? "acp" : "pi";
@@ -252,42 +242,34 @@ export class ChatView extends ItemView {
 		root.empty();
 		root.addClass("pi-view");
 
-		// Obsidian hides a view's own header (and its addAction buttons) while the view is
-		// docked in a sidebar, so the controls live inside the panel, styled like the file explorer's.
 		const toolbar = root.createDiv({ cls: "pi-toolbar" });
-		this.projectEl = toolbar.createEl("button", {
-			cls: "pi-toolbar-project clickable-icon",
-			attr: { type: "button", "aria-label": "Select project" },
+
+		// [☰] Unified Navigator toggle button (with subtle attention indicator for background tabs)
+		this.navBtn = toolbar.createEl("button", {
+			cls: "clickable-icon pi-toolbar-button pi-nav-trigger",
+			attr: { type: "button", "aria-label": "Projects & conversations" },
 		});
-		this.projectEl.addEventListener("click", () => {
-			this.switcher.close();
-			this.projectSwitcher.toggle();
+		setIcon(this.navBtn.createSpan({ cls: "pi-icon" }), "panel-left");
+		this.navAttentionEl = this.navBtn.createSpan({ cls: "pi-tab-status pi-nav-trigger-status" });
+		this.navAttentionEl.hide();
+		this.navBtn.addEventListener("click", () => this.toggleNavigator());
+
+		// Slim breadcrumb: Project / [Agy] Chat Title (clicking opens the Unified Navigator too)
+		this.titleEl = toolbar.createDiv({
+			cls: "pi-toolbar-title",
+			attr: { "aria-label": "Open projects & conversations navigator", role: "button", tabindex: "0" },
 		});
-		this.projectEl.addEventListener("keydown", (evt) => {
-			if (evt.key !== "Enter" && evt.key !== " " && evt.key !== "ArrowDown") return;
-			evt.preventDefault();
-			this.switcher.close();
-			this.projectSwitcher.open();
-		});
-		this.projectSepEl = toolbar.createSpan({ cls: "pi-toolbar-sep", text: "→" });
-		this.titleEl = toolbar.createDiv({ cls: "pi-toolbar-title", attr: { "aria-label": "Conversations", role: "button", tabindex: "0" } });
+		this.projectLabelEl = this.titleEl.createSpan({ cls: "pi-toolbar-proj-crumb" });
+		this.projectSepEl = this.titleEl.createSpan({ cls: "pi-toolbar-sep", text: "/" });
 		this.backendEl = this.titleEl.createSpan({ cls: "pi-backend-badge" });
 		this.hostEl = this.titleEl.createSpan({ cls: "pi-host-badge" });
 		this.hostEl.hide();
 		this.nameEl = this.titleEl.createSpan({ cls: "pi-toolbar-name" });
-		setIcon(this.titleEl.createSpan({ cls: "pi-icon" }), "chevron-down");
-		this.othersEl = this.titleEl.createSpan({ cls: "pi-toolbar-others" });
-		renderStatus(this.othersEl.createSpan({ cls: "pi-tab-status" }), "idle");
-		this.othersCountEl = this.othersEl.createSpan();
-		this.titleEl.addEventListener("click", () => {
-			this.projectSwitcher.close();
-			this.switcher.toggle();
-		});
+		this.titleEl.addEventListener("click", () => this.toggleNavigator());
 		this.titleEl.addEventListener("keydown", (evt) => {
-			if (evt.key !== "Enter" && evt.key !== " " && evt.key !== "ArrowDown") return;
+			if (evt.key !== "Enter" && evt.key !== " ") return;
 			evt.preventDefault();
-			this.projectSwitcher.close();
-			this.switcher.open();
+			this.toggleNavigator();
 		});
 
 		const buttons = toolbar.createDiv({ cls: "pi-toolbar-buttons" });
@@ -297,8 +279,7 @@ export class ChatView extends ItemView {
 			el.addEventListener("click", run);
 			return el;
 		};
-		button("plus", "New session", () => void this.newSession());
-		this.sessionsBtn = button("history", "Sessions & briefs", () => this.toggleSessions());
+		button("plus", "New conversation", () => void this.newSession());
 		this.reloadBtn = button("refresh-cw", "Reload agent (/reload)", () => void this.reload());
 		button("more-vertical", "More", (evt) => {
 			const menu = new Menu();
@@ -306,67 +287,49 @@ export class ChatView extends ItemView {
 			menu.showAtMouseEvent(evt);
 		});
 
-		this.projectSwitcher = new ProjectSwitcher(toolbar, this.projectEl, {
+		this.navigator = new UnifiedNavigator(root, {
 			projects: () => this.plugin.listProjects(),
 			catalog: () => this.plugin.projectCatalog,
 			activeProject: () => this.plugin.activeProject,
 			tabs: () => this.tabs,
+			activeTab: () => this.active,
+			sessionDirs: () => this.plugin.sessionDirectories(),
+			loadSessions: () => this.plugin.loadSessionList(),
+			projectOfSession: (path) => this.plugin.projectOfSession(path),
+			loadProjectMemory: (projectKey) => this.plugin.getProjectMemory(projectKey),
+			syncProjectMemory: (projectKey) => this.plugin.syncProjectMemoryNow(projectKey),
+			toggleProjectTask: async (projectKey, idx, next) => {
+				await this.plugin.toggleProjectTask(projectKey, idx, next);
+			},
+			openProjectMemoryFile: (projectKey) => this.plugin.openProjectMemoryFile(projectKey),
+			canChooseTarget: () => this.plugin.canChooseTarget,
+			defaultTarget: () => this.plugin.defaultTarget,
+			hostNameForTarget: (target) => this.plugin.hostNameForTarget(target),
+			setDefaultTarget: (target) => void this.plugin.setDefaultTarget(target),
 			selectProject: (project) => this.plugin.setActiveProject(project),
 			unloadProject: (project) => this.plugin.unloadProject(project),
 			openProjectNote: (option: ProjectOption) => {
 				const file = resolveProjectFile(this.app, option.key);
 				if (file) void this.app.workspace.getLeaf("tab").openFile(file);
 			},
+			editProjectLabels: (option: ProjectOption) => void this.plugin.editProjectLabelsInteractive(option.key),
+			manageLabelSkills: () => void this.plugin.manageLabelSkillsInteractive(),
 			createProject: (initialName) => void this.plugin.createProjectInteractive(initialName),
 			organizeProjects: () => void this.plugin.organizeProjectsInteractive(this.active?.backend),
-		});
-
-		this.switcher = new TabSwitcher(toolbar, this.titleEl, {
-			tabs: () => this.tabs,
-			active: () => this.active,
-			activeProject: () => this.plugin.activeProject,
-			projectCatalog: () => this.plugin.projectCatalog,
-			canChooseTarget: () => this.plugin.canChooseTarget,
-			defaultTarget: () => this.plugin.defaultTarget,
-			hostNameForTarget: (target) => this.plugin.hostNameForTarget(target),
-			setDefaultTarget: (target) => void this.plugin.setDefaultTarget(target),
-			select: (tab) => this.activate(tab),
-			close: (tab) => void this.closeTab(tab),
-			reload: (tab) => void (tab === this.active ? this.reload() : tab.reload()),
-			newTab: (backend, target) => this.newTab(backend, undefined, target),
-		});
-
-		this.drawer = new SessionsDrawer(root, {
-			sessionDirs: () => this.plugin.sessionDirectories(),
-			loadSessions: () => this.plugin.loadSessionList(),
-			loadBriefs: () => this.plugin.listBriefs(),
-			conversationsFolder: () => this.plugin.conversationsFolder,
-			activeProject: () => this.plugin.activeProject,
-			projectCatalog: () => this.plugin.projectCatalog,
-			activeNoteProject: () => projectForNote(this.app, this.app.workspace.getActiveFile(), undefined, this.plugin.projectCatalog),
-			projectOfSession: (path) => this.plugin.projectOfSession(path),
-			setActiveProject: (project) => void this.plugin.setActiveProject(project),
-			pickWorkspaceProject: () => void this.plugin.pickWorkspaceProject(),
-			setSessionProject: (session) => void this.setSessionProject(session),
-			currentSessionFile: () => this.active?.heldSessionFile ?? null,
-			sessionsOpenElsewhere: () => new Set(this.plugin.heldSessionFiles(this.active)),
-			canChooseTarget: () => this.plugin.canChooseTarget,
-			hostNameForTarget: (target) => this.plugin.hostNameForTarget(target),
+			selectTab: (tab) => this.activate(tab),
+			closeTab: (tab) => void this.closeTab(tab),
+			reloadTab: (tab) => void (tab === this.active ? this.reload() : tab.reload()),
+			moveTabProject: (tab) => void tab.pickProject(),
+			newTab: (backend, project, target) => this.newTab(backend, project, target),
 			openSession: (session, target) => void this.openSessionSummary(session, target),
 			renameSession: (session) => void this.renameSession(session),
+			setSessionProject: (session) => void this.setSessionProject(session),
 			duplicateSession: (session) => void this.duplicateSession(session),
 			deleteSession: (session) => void this.deleteSession(session),
-			saveBriefForSession: (session) => void this.saveBriefForSession(session),
-			saveBriefCurrent: () => void this.saveBriefCurrentTab(),
-			openBriefNote: (brief) => void this.openBriefNote(brief),
-			continueBrief: (brief, backend) => void this.plugin.continueFromBrief(brief.file, backend),
-			resumeBriefSession: (brief) => void this.resumeBriefSession(brief),
-			setBriefStatus: (brief, status) => void this.setBriefStatus(brief, status),
-			newSession: () => void this.newSession(),
 		});
-		this.drawer.onClose = () => {
+		this.navigator.onClose = () => {
 			root.removeClass("is-showing-sessions");
-			this.sessionsBtn.removeClass("is-active");
+			this.navBtn.removeClass("is-active");
 			this.active?.show();
 			this.focusComposer();
 		};
@@ -375,41 +338,14 @@ export class ChatView extends ItemView {
 	}
 
 	private renderTitle(): void {
-		const workspaceProj = this.plugin.activeProject;
 		const catalog = this.plugin.projectCatalog;
-
-		const otherProjectTabs = workspaceProj
-			? this.tabs.filter((tab) => !sameProject(tab.project, workspaceProj, catalog))
-			: [];
-		const otherProjAttention = summarize(otherProjectTabs);
-		const projLabel = workspaceProj ? projectDisplayName(workspaceProj, catalog) : "";
-		const projSig = `${workspaceProj ?? ""}|${projLabel}|${otherProjAttention?.status ?? ""}|${otherProjAttention?.label ?? ""}`;
-
-		if (projSig !== this.lastProjectBtnSig) {
-			this.lastProjectBtnSig = projSig;
-			this.projectEl.empty();
-			this.projectEl.toggleClass("is-scoped", Boolean(workspaceProj));
-			this.projectEl.toggleClass("is-all", !workspaceProj);
-
-			if (workspaceProj) {
-				setIcon(this.projectEl.createSpan({ cls: "pi-icon" }), "folder-open");
-				this.projectEl.createSpan({ cls: "pi-toolbar-project-name", text: projLabel });
-				setIcon(this.projectEl.createSpan({ cls: "pi-icon pi-toolbar-chevron" }), "chevron-down");
-				if (otherProjAttention) {
-					const mark = this.projectEl.createSpan({ cls: "pi-tab-status pi-toolbar-project-status" });
-					renderStatus(mark, otherProjAttention.status);
-				}
-				this.projectEl.setAttr(
-					"aria-label",
-					`Project: ${projLabel}${otherProjAttention ? ` (${otherProjAttention.label})` : ""}. Click to switch, load/unload, create, or organize projects.`,
-				);
-			} else {
-				setIcon(this.projectEl.createSpan({ cls: "pi-icon" }), "layers");
-				this.projectEl.createSpan({ cls: "pi-toolbar-project-name", text: "All projects" });
-				setIcon(this.projectEl.createSpan({ cls: "pi-icon pi-toolbar-chevron" }), "chevron-down");
-				this.projectEl.setAttr("aria-label", "All projects. Click to select, load, create, or organize projects.");
-			}
-			this.projectSepEl.show();
+		const activeTabProj = this.active?.project ?? this.plugin.activeProject;
+		const projLabel = activeTabProj ? projectDisplayName(activeTabProj, catalog) : "";
+		if (projLabel !== this.lastProjectSig) {
+			this.lastProjectSig = projLabel;
+			this.projectLabelEl.setText(projLabel);
+			this.projectLabelEl.toggle(Boolean(projLabel));
+			this.projectSepEl.toggle(Boolean(projLabel));
 		}
 
 		const backend = this.active?.backend ?? this.plugin.settings.backend;
@@ -420,6 +356,7 @@ export class ChatView extends ItemView {
 			this.backendEl.dataset.backend = backend;
 			this.reloadBtn.setAttr("aria-label", `Reload ${label} (/reload)`);
 		}
+
 		const tabTarget: ExecutionTarget = this.active?.target ?? this.plugin.defaultTarget;
 		const showHost = this.plugin.canChooseTarget || (this.plugin.hasLocalFs && tabTarget === "remote");
 		const hostLabel = this.plugin.hostNameForTarget(tabTarget);
@@ -433,24 +370,24 @@ export class ChatView extends ItemView {
 				this.hostEl.setAttr("aria-label", `Running on ${hostLabel} (${tabTarget})`);
 			}
 		}
+
 		const titleText = this.active?.title ?? "New session";
 		if (titleText !== this.lastTitleText) {
 			this.lastTitleText = titleText;
 			this.nameEl.setText(titleText);
 		}
 
-		const scopedOtherTabs = this.tabs.filter(
-			(tab) => tab !== this.active && (!workspaceProj || sameProject(tab.project, workspaceProj, catalog)),
-		);
-		const others = summarize(scopedOtherTabs);
-		const othersSig = others ? `${others.status}|${others.count}|${others.label}` : "";
-		if (othersSig !== this.lastOthersSig) {
-			this.lastOthersSig = othersSig;
-			this.othersEl.toggle(others !== null);
-			if (others) {
-				renderStatus(this.othersEl.firstElementChild as HTMLElement, others.status);
-				this.othersCountEl.setText(others.count > 1 ? String(others.count) : "");
-				this.othersEl.setAttr("aria-label", others.label);
+		const otherTabs = this.tabs.filter((t) => t !== this.active);
+		const attention = summarize(otherTabs);
+		const attentionSig = attention ? `${attention.status}|${attention.count}|${attention.label}` : "";
+		if (attentionSig !== this.lastAttentionSig) {
+			this.lastAttentionSig = attentionSig;
+			this.navAttentionEl.toggle(attention !== null);
+			if (attention) {
+				renderStatus(this.navAttentionEl, attention.status);
+				this.navBtn.setAttr("aria-label", `Projects & conversations (${attention.label})`);
+			} else {
+				this.navBtn.setAttr("aria-label", "Projects & conversations");
 			}
 		}
 	}
@@ -458,9 +395,11 @@ export class ChatView extends ItemView {
 	refreshProjectUi(): void {
 		if (!this.titleEl) return;
 		this.renderTitle();
-		this.switcher.update();
-		this.projectSwitcher.update();
-		if (this.drawer.isOpen) void this.drawer.refresh();
+		this.navigator.update();
+	}
+
+	invalidateProjectMemory(projectKey?: string): void {
+		this.navigator?.invalidateMemory(projectKey);
 	}
 
 	onProjectScopeChanged(): void {
@@ -481,7 +420,6 @@ export class ChatView extends ItemView {
 		this.refreshProjectUi();
 	}
 
-	/** Unload every open tab belonging to `project` (disposing empty ones, sleeping saved ones). Returns false if user cancelled on a busy tab. */
 	async unloadTabsForProject(project: string): Promise<boolean> {
 		const catalog = this.plugin.projectCatalog;
 		const matching = this.tabs.filter((tab) => sameProject(tab.project, project, catalog));
@@ -524,22 +462,18 @@ export class ChatView extends ItemView {
 		}
 		this.app.workspace.requestSaveLayout();
 		this.renderTitle();
-		this.switcher.update();
-		this.projectSwitcher.update();
+		this.navigator.update();
 		return true;
 	}
 
 	// ---------------------------------------------------------------- tabs
 
-	// Opens the tabs the workspace layout remembers, or the last session, or a fresh one.
-	// Only the tab on screen starts its pi; the rest start when they are first looked at.
 	private init(): void {
 		if (this.ready) return;
 		this.ready = true;
 		const { resumeLastSession, lastSessionFile } = this.plugin.settings;
 		const own = !resumeLastSession ? [] : this.saved ? this.saved.tabs : lastSessionFile ? [{ sessionFile: lastSessionFile, title: "" }] : [];
 		const wanted = [...own, ...this.adopted.splice(0), ...this.plugin.takePendingTabs()];
-		// Each session file gets one pi, whichever panel asks first.
 		for (const tab of wanted) {
 			if (this.plugin.canRestoreTab(tab.sessionFile, undefined, tab.target)) this.addTab(tab, false);
 		}
@@ -555,10 +489,9 @@ export class ChatView extends ItemView {
 	}
 
 	refreshSessions(): void {
-		void this.drawer?.refresh();
+		void this.navigator?.refresh();
 	}
 
-	// The tab on screen. Commands can arrive before the panel has opened its tabs.
 	current(): ChatSession {
 		this.init();
 		return this.active as ChatSession;
@@ -583,7 +516,7 @@ export class ChatView extends ItemView {
 	}
 
 	private activate(tab: ChatSession): void {
-		this.drawer.close();
+		this.navigator.close();
 		if (tab !== this.active) {
 			this.active?.hide();
 			this.active = tab;
@@ -607,10 +540,8 @@ export class ChatView extends ItemView {
 	private flushTabChanged(): void {
 		if (!this.titleEl) return;
 		this.renderTitle();
-		this.switcher.update();
-		this.projectSwitcher.update();
+		this.navigator.update();
 		this.plugin.statusBar.refresh();
-		// Refreshes the workspace tab's title only when the text actually changed.
 		const headerText = this.getDisplayText();
 		if (headerText !== this.lastHeaderText) {
 			this.lastHeaderText = headerText;
@@ -645,7 +576,6 @@ export class ChatView extends ItemView {
 		this.activate(tab);
 	}
 
-	// A new tab beside the ones that are open. An empty one with the same backend, target, and compatible project is reused.
 	newTab(backend?: AgentBackend, project?: string | null, target?: ExecutionTarget): void {
 		this.init();
 		const targetBackend = backend ?? this.plugin.settings.backend;
@@ -669,12 +599,13 @@ export class ChatView extends ItemView {
 		this.activate(this.addTab({ sessionFile: null, backend: targetBackend, project: targetProject, target: targetHost }, false));
 	}
 
-	// Closing stops that tab's pi. The conversation stays in the session history.
 	async closeTab(tab: ChatSession): Promise<void> {
 		if (!this.tabs.includes(tab)) return;
 		if (tab.isBusy && !(await confirmAction(this.app, "Close this tab?", `${tab.backendLabel} is still working in "${tab.title}". Closing the tab stops it.`, "Stop and close"))) return;
 		const index = this.tabs.indexOf(tab);
 		if (index === -1) return;
+		// Kick off background memory & auto-title sync before tearing down the tab (non-blocking).
+		tab.flushMemoryOnClose();
 		this.tabs.splice(index, 1);
 		if (tab === this.active) {
 			this.active = null;
@@ -692,11 +623,9 @@ export class ChatView extends ItemView {
 
 	// ---------------------------------------------------------------- sessions
 
-	// A fresh session, in a tab of its own. A conversation is never swapped out from under the
-	// user: the only tab that gets reused is one with nothing in it.
 	async newSession(): Promise<void> {
 		this.init();
-		this.drawer.close();
+		this.navigator.close();
 		this.newTab();
 	}
 
@@ -707,7 +636,6 @@ export class ChatView extends ItemView {
 
 	async openSession(path: string, target?: ExecutionTarget): Promise<void> {
 		this.init();
-		// Two pi processes appending to one session file would corrupt it; go to the tab that has it.
 		const holder = this.plugin.holderOf(path);
 		if (holder) return holder.view.revealTab(holder.tab);
 		const resolved = target
@@ -715,7 +643,7 @@ export class ChatView extends ItemView {
 			: this.plugin.resolveTargetForSession(path);
 		if (!(await this.plugin.sessionExists(resolved.path, resolved.target))) {
 			new Notice("That session file no longer exists.");
-			return void this.drawer.refresh();
+			return void this.navigator.refresh();
 		}
 		const holderAfterCheck = this.plugin.holderOf(resolved.path);
 		if (holderAfterCheck) return holderAfterCheck.view.revealTab(holderAfterCheck.tab);
@@ -724,7 +652,6 @@ export class ChatView extends ItemView {
 		const scope = this.plugin.activeProject;
 		const catalog = this.plugin.projectCatalog;
 		if (scope && !sameProject(sessionProj, scope, catalog)) {
-			// Ensure the opened conversation is visible in the active project's dropdown.
 			await this.plugin.setActiveProject(sessionProj);
 		}
 		const empty =
@@ -742,23 +669,27 @@ export class ChatView extends ItemView {
 		await empty.load(resolved.path);
 	}
 
-	toggleSessions(mode?: DrawerMode): void {
+	toggleNavigator(): void {
 		this.init();
-		if (this.drawer.isOpen && !mode) return this.drawer.close();
-		this.projectSwitcher.close();
-		this.switcher.close();
+		if (this.navigator.isOpen) return this.navigator.close();
 		this.active?.hide();
 		this.contentEl.addClass("is-showing-sessions");
-		this.sessionsBtn.addClass("is-active");
-		this.drawer.open(mode);
+		this.navBtn.addClass("is-active");
+		this.navigator.open();
 	}
 
-	openBriefsDrawer(): void {
-		this.toggleSessions("briefs");
+	toggleSessions(): void {
+		this.toggleNavigator();
 	}
 
-	// pi can only name the session it has loaded, so renaming another one opens it first.
-	// Writing the entry into the file by hand could collide with a pi that has it open.
+	showTabs(): void {
+		this.toggleNavigator();
+	}
+
+	showProjects(): void {
+		this.toggleNavigator();
+	}
+
 	private async renameSession(session: SessionSummary): Promise<void> {
 		await (await this.opened(session))?.renameCurrent();
 	}
@@ -776,40 +707,10 @@ export class ChatView extends ItemView {
 		await this.current().pickProject();
 	}
 
-	private async saveBriefForSession(session: SessionSummary): Promise<void> {
-		const tab = await this.opened(session);
-		if (tab) await tab.saveBrief();
-	}
-
-	private async openBriefNote(brief: ConversationBrief): Promise<void> {
-		await this.app.workspace.getLeaf("tab").openFile(brief.file);
-	}
-
-	private async resumeBriefSession(brief: ConversationBrief): Promise<void> {
-		const latest = brief.sessions[brief.sessions.length - 1];
-		if (!latest) {
-			new Notice("This brief doesn't have a linked raw session yet.");
-			return;
-		}
-		const resolved = await this.plugin.resolveLinkedSession(latest).catch(() => null);
-		if (!resolved) {
-			new Notice("That raw session isn't on this machine—use Continue in Agy or Pi instead.");
-			return;
-		}
-		const target = this.plugin.resolveTargetForSession(resolved);
-		await this.openSession(target.path, target.target);
-	}
-
-	private async setBriefStatus(brief: ConversationBrief, status: BriefStatus): Promise<void> {
-		await updateBriefStatus(this.app, brief.file, status);
-		window.setTimeout(() => void this.drawer.refresh(), 100);
-	}
-
 	private async duplicateSession(session: SessionSummary): Promise<void> {
 		await (await this.opened(session))?.duplicate();
 	}
 
-	// The tab that has this session, opened if need be, with its pi up.
 	private async opened(session: SessionSummary): Promise<ChatSession | null> {
 		const resolved = this.plugin.resolveTargetForSession(session);
 		await this.openSession(resolved.path, resolved.target);
@@ -822,10 +723,9 @@ export class ChatView extends ItemView {
 		const ok = await confirmAction(this.app, "Move session to trash?", `"${session.title}" will be moved to the system trash.`, "Move to trash");
 		if (!ok) return;
 		try {
-			// Let go of the file before removing it, or pi would recreate it on its next write.
 			const holder = this.plugin.holderOf(session.path);
 			if (holder) await holder.view.closeTab(holder.tab);
-			if (this.plugin.holderOf(session.path)) return; // the user chose to keep a busy tab open
+			if (this.plugin.holderOf(session.path)) return;
 			const resolved = this.plugin.resolveTargetForSession(session);
 			await this.plugin.trashSessionFile(resolved.path, resolved.target);
 			if (this.plugin.settings.lastSessionFile === resolved.path) {
@@ -835,32 +735,18 @@ export class ChatView extends ItemView {
 		} catch (err) {
 			new Notice(`Couldn't move the session to the trash: ${(err as Error).message}`);
 		}
-		void this.drawer.refresh();
+		void this.navigator.refresh();
 	}
 
-	// ---------------------------------------------------------------- for the plugin's commands
+	// ---------------------------------------------------------------- commands
 
 	focusComposer(): void {
 		this.active?.focusComposer();
 	}
 
 	insertText(text: string): void {
-		this.drawer.close();
+		this.navigator.close();
 		this.current().insertText(text);
-	}
-
-	showTabs(): void {
-		this.init();
-		this.drawer.close();
-		this.projectSwitcher.close();
-		this.switcher.open();
-	}
-
-	showProjects(): void {
-		this.init();
-		this.drawer.close();
-		this.switcher.close();
-		this.projectSwitcher.open();
 	}
 
 	closeCurrentTab(): Promise<void> {
@@ -882,20 +768,13 @@ export class ChatView extends ItemView {
 		opts?: { backend?: AgentBackend; autoSend?: boolean; briefFile?: TFile; project?: string | null; title?: string },
 	): Promise<void> {
 		this.init();
-		this.drawer.close();
+		this.navigator.close();
 		const targetBackend = opts?.backend ?? this.active?.backend ?? this.plugin.settings.backend;
 		this.newTab(targetBackend, opts?.project);
 		const tab = this.current();
-		if (opts?.briefFile) tab.attachToBrief(opts.briefFile);
 		if (opts?.title) tab.setInitialSessionTitle(opts.title);
 		tab.insertText(prompt);
 		if (opts?.autoSend) await tab.sendDraft();
-	}
-
-	async saveBriefCurrentTab(): Promise<void> {
-		this.init();
-		this.drawer.close();
-		await this.current().saveBrief();
 	}
 
 	handoffCurrentTab(): Promise<void> {
@@ -919,15 +798,13 @@ export class ChatView extends ItemView {
 		return this.tabs.some((tab) => !tab.replaceable);
 	}
 
-	// After an update: tabs where pi is at rest pick up the new code, the others are left alone.
 	async reloadIdleTabs(): Promise<void> {
 		await Promise.all(this.tabs.filter((tab) => tab.isRunning && tab.replaceable).map((tab) => tab.reload()));
 	}
 
-	// Acts on the tab on screen; the button turns while that tab's pi comes back up.
 	async reload(): Promise<void> {
 		const tab = this.current();
-		this.drawer.close();
+		this.navigator.close();
 		this.reloadBtn.addClass("is-reloading");
 		try {
 			await tab.reload();

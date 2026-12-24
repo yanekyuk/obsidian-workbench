@@ -56,12 +56,13 @@ export { capMcpText } from ${JSON.stringify(join(root, "src/mcpBridge.ts"))};
 export { extractTouchedPath, runVerifyCommand, formatVerifyRetryPrompt, LoopGuard, appendFriction, buildRetroPrompt, buildHandoffPrompt, buildEvaluatorPrompt } from ${JSON.stringify(join(root, "src/harness.ts"))};
 export { parseTranscript, isTranscriptFinished, parentTranscriptReceivedFrom, findSubagentConversationIdInParent, resolveSubagentTranscriptPath, checkSubagentFinished } from ${JSON.stringify(join(root, "src/view/SubagentModal.ts"))};
 export { AcpClient, classifyAcpCommands, formatUnifiedDiff, buildPriorConversationContext } from ${JSON.stringify(join(root, "src/rpc/AcpClient.ts"))};
-export { loadPackCatalog, parseProjectModeFrontmatter, seedTabModeState, setTabMode, togglePackInState, toggleSkillInState, resolveModeRuntime, formatModeDeltaBlock, packSkillsAsSlashCommands, parseModeCommand, describeModePill } from ${JSON.stringify(join(root, "src/modes.ts"))};
+export { loadPackCatalog, parseProjectModeFrontmatter, seedTabModeState, resolveProjectTabModeState, computeProjectSkillOverride, setTabMode, togglePackInState, toggleSkillInState, resolveModeRuntime, formatModeDeltaBlock, packSkillsAsSlashCommands, parseModeCommand, describeModePill } from ${JSON.stringify(join(root, "src/modes.ts"))};
 export { commandItemsOf, filterCommandItems } from ${JSON.stringify(join(root, "src/view/ComposerSuggest.ts"))};
 export { PiRemoteServer } from ${JSON.stringify(join(root, "src/remote/server.ts"))};
 export { PiRemoteClient } from ${JSON.stringify(join(root, "src/remote/client.ts"))};
 export { DEFAULT_SERVER_PORT, generateServerToken, tokensMatch, normalizeHttpUrl, normalizeWsUrl } from ${JSON.stringify(join(root, "src/remote/ws.ts"))};
-export { DEFAULT_PROJECT_CATALOG, normalizeProjectCatalog, applyProjectCatalogPatch, canonicalProjectKey, sameProject, projectDisplayName, isProjectLoaded, isProjectHidden, projectGroupOf, resolveSessionProject, inheritSessionProjectEntry, renameProjectKeyInSettings, buildOrganizeProjectsPrompt, extractProjectBrief } from ${JSON.stringify(join(root, "src/projectScope.ts"))};
+export { DEFAULT_PROJECT_CATALOG, normalizeProjectCatalog, applyProjectCatalogPatch, canonicalProjectKey, sameProject, projectDisplayName, isProjectLoaded, isProjectHidden, projectGroupOf, projectLabelsOf, allKnownProjectLabels, normalizeLabelSlug, splitLegacyGroupToLabels, resolveSessionProject, inheritSessionProjectEntry, renameProjectKeyInSettings, buildOrganizeProjectsPrompt, extractProjectBrief } from ${JSON.stringify(join(root, "src/projectScope.ts"))};
+export { createEmptyProjectMemory, projectMemorySlug, serializeProjectMemory, parseProjectMemory, summarizeProjectMemory, formatProjectMemoryContext, buildProjectMemoryPromptInput, parseProjectMemoryUpdateResponse, applyProjectMemoryUpdate, buildPiMemoryArgs, buildAgyMemoryArgs } from ${JSON.stringify(join(root, "src/projectMemory.ts"))};
 export { extractIntentLine } from ${JSON.stringify(join(root, "src/view/blocks.ts"))};
 export { pickIdleTabsToUnload } from ${JSON.stringify(join(root, "src/view/idleReaper.ts"))};
 export { createEmptySyncedState, normalizeSyncedState, mergeSyncedStates, seedSyncedStateFromLegacy, projectMapFromSyncedState, acpTitlesFromSyncedState, sessionHostsFromSyncedState, setSyncedProjectCatalog, setSyncedSessionProject, setSyncedAcpTitle, setSyncedSessionHost, upsertKnownHost } from ${JSON.stringify(join(root, "src/syncedState.ts"))};
@@ -82,7 +83,7 @@ const obsidianStub = {
 };
 const outfile = join(work, "bundle.mjs");
 await esbuild.build({ entryPoints: [entry], bundle: true, platform: "node", format: "esm", outfile, logLevel: "error", plugins: [obsidianStub, bundledFiles] });
-const { PiRpcClient, Requirements, resolveEnv, sharedPiEnvironment, environmentForShell, DEFAULT_SETTINGS, listSessions, splitHeader, splitPreviews, parseOptions, parseMultiSelect, parseElicitationFields, parsePiList, findRequired, manualInstallCommands, REQUIRED_PACKAGES, SKILLS_PACKAGE, OBSIDIAN_SKILLS, tasksFrom, TOOL_RENDERERS, vaultMcpServers, probeMcp, unusableMcpServers, hasLegacyMcpCommand, summarize, scopeModels, backendLabel, savedTabsFrom, panelsIn, extractBundledFiles, USER_AGENT_DIR, HARNESS_AGENT_DIR, prepareAgentDir, sessionDirFor, vaultSessionDirFor, migratePiSessionsToVault, disabled, enabled, isDisabled, loadsAllSkills, readPackageEntries, replacePackageEntry, splitTitle, markdownOf, commandAllowed, snapshotBefore, snapshotAfter, unchangedSince, transcriptMarkdown, resolveLinked, sessionDirs, activeBranchesOf, activePathOf, branchTurnsOf, cleanBranchSummary, entryIdOf, BRANCH_ANCHOR_TYPE, BRANCH_START_TYPE, buildSystemPrompt, extractProjectScope, lastInjectedProjectFromMessages, planProjectScopeInjection, DEFAULT_SHELL_TIMEOUT_SECONDS, TREE_COMMAND, rewordMessage, splitContext, withContext, SearchIndex, trimToolOutput, lineHash, formatHashlines, applyHashlineEdits, capMcpText, extractTouchedPath, runVerifyCommand, formatVerifyRetryPrompt, LoopGuard, appendFriction, buildRetroPrompt, buildHandoffPrompt, buildEvaluatorPrompt, parseTranscript, isTranscriptFinished, parentTranscriptReceivedFrom, findSubagentConversationIdInParent, resolveSubagentTranscriptPath, checkSubagentFinished, AcpClient, classifyAcpCommands, loadPackCatalog, parseProjectModeFrontmatter, seedTabModeState, setTabMode, togglePackInState, toggleSkillInState, resolveModeRuntime, formatModeDeltaBlock, packSkillsAsSlashCommands, parseModeCommand, describeModePill, commandItemsOf, filterCommandItems, formatUnifiedDiff, buildPriorConversationContext, PiRemoteServer, PiRemoteClient, DEFAULT_SERVER_PORT, generateServerToken, tokensMatch, normalizeHttpUrl, normalizeWsUrl, DEFAULT_PROJECT_CATALOG, normalizeProjectCatalog, applyProjectCatalogPatch, canonicalProjectKey, sameProject, projectDisplayName, isProjectLoaded, isProjectHidden, projectGroupOf, resolveSessionProject, inheritSessionProjectEntry, renameProjectKeyInSettings, buildOrganizeProjectsPrompt, extractProjectBrief, extractIntentLine, pickIdleTabsToUnload, createEmptySyncedState, normalizeSyncedState, mergeSyncedStates, seedSyncedStateFromLegacy, projectMapFromSyncedState, acpTitlesFromSyncedState, sessionHostsFromSyncedState, setSyncedProjectCatalog, setSyncedSessionProject, setSyncedAcpTitle, setSyncedSessionHost, upsertKnownHost, buildBriefSuggestionInput, buildContinuePrompt, buildPolishBriefPrompt, extractBriefContinuationInfo, extractBriefContinuationTitle, formatBriefContinuationTitle, inferBriefDraft, parseBriefSuggestionResponse, stripContinuationTimestamp, buildAgySuggestArgs, buildPiSuggestArgs, extractAgyPrintOutput, extractPiJsonOutput } =
+const { PiRpcClient, Requirements, resolveEnv, sharedPiEnvironment, environmentForShell, DEFAULT_SETTINGS, listSessions, splitHeader, splitPreviews, parseOptions, parseMultiSelect, parseElicitationFields, parsePiList, findRequired, manualInstallCommands, REQUIRED_PACKAGES, SKILLS_PACKAGE, OBSIDIAN_SKILLS, tasksFrom, TOOL_RENDERERS, vaultMcpServers, probeMcp, unusableMcpServers, hasLegacyMcpCommand, summarize, scopeModels, backendLabel, savedTabsFrom, panelsIn, extractBundledFiles, USER_AGENT_DIR, HARNESS_AGENT_DIR, prepareAgentDir, sessionDirFor, vaultSessionDirFor, migratePiSessionsToVault, disabled, enabled, isDisabled, loadsAllSkills, readPackageEntries, replacePackageEntry, splitTitle, markdownOf, commandAllowed, snapshotBefore, snapshotAfter, unchangedSince, transcriptMarkdown, resolveLinked, sessionDirs, activeBranchesOf, activePathOf, branchTurnsOf, cleanBranchSummary, entryIdOf, BRANCH_ANCHOR_TYPE, BRANCH_START_TYPE, buildSystemPrompt, extractProjectScope, lastInjectedProjectFromMessages, planProjectScopeInjection, DEFAULT_SHELL_TIMEOUT_SECONDS, TREE_COMMAND, rewordMessage, splitContext, withContext, SearchIndex, trimToolOutput, lineHash, formatHashlines, applyHashlineEdits, capMcpText, extractTouchedPath, runVerifyCommand, formatVerifyRetryPrompt, LoopGuard, appendFriction, buildRetroPrompt, buildHandoffPrompt, buildEvaluatorPrompt, parseTranscript, isTranscriptFinished, parentTranscriptReceivedFrom, findSubagentConversationIdInParent, resolveSubagentTranscriptPath, checkSubagentFinished, AcpClient, classifyAcpCommands, loadPackCatalog, parseProjectModeFrontmatter, seedTabModeState, resolveProjectTabModeState, computeProjectSkillOverride, setTabMode, togglePackInState, toggleSkillInState, resolveModeRuntime, formatModeDeltaBlock, packSkillsAsSlashCommands, parseModeCommand, describeModePill, commandItemsOf, filterCommandItems, formatUnifiedDiff, buildPriorConversationContext, PiRemoteServer, PiRemoteClient, DEFAULT_SERVER_PORT, generateServerToken, tokensMatch, normalizeHttpUrl, normalizeWsUrl, DEFAULT_PROJECT_CATALOG, normalizeProjectCatalog, applyProjectCatalogPatch, canonicalProjectKey, sameProject, projectDisplayName, isProjectLoaded, isProjectHidden, projectGroupOf, projectLabelsOf, allKnownProjectLabels, normalizeLabelSlug, splitLegacyGroupToLabels, resolveSessionProject, inheritSessionProjectEntry, renameProjectKeyInSettings, buildOrganizeProjectsPrompt, extractProjectBrief, createEmptyProjectMemory, projectMemorySlug, serializeProjectMemory, parseProjectMemory, summarizeProjectMemory, formatProjectMemoryContext, buildProjectMemoryPromptInput, parseProjectMemoryUpdateResponse, applyProjectMemoryUpdate, buildPiMemoryArgs, buildAgyMemoryArgs, extractIntentLine, pickIdleTabsToUnload, createEmptySyncedState, normalizeSyncedState, mergeSyncedStates, seedSyncedStateFromLegacy, projectMapFromSyncedState, acpTitlesFromSyncedState, sessionHostsFromSyncedState, setSyncedProjectCatalog, setSyncedSessionProject, setSyncedAcpTitle, setSyncedSessionHost, upsertKnownHost, buildBriefSuggestionInput, buildContinuePrompt, buildPolishBriefPrompt, extractBriefContinuationInfo, extractBriefContinuationTitle, formatBriefContinuationTitle, inferBriefDraft, parseBriefSuggestionResponse, stripContinuationTimestamp, buildAgySuggestArgs, buildPiSuggestArgs, extractAgyPrintOutput, extractPiJsonOutput } =
 	await import(pathToFileURL(outfile).href);
 
 const withPrompt = process.argv.includes("--prompt");
@@ -2621,4 +2622,206 @@ rl.on("line", (line) => {
 		"briefs: remote server suggest_brief round-trips model suggestions for Mobile/remote clients",
 	);
 	await briefServer.stop();
+}
+
+// ---- Composable project labels, domain mixed-layer skills, and background Project Memory ----
+{
+	// 1. Legacy compound group splits automatically into composable lowercase labels
+	check(
+		JSON.stringify(splitLegacyGroupToLabels("Gaming, Graphics & Linux")) === JSON.stringify(["gaming", "graphics", "linux"]) &&
+			normalizeLabelSlug("  #AI & Agents  ") === "ai-agents",
+		"labels: splitLegacyGroupToLabels decomposes compound groups into composable slugs",
+	);
+
+	const migratedCat = normalizeProjectCatalog({
+		loaded: ["[[Projects/vodka]]"],
+		groups: [{ name: "Gaming, Graphics & Linux", projects: ["[[Projects/vodka]]"] }],
+	});
+	const vodkaLabels = projectLabelsOf("[[Projects/vodka]]", migratedCat);
+	check(
+		JSON.stringify(vodkaLabels) === JSON.stringify(["gaming", "graphics", "linux"]) &&
+			allKnownProjectLabels(migratedCat).includes("graphics"),
+		"labels: normalizeProjectCatalog auto-migrates legacy groups into composable projectLabels",
+	);
+
+	// 2. Domain pack with BOTH functional and opinionated skills + automatic project inheritance
+	const domainVault = join(work, "domain-vault");
+	mkdirSync(join(domainVault, ".agents/skills/base-skill"), { recursive: true });
+	writeFileSync(join(domainVault, ".agents/skills/base-skill/SKILL.md"), "---\nname: base-skill\ndescription: Always on baseline.\n---\n");
+	mkdirSync(join(domainVault, ".agents/packs/systems-gpu/skills/sass-audit"), { recursive: true });
+	writeFileSync(join(domainVault, ".agents/packs/systems-gpu/pack.json"), JSON.stringify({ label: "Systems & GPU", kind: "functional" }));
+	writeFileSync(join(domainVault, ".agents/packs/systems-gpu/skills/sass-audit/SKILL.md"), "---\nname: sass-audit\ndescription: SASS audit.\n---\n");
+	mkdirSync(join(domainVault, ".agents/packs/research/skills/fact-check"), { recursive: true });
+	mkdirSync(join(domainVault, ".agents/packs/research/skills/literature-review"), { recursive: true });
+	mkdirSync(join(domainVault, ".agents/packs/research/rules"), { recursive: true });
+	writeFileSync(
+		join(domainVault, ".agents/packs/research/pack.json"),
+		JSON.stringify({
+			label: "Academic & Research",
+			kind: "domain",
+			functionalSkills: ["fact-check"],
+			opinionatedSkills: ["literature-review"],
+		}),
+	);
+	writeFileSync(join(domainVault, ".agents/packs/research/skills/fact-check/SKILL.md"), "---\nname: fact-check\ndescription: Verify claims.\n---\n");
+	writeFileSync(join(domainVault, ".agents/packs/research/skills/literature-review/SKILL.md"), "---\nname: literature-review\ndescription: Literature review.\n---\n");
+	writeFileSync(join(domainVault, ".agents/packs/research/rules/AGENTS.md"), "Follow rigorous academic standards.");
+	writeFileSync(
+		join(domainVault, ".agents/modes.json"),
+		JSON.stringify({
+			defaultMode: "functional",
+			packOrder: ["systems-gpu", "research"],
+			labelSkills: {
+				graphics: { functional: ["systems-gpu"], opinionated: [] },
+				research: { functional: ["research"], opinionated: ["research"] },
+			},
+		}),
+	);
+
+	const domainCatalog = await loadPackCatalog(domainVault);
+	check(
+		domainCatalog.baselineSkills.length === 1 &&
+			domainCatalog.baselineSkills[0].name === "base-skill" &&
+			domainCatalog.packs.find((p) => p.id === "research")?.skills.find((s) => s.name === "fact-check")?.layer === "functional" &&
+			domainCatalog.packs.find((p) => p.id === "research")?.skills.find((s) => s.name === "literature-review")?.layer === "opinionated",
+		"domain packs: loadPackCatalog discovers baselineSkills and per-skill functional/opinionated layers",
+	);
+
+	// Project with composable labels ["graphics", "research"] inherits BOTH automatically;
+	// Functional mode activates only functional skills; Opinionated mode adds THIS project's opinionated layer only.
+	const projCat = normalizeProjectCatalog({
+		projectLabels: {
+			"[[Projects/GPU Paper]]": ["graphics", "research"],
+			"[[Projects/GPU Only]]": ["graphics"],
+		},
+	});
+	const paperResolved = resolveProjectTabModeState({
+		catalog: domainCatalog,
+		projectKey: "[[Projects/GPU Paper]]",
+		projectCatalog: projCat,
+	});
+	const paperFuncRt = resolveModeRuntime(domainCatalog, paperResolved.state, "acp");
+	const paperOpinState = setTabMode(paperResolved.state, "opinionated", domainCatalog, null, { skipFallback: true });
+	const paperOpinRt = resolveModeRuntime(domainCatalog, paperOpinState, "acp");
+	const gpuOnlyResolved = resolveProjectTabModeState({
+		catalog: domainCatalog,
+		projectKey: "[[Projects/GPU Only]]",
+		projectCatalog: projCat,
+	});
+	const gpuOnlyOpinRt = resolveModeRuntime(
+		domainCatalog,
+		setTabMode(gpuOnlyResolved.state, "opinionated", domainCatalog, null, { skipFallback: true }),
+		"acp",
+	);
+	check(
+		paperFuncRt.activeSkills.map((s) => s.name).sort().join(",") === "fact-check,sass-audit" &&
+			!paperFuncRt.systemPromptSection.includes("<opinionated-mode") &&
+			paperOpinRt.activeSkills.map((s) => s.name).sort().join(",") === "fact-check,literature-review,sass-audit" &&
+			paperOpinRt.systemPromptSection.includes("Follow rigorous academic standards.") &&
+			gpuOnlyOpinRt.activeSkills.map((s) => s.name).join(",") === "sass-audit" &&
+			!gpuOnlyOpinRt.systemPromptSection.includes("Follow rigorous academic standards."),
+		"project skills: composable labels auto-compose functional & opinionated layers per project without cross-project leakage",
+	);
+
+	// Saving a tab override back to the project computes a clean delta
+	const tweaked = toggleSkillInState(paperResolved.state, "research", "literature-review", domainCatalog, "acp", true);
+	const override = computeProjectSkillOverride({
+		catalog: domainCatalog,
+		tabState: tweaked,
+		projectKey: "[[Projects/GPU Paper]]",
+		projectCatalog: projCat,
+	});
+	check(override?.mode === "opinionated", "project skills: computeProjectSkillOverride captures project-level mode/skill delta");
+
+	// /mode +skillName toggles an individual skill directly
+	const skillCmd = parseModeCommand("+fact-check", domainCatalog);
+	check(
+		skillCmd.kind === "toggle_skill" && skillCmd.packId === "research" && skillCmd.skillName === "fact-check" && skillCmd.enabled === true,
+		"modes: /mode supports direct individual skill toggles",
+	);
+
+	// 3. Project Memory serialization, parsing, prompt context injection, and model update parsing
+	const initialMem = createEmptyProjectMemory("[[Projects/Agent Workbench]]");
+	const parsedUpd = parseProjectMemoryUpdateResponse(
+		'```json\n{"conversationTitle":"Unified Navigator Redesign","tasks":[{"text":"Build Unified Navigator","status":"done"},{"text":"Wire idle memory sync","status":"in-progress","note":"Pi + Agy parity"}],"knowledge":["Memory lives in .agent-workbench/memory/"],"deadEnds":["Manual BriefModal flow"]}\n```',
+	);
+	const mergedMem = applyProjectMemoryUpdate(initialMem, parsedUpd, "acp:sess-9", 6, 1_700_000_000_000);
+	const md = serializeProjectMemory(mergedMem);
+	const reparsed = parseProjectMemory(md, "[[Projects/Agent Workbench]]");
+	const summary = summarizeProjectMemory(reparsed);
+	const ctxText = formatProjectMemoryContext(reparsed);
+	const outgoing = withContext("Continue work", {
+		project: "[[Projects/Agent Workbench]]",
+		projectMode: "initial",
+		projectMemory: ctxText,
+	});
+	check(
+		projectMemorySlug("[[Projects/Agent Workbench]]") === "projects--agent-workbench" &&
+			parsedUpd?.conversationTitle === "Unified Navigator Redesign" &&
+			reparsed.tasks.length === 2 &&
+			reparsed.tasks[0].status === "done" &&
+			reparsed.tasks[1].status === "in-progress" &&
+			reparsed.knowledge[0] === "Memory lives in .agent-workbench/memory/" &&
+			reparsed.deadEnds[0] === "Manual BriefModal flow" &&
+			reparsed.sessions["acp:sess-9"]?.messageCount === 6 &&
+			summary.openTaskCount === 1 &&
+			summary.doneTaskCount === 1 &&
+			outgoing.includes("Project memory (auto-maintained tasks & knowledge):") &&
+			outgoing.includes("Wire idle memory sync") &&
+			splitContext(outgoing).text === "Continue work",
+		"project memory: serialize/parse round-trip, task summary, and <obsidian-context> injection work cleanly",
+	);
+
+	const piMemArgs = buildPiMemoryArgs({ input: "turns", piModel: "google/gemini-2.5-flash" });
+	const agyMemArgs = buildAgyMemoryArgs({ input: "turns", agyModel: "flash" });
+	const memPrompt = buildProjectMemoryPromptInput({
+		project: "[[Projects/Agent Workbench]]",
+		currentMemory: reparsed,
+		currentTitle: "Old title",
+		titleLocked: false,
+		newTurns: [{ role: "user", text: "Finished wiring idle sync" }],
+	});
+	check(
+		piMemArgs.includes("--model") &&
+			piMemArgs.includes("google/gemini-2.5-flash") &&
+			agyMemArgs.includes("--model") &&
+			agyMemArgs.includes("flash") &&
+			memPrompt.includes("Finished wiring idle sync"),
+		"project memory: Pi & Agy background runners pass configured briefing model and build incremental prompts",
+	);
+
+	// 4. Remote Project Memory API round-trip
+	const memToken = generateServerToken();
+	let serverMem = reparsed;
+	const memServer = new PiRemoteServer({
+		vaultName: () => "MemVault",
+		vaultPath: () => work,
+		enabledModelPatterns: async () => [],
+		sessionDirectories: () => [],
+		lastSessionFile: () => "",
+		heldSessionFiles: () => [],
+		isSessionHeld: () => false,
+		buildSpawnOptions: async () => ({ binary: "pi", args: [], cwd: work, env: process.env }),
+		piCommand: async () => ({ binary: "pi", env: process.env, cwd: work }),
+		installedPackages: async () => [],
+		trashSession: async () => {},
+		swapVersion: async (s) => s,
+		getProjectMemory: async () => serverMem,
+		toggleProjectTask: async (_p, idx, next) => {
+			serverMem = {
+				...serverMem,
+				tasks: serverMem.tasks.map((t, i) => (i === idx ? { ...t, status: next } : t)),
+			};
+			return serverMem;
+		},
+	});
+	const memPort = await memServer.start({ port: 0, bindHost: "127.0.0.1", token: memToken });
+	const memClient = new PiRemoteClient(() => ({ url: `ws://127.0.0.1:${memPort}`, token: memToken }));
+	const fetchedMem = await memClient.getProjectMemory("[[Projects/Agent Workbench]]");
+	const toggledMem = await memClient.toggleProjectTask("[[Projects/Agent Workbench]]", 1, "done");
+	check(
+		fetchedMem?.tasks.length === 2 && toggledMem?.tasks[1]?.status === "done",
+		"project memory: remote get_project_memory and toggle_project_task round-trip cleanly",
+	);
+	await memServer.stop();
 }

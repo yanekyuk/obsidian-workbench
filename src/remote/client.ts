@@ -1,4 +1,5 @@
 import * as obsidian from "obsidian";
+import type { ConversationTurnExcerpt, ProjectMemory, ProjectTaskStatus } from "../projectMemory";
 import type { BriefSuggestion } from "../conversationBriefs";
 import type { ModeDefaults, PackCatalog } from "../modes";
 import type { InstalledPackage } from "../requirements";
@@ -188,6 +189,28 @@ export class PiRemoteClient {
 	}): Promise<BriefSuggestion | null> {
 		const res = await this.call<{ suggestion: BriefSuggestion | null }>("suggest_brief", opts);
 		return res.suggestion ?? null;
+	}
+
+	async getProjectMemory(projectKey: string): Promise<ProjectMemory | null> {
+		const res = await this.call<{ memory: ProjectMemory | null }>("get_project_memory", { projectKey });
+		return res.memory ?? null;
+	}
+
+	async toggleProjectTask(projectKey: string, taskIndex: number, nextStatus: ProjectTaskStatus): Promise<ProjectMemory | null> {
+		const res = await this.call<{ memory: ProjectMemory | null }>("toggle_project_task", { projectKey, taskIndex, nextStatus });
+		return res.memory ?? null;
+	}
+
+	async syncConversationMemory(opts: {
+		projectKey: string | null;
+		sessionFile: string;
+		backend: AgentBackend;
+		currentTitle: string;
+		turns: ConversationTurnExcerpt[];
+		messageCount: number;
+		titleLocked?: boolean;
+	}): Promise<{ title?: string; memory?: ProjectMemory | null }> {
+		return await this.call<{ title?: string; memory?: ProjectMemory | null }>("sync_conversation_memory", opts);
 	}
 
 	buildSpawnOptions(

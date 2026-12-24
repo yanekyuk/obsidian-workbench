@@ -1,19 +1,26 @@
 import { promises as fs } from "fs";
 import { join } from "path";
+import type { LabelSkillMapping, ProjectCatalogConfig, ProjectSkillOverride } from "./projectScope";
+import { normalizeLabelList, normalizeLabelSlug, projectLabelsOf, projectSkillOverrideOf } from "./projectScope";
 import type { AgentBackend } from "./rpc/AgentClient";
 import type { SlashCommand } from "./rpc/types";
 
 export type AgentModeKind = "functional" | "opinionated";
-export type PackKind = "functional" | "opinionated";
+export type PackKind = "domain" | "functional" | "opinionated";
+export type SkillLayer = "functional" | "opinionated";
 
 export interface PackSkillMeta {
 	name: string;
+	packId: string;
+	packLabel: string;
+	layer: SkillLayer;
 	description: string;
 	/** Absolute directory containing SKILL.md (passed to Pi via --skill). */
 	dirPath: string;
-	/** Vault-relative path to SKILL.md (e.g. ".agents/packs/tools/skills/daily-notes/SKILL.md"). */
+	/** Vault-relative path to SKILL.md (e.g. ".agents/packs/life/skills/daily-notes/SKILL.md"). */
 	relSkillPath: string;
 	backends?: AgentBackend[];
+	baseline?: boolean;
 }
 
 export interface PackDefinition {
@@ -36,17 +43,25 @@ export interface ModesManifest {
 	defaultPacks: string[];
 	packOrder: string[];
 	opinionatedStance: string;
+	/** Vault-level default label -> functional/opinionated skill mappings. */
+	labelSkills: Record<string, LabelSkillMapping>;
 }
 
 export interface PackCatalog {
 	manifest: ModesManifest;
 	packs: PackDefinition[];
+	/** Always-on baseline skills discovered from `.agents/skills/` for transparent display in the picker. */
+	baselineSkills: PackSkillMeta[];
 }
 
 export interface TabModeState {
 	mode: AgentModeKind;
 	enabledPacks: string[];
 	disabledSkills: Record<string, string[]>;
+	/** Individual skill names (or "packId/skillName") explicitly enabled independent of whole pack. */
+	enabledSkills?: string[];
+	/** Individual skill names explicitly excluded even if granted by a pack. */
+	excludedSkills?: string[];
 	manualOverride: boolean;
 }
 
@@ -54,11 +69,27 @@ export interface ModeDefaults {
 	mode: AgentModeKind;
 	enabledPacks: string[];
 	disabledSkills: Record<string, string[]>;
+	enabledSkills?: string[];
+	excludedSkills?: string[];
 }
 
 export interface ProjectModeFrontmatter {
 	mode?: AgentModeKind;
 	packs?: string[];
+	labels?: string[];
+	addFunctional?: string[];
+	removeFunctional?: string[];
+	addOpinionated?: string[];
+	removeOpinionated?: string[];
+}
+
+export type SkillProvenanceSource = "baseline" | "label" | "project" | "default" | "tab" | "off";
+
+export interface SkillProvenance {
+	source: SkillProvenanceSource;
+	labels: string[];
+	selected: boolean;
+	active: boolean;
 }
 
 export interface ResolvedModeRuntime {
@@ -78,19 +109,23 @@ export const DEFAULT_MODES_MANIFEST: ModesManifest = {
 	defaultPacks: [],
 	packOrder: [],
 	opinionatedStance: "",
+	labelSkills: {},
 };
 
 export const DEFAULT_TAB_MODE_STATE: TabModeState = {
 	mode: "functional",
 	enabledPacks: [],
 	disabledSkills: {},
+	enabledSkills: [],
+	excludedSkills: [],
 	manualOverride: false,
 };
 
 export function emptyPackCatalog(): PackCatalog {
 	return {
-		manifest: { ...DEFAULT_MODES_MANIFEST, defaultPacks: [], packOrder: [] },
+		manifest: { ...DEFAULT_MODES_MANIFEST, defaultPacks: [], packOrder: [], labelSkills: {} },
 		packs: [],
+		baselineSkills: [],
 	};
 }
 
@@ -107,6 +142,14 @@ function normalizeModeKind(raw: unknown): AgentModeKind | undefined {
 	if (v === "functional" || v === "non-opinionated" || v === "non_opinionated" || v === "off" || v === "base") {
 		return "functional";
 	}
+	return undefined;
+}
+
+function normalizeSkillLayer(raw: unknown): SkillLayer | undefined {
+	if (typeof raw !== "string") return undefined;
+	const v = raw.trim().toLowerCase();
+	if (v === "opinionated") return "opinionated";
+	if (v === "functional") return "functional";
 	return undefined;
 }
 
@@ -131,15 +174,40 @@ function normalizeDisabledSkills(raw: unknown): Record<string, string[]> {
 	return out;
 }
 
+function normalizeLabelSkillsMap(raw: unknown): Record<string, LabelSkillMapping> {
+	const out: Record<string, LabelSkillMapping> = {};
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+	for (const [rawLabel, val] of Object.entries(raw as Record<string, unknown>)) {
+		const slug = normalizeLabelSlug(rawLabel);
+		if (!slug || !val || typeof val !== "object" || Array.isArray(val)) continue;
+		const entry = val as Record<string, unknown>;
+		const functional = normalizeStringArray(entry.functional);
+		const opinionated = normalizeStringArray(entry.opinionated);
+		const defaultMode = normalizeModeKind(entry.defaultMode);
+		if (functional.length || opinionated.length || defaultMode) {
+			out[slug] = {
+				functional,
+				opinionated,
+				...(defaultMode ? { defaultMode } : {}),
+			};
+		}
+	}
+	return out;
+}
+
 export function normalizeTabModeState(raw: unknown): TabModeState | null {
 	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
 	const obj = raw as Record<string, unknown>;
 	const mode = normalizeModeKind(obj.mode);
 	if (!mode) return null;
+	const enabledSkills = normalizeStringArray(obj.enabledSkills);
+	const excludedSkills = normalizeStringArray(obj.excludedSkills);
 	return {
 		mode,
 		enabledPacks: normalizeStringArray(obj.enabledPacks),
 		disabledSkills: normalizeDisabledSkills(obj.disabledSkills),
+		...(enabledSkills.length ? { enabledSkills } : {}),
+		...(excludedSkills.length ? { excludedSkills } : {}),
 		manualOverride: Boolean(obj.manualOverride),
 	};
 }
@@ -149,10 +217,14 @@ export function normalizeModeDefaults(raw: unknown): ModeDefaults | null {
 	const obj = raw as Record<string, unknown>;
 	const mode = normalizeModeKind(obj.mode);
 	if (!mode) return null;
+	const enabledSkills = normalizeStringArray(obj.enabledSkills);
+	const excludedSkills = normalizeStringArray(obj.excludedSkills);
 	return {
 		mode,
 		enabledPacks: normalizeStringArray(obj.enabledPacks),
 		disabledSkills: normalizeDisabledSkills(obj.disabledSkills),
+		...(enabledSkills.length ? { enabledSkills } : {}),
+		...(excludedSkills.length ? { excludedSkills } : {}),
 	};
 }
 
@@ -161,8 +233,32 @@ export function parseProjectModeFrontmatter(frontmatter: Record<string, unknown>
 	const mode = normalizeModeKind(frontmatter["agent-mode"] ?? frontmatter["agentMode"]);
 	const rawPacks = frontmatter["agent-packs"] ?? frontmatter["agentPacks"];
 	const packs = rawPacks !== undefined ? normalizeStringArray(rawPacks) : undefined;
-	if (!mode && (!packs || packs.length === 0)) return null;
-	return { ...(mode ? { mode } : {}), ...(packs ? { packs } : {}) };
+	const rawLabels = frontmatter["agent-labels"] ?? frontmatter["agentLabels"];
+	const labels = rawLabels !== undefined ? normalizeLabelList(rawLabels) : undefined;
+	const addFunctional = normalizeStringArray(frontmatter["agent-skills-functional"] ?? frontmatter["agent-skills-add"]);
+	const removeFunctional = normalizeStringArray(frontmatter["agent-skills-remove"]);
+	const addOpinionated = normalizeStringArray(frontmatter["agent-skills-opinionated"]);
+	const removeOpinionated = normalizeStringArray(frontmatter["agent-opinionated-remove"]);
+	if (
+		!mode &&
+		(!packs || packs.length === 0) &&
+		(!labels || labels.length === 0) &&
+		!addFunctional.length &&
+		!removeFunctional.length &&
+		!addOpinionated.length &&
+		!removeOpinionated.length
+	) {
+		return null;
+	}
+	return {
+		...(mode ? { mode } : {}),
+		...(packs ? { packs } : {}),
+		...(labels?.length ? { labels } : {}),
+		...(addFunctional.length ? { addFunctional } : {}),
+		...(removeFunctional.length ? { removeFunctional } : {}),
+		...(addOpinionated.length ? { addOpinionated } : {}),
+		...(removeOpinionated.length ? { removeOpinionated } : {}),
+	};
 }
 
 function humanizePackId(id: string): string {
@@ -173,20 +269,26 @@ function humanizePackId(id: string): string {
 		.join(" ");
 }
 
-/** Extracts name and description from SKILL.md YAML frontmatter without needing a YAML parser. */
-export function parseSkillFrontmatter(markdown: string, fallbackName: string): { name: string; description: string } {
+/** Extracts name, description, and optional layer from SKILL.md YAML frontmatter without needing a YAML parser. */
+export function parseSkillFrontmatter(markdown: string, fallbackName: string): { name: string; description: string; layer?: SkillLayer } {
 	const match = markdown.match(/^---\r?\n([\s\S]*?)\r?\n---/);
 	if (!match) return { name: fallbackName, description: "" };
 	const block = match[1];
 	const lines = block.split(/\r?\n/);
 	let name = fallbackName;
 	let description = "";
+	let layer: SkillLayer | undefined;
 
 	for (let i = 0; i < lines.length; i++) {
 		const line = lines[i];
 		const nameMatch = line.match(/^name:\s*(.+)$/);
 		if (nameMatch) {
 			name = stripYamlQuotes(nameMatch[1]);
+			continue;
+		}
+		const layerMatch = line.match(/^layer:\s*(.+)$/);
+		if (layerMatch) {
+			layer = normalizeSkillLayer(stripYamlQuotes(layerMatch[1]));
 			continue;
 		}
 		const descMatch = line.match(/^description:\s*(.*)$/);
@@ -211,7 +313,7 @@ export function parseSkillFrontmatter(markdown: string, fallbackName: string): {
 			}
 		}
 	}
-	return { name: name || fallbackName, description };
+	return { name: name || fallbackName, description, ...(layer ? { layer } : {}) };
 }
 
 function stripYamlQuotes(raw: string): string {
@@ -240,7 +342,7 @@ async function readTextIfExists(path: string): Promise<string | null> {
 	}
 }
 
-/** Discovers `.agents/modes.json` and `.agents/packs/*` inside a vault. Safe on Mobile (returns empty catalog). */
+/** Discovers `.agents/modes.json`, `.agents/skills/*` (baseline), and `.agents/packs/*` inside a vault. Safe on Mobile. */
 export async function loadPackCatalog(vaultPath: string): Promise<PackCatalog> {
 	if (!vaultPath || typeof fs?.readdir !== "function") return emptyPackCatalog();
 
@@ -251,14 +353,46 @@ export async function loadPackCatalog(vaultPath: string): Promise<PackCatalog> {
 		defaultPacks: normalizeStringArray(manifestJson?.defaultPacks),
 		packOrder: normalizeStringArray(manifestJson?.packOrder),
 		opinionatedStance: typeof manifestJson?.opinionatedStance === "string" ? manifestJson.opinionatedStance.trim() : "",
+		labelSkills: normalizeLabelSkillsMap(manifestJson?.labelSkills),
 	};
+
+	// Discover always-on baseline skills in `.agents/skills/` for transparent display in the searchable Skill Picker.
+	const baselineSkills: PackSkillMeta[] = [];
+	const baselineDir = join(agentsDir, "skills");
+	const baseEntries = await fs.readdir(baselineDir, { withFileTypes: true }).catch(() => []);
+	for (const se of baseEntries) {
+		if (se.name.startsWith(".")) continue;
+		const sDir = join(baselineDir, se.name);
+		let sIsDir = se.isDirectory();
+		if (!sIsDir && se.isSymbolicLink?.()) {
+			sIsDir = await fs
+				.stat(sDir)
+				.then((st) => st.isDirectory())
+				.catch(() => false);
+		}
+		if (!sIsDir) continue;
+		const md = await readTextIfExists(join(sDir, "SKILL.md"));
+		if (md === null) continue;
+		const parsed = parseSkillFrontmatter(md, se.name);
+		baselineSkills.push({
+			name: parsed.name,
+			packId: "baseline",
+			packLabel: "Baseline",
+			layer: "functional",
+			description: parsed.description,
+			dirPath: sDir,
+			relSkillPath: `.agents/skills/${se.name}/SKILL.md`,
+			baseline: true,
+		});
+	}
+	baselineSkills.sort((a, b) => a.name.localeCompare(b.name));
 
 	const packsRoot = join(agentsDir, "packs");
 	let entries: Array<{ name: string; isDirectory(): boolean; isSymbolicLink?(): boolean }> = [];
 	try {
 		entries = await fs.readdir(packsRoot, { withFileTypes: true });
 	} catch {
-		return { manifest, packs: [] };
+		return { manifest, packs: [], baselineSkills };
 	}
 
 	const packs: PackDefinition[] = [];
@@ -289,11 +423,35 @@ export async function loadPackCatalog(vaultPath: string): Promise<PackCatalog> {
 			}
 		}
 
-		// Optional skill-level backend overrides in pack.json
+		const stance = typeof packJson?.stance === "string" ? packJson.stance.trim() : "";
+		const rawKind = packJson?.kind;
+		const explicitKind: PackKind | undefined =
+			rawKind === "domain" || rawKind === "functional" || rawKind === "opinionated" ? rawKind : undefined;
+
+		const label = typeof packJson?.label === "string" && packJson.label.trim() ? packJson.label.trim() : humanizePackId(id);
+		const description = typeof packJson?.description === "string" ? packJson.description.trim() : "";
+		const backends = normalizeBackends(packJson?.backends);
+
 		const skillBackendsRaw =
 			packJson?.skillBackends && typeof packJson.skillBackends === "object" && !Array.isArray(packJson.skillBackends)
 				? (packJson.skillBackends as Record<string, unknown>)
 				: {};
+
+		const skillLayersRaw =
+			packJson?.skillLayers && typeof packJson.skillLayers === "object" && !Array.isArray(packJson.skillLayers)
+				? (packJson.skillLayers as Record<string, unknown>)
+				: {};
+		const functionalList = new Set(normalizeStringArray(packJson?.functionalSkills));
+		const opinionatedList = new Set(normalizeStringArray(packJson?.opinionatedSkills));
+
+		const defaultSkillLayer: SkillLayer =
+			explicitKind === "opinionated"
+				? "opinionated"
+				: explicitKind === "functional"
+					? "functional"
+					: rulesContent || stance
+						? "opinionated"
+						: "functional";
 
 		// Discover skills/<skill>/SKILL.md
 		const skills: PackSkillMeta[] = [];
@@ -313,29 +471,34 @@ export async function loadPackCatalog(vaultPath: string): Promise<PackCatalog> {
 			const md = await readTextIfExists(join(sDir, "SKILL.md"));
 			if (md === null) continue;
 			const parsed = parseSkillFrontmatter(md, se.name);
-			const backends = normalizeBackends(skillBackendsRaw[parsed.name] ?? skillBackendsRaw[se.name]);
+			const skillBackends = normalizeBackends(skillBackendsRaw[parsed.name] ?? skillBackendsRaw[se.name]);
+			const explicitSkillLayer =
+				normalizeSkillLayer(skillLayersRaw[parsed.name] ?? skillLayersRaw[se.name]) ??
+				(functionalList.has(parsed.name) || functionalList.has(se.name)
+					? "functional"
+					: opinionatedList.has(parsed.name) || opinionatedList.has(se.name)
+						? "opinionated"
+						: undefined) ??
+				parsed.layer ??
+				defaultSkillLayer;
 			skills.push({
 				name: parsed.name,
+				packId: id,
+				packLabel: label,
+				layer: explicitSkillLayer,
 				description: parsed.description,
 				dirPath: sDir,
 				relSkillPath: `.agents/packs/${id}/skills/${se.name}/SKILL.md`,
-				...(backends ? { backends } : {}),
+				...(skillBackends ? { backends: skillBackends } : {}),
 			});
 		}
 		skills.sort((a, b) => a.name.localeCompare(b.name));
 
-		const stance = typeof packJson?.stance === "string" ? packJson.stance.trim() : "";
-		const rawKind = packJson?.kind;
+		const hasFunctionalSkill = skills.some((s) => s.layer === "functional");
+		const hasOpinionatedContent = Boolean(rulesContent || stance) || skills.some((s) => s.layer === "opinionated");
 		const kind: PackKind =
-			rawKind === "functional" || rawKind === "opinionated"
-				? rawKind
-				: rulesContent || stance
-					? "opinionated"
-					: "functional";
-
-		const label = typeof packJson?.label === "string" && packJson.label.trim() ? packJson.label.trim() : humanizePackId(id);
-		const description = typeof packJson?.description === "string" ? packJson.description.trim() : "";
-		const backends = normalizeBackends(packJson?.backends);
+			explicitKind ??
+			(hasFunctionalSkill && hasOpinionatedContent ? "domain" : hasOpinionatedContent ? "opinionated" : "functional");
 
 		packs.push({
 			id,
@@ -361,11 +524,17 @@ export async function loadPackCatalog(vaultPath: string): Promise<PackCatalog> {
 		if (oa !== undefined && ob !== undefined) return oa - ob;
 		if (oa !== undefined) return -1;
 		if (ob !== undefined) return 1;
-		if (a.kind !== b.kind) return a.kind === "functional" ? -1 : 1;
 		return a.label.localeCompare(b.label);
 	});
 
-	return { manifest, packs };
+	return { manifest, packs, baselineSkills };
+}
+
+export function packHasLayer(pack: PackDefinition, layer: SkillLayer): boolean {
+	if (layer === "opinionated") {
+		return Boolean(pack.rulesContent || pack.stance) || pack.skills.some((s) => s.layer === "opinionated");
+	}
+	return pack.skills.some((s) => s.layer === "functional");
 }
 
 export function packMatchesBackend(pack: PackDefinition, backend: AgentBackend): boolean {
@@ -382,6 +551,34 @@ export function visibleSkillsForBackend(pack: PackDefinition, backend: AgentBack
 	return pack.skills.filter((s) => skillMatchesBackend(s, backend));
 }
 
+export function allPackSkills(catalog: PackCatalog, backend?: AgentBackend): PackSkillMeta[] {
+	const out: PackSkillMeta[] = [];
+	for (const pack of catalog.packs) {
+		if (backend && !packMatchesBackend(pack, backend)) continue;
+		for (const skill of backend ? visibleSkillsForBackend(pack, backend) : pack.skills) {
+			out.push(skill);
+		}
+	}
+	return out;
+}
+
+/** Merge vault `.agents/modes.json` label->skill rules with user catalog label->skill rules (catalog overrides per label). */
+export function effectiveLabelSkillMap(
+	packCatalog: PackCatalog,
+	projectCatalog?: ProjectCatalogConfig | null,
+): Record<string, LabelSkillMapping> {
+	const merged: Record<string, LabelSkillMapping> = {};
+	for (const [k, v] of Object.entries(packCatalog.manifest.labelSkills ?? {})) {
+		const slug = normalizeLabelSlug(k);
+		if (slug) merged[slug] = { functional: [...v.functional], opinionated: [...v.opinionated], ...(v.defaultMode ? { defaultMode: v.defaultMode } : {}) };
+	}
+	for (const [k, v] of Object.entries(projectCatalog?.labelSkills ?? {})) {
+		const slug = normalizeLabelSlug(k);
+		if (slug) merged[slug] = { functional: [...v.functional], opinionated: [...v.opinionated], ...(v.defaultMode ? { defaultMode: v.defaultMode } : {}) };
+	}
+	return merged;
+}
+
 export function effectiveVaultDefaults(catalog: PackCatalog, savedDefaults?: ModeDefaults | null): ModeDefaults {
 	if (savedDefaults) {
 		const validIds = new Set(catalog.packs.map((p) => p.id));
@@ -391,6 +588,8 @@ export function effectiveVaultDefaults(catalog: PackCatalog, savedDefaults?: Mod
 			disabledSkills: Object.fromEntries(
 				Object.entries(savedDefaults.disabledSkills).filter(([id]) => validIds.has(id)),
 			),
+			...(savedDefaults.enabledSkills?.length ? { enabledSkills: [...savedDefaults.enabledSkills] } : {}),
+			...(savedDefaults.excludedSkills?.length ? { excludedSkills: [...savedDefaults.excludedSkills] } : {}),
 		};
 	}
 	const defaultPacks = catalog.packs
@@ -400,6 +599,363 @@ export function effectiveVaultDefaults(catalog: PackCatalog, savedDefaults?: Mod
 		mode: catalog.manifest.defaultMode,
 		enabledPacks: defaultPacks,
 		disabledSkills: {},
+	};
+}
+
+/** Expand a list of pack IDs or skill names/refs ("pack/skill" or "skill") against the catalog for a specific layer. */
+function expandRefsForLayer(
+	catalog: PackCatalog,
+	refs: ReadonlyArray<string>,
+	layer: SkillLayer,
+): { skillNames: Set<string>; rulePackIds: Set<string> } {
+	const skillNames = new Set<string>();
+	const rulePackIds = new Set<string>();
+	const packById = new Map(catalog.packs.map((p) => [p.id.toLowerCase(), p]));
+
+	for (const raw of refs) {
+		const token = raw.trim();
+		if (!token) continue;
+		const lower = token.toLowerCase();
+
+		// 1. Exact pack ID match -> include all skills of this layer in that pack (+ opinionated rules if opinionated)
+		const pack = packById.get(lower);
+		if (pack) {
+			for (const s of pack.skills) {
+				if (s.layer === layer) skillNames.add(s.name);
+			}
+			if (layer === "opinionated" && (pack.rulesContent || pack.stance)) {
+				rulePackIds.add(pack.id);
+			}
+			continue;
+		}
+
+		// 2. "packId/skillName" match
+		const slash = token.indexOf("/");
+		if (slash !== -1) {
+			const pid = token.slice(0, slash).trim().toLowerCase();
+			const sname = token.slice(slash + 1).trim().toLowerCase();
+			const p = packById.get(pid);
+			if (p) {
+				if (sname === "rules" && layer === "opinionated" && (p.rulesContent || p.stance)) {
+					rulePackIds.add(p.id);
+				} else {
+					const found = p.skills.find((s) => s.name.toLowerCase() === sname && s.layer === layer);
+					if (found) skillNames.add(found.name);
+				}
+			}
+			continue;
+		}
+
+		// 3. Direct skill name match across all packs
+		for (const p of catalog.packs) {
+			const found = p.skills.find((s) => s.name.toLowerCase() === lower && s.layer === layer);
+			if (found) {
+				skillNames.add(found.name);
+				break;
+			}
+		}
+	}
+	return { skillNames, rulePackIds };
+}
+
+/**
+ * Computes a project's automatic TabModeState + per-skill provenance from:
+ * 1. Composable project labels -> union of labelSkills (from `.agents/modes.json` + `ProjectCatalogConfig.labelSkills`)
+ * 2. Per-project overrides (`ProjectCatalogConfig.projectSkills` + note frontmatter `agent-*`)
+ * 3. Vault defaults when a project has no labels or overrides.
+ */
+export function resolveProjectTabModeState(opts: {
+	catalog: PackCatalog;
+	projectKey: string | null | undefined;
+	projectCatalog?: ProjectCatalogConfig | null;
+	projectFrontmatter?: ProjectModeFrontmatter | null;
+	savedDefaults?: ModeDefaults | null;
+	backend?: AgentBackend;
+}): { state: TabModeState; labels: string[]; provenance: Map<string, SkillProvenance>; hasProjectProfile: boolean } {
+	const { catalog, projectKey, projectCatalog, projectFrontmatter, savedDefaults } = opts;
+	const provenance = new Map<string, SkillProvenance>();
+
+	for (const baseSkill of catalog.baselineSkills) {
+		provenance.set(baseSkill.name, { source: "baseline", labels: [], selected: true, active: true });
+	}
+
+	const labels = projectKey && projectCatalog
+		? normalizeLabelList([...projectLabelsOf(projectKey, projectCatalog), ...(projectFrontmatter?.labels ?? [])])
+		: normalizeLabelList(projectFrontmatter?.labels ?? []);
+
+	const override: ProjectSkillOverride | null =
+		projectKey && projectCatalog ? projectSkillOverrideOf(projectKey, projectCatalog) : null;
+
+	const labelMap = effectiveLabelSkillMap(catalog, projectCatalog);
+	const matchedLabelRules = labels.map((l) => ({ label: l, rule: labelMap[l] })).filter((x) => Boolean(x.rule));
+
+	const hasProjectProfile = Boolean(
+		matchedLabelRules.length > 0 ||
+		override ||
+		projectFrontmatter?.mode ||
+		projectFrontmatter?.packs?.length ||
+		projectFrontmatter?.addFunctional?.length ||
+		projectFrontmatter?.removeFunctional?.length ||
+		projectFrontmatter?.addOpinionated?.length ||
+		projectFrontmatter?.removeOpinionated?.length,
+	);
+
+	// No project labels, overrides, or frontmatter -> fall back cleanly to vault defaults.
+	if (!hasProjectProfile) {
+		const seeded = seedTabModeState(catalog, savedDefaults, projectFrontmatter);
+		populateProvenanceFromState(provenance, catalog, seeded, "default", opts.backend);
+		return { state: seeded, labels, provenance, hasProjectProfile: false };
+	}
+
+	const funcSkills = new Set<string>();
+	const opinSkills = new Set<string>();
+	const opinRulePacks = new Set<string>();
+	const skillLabels = new Map<string, Set<string>>();
+
+	const recordLabel = (skillName: string, label: string) => {
+		let set = skillLabels.get(skillName);
+		if (!set) {
+			set = new Set();
+			skillLabels.set(skillName, set);
+		}
+		set.add(label);
+	};
+
+	let labelDefaultMode: AgentModeKind | undefined;
+	for (const { label, rule } of matchedLabelRules) {
+		if (!rule) continue;
+		if (rule.defaultMode === "opinionated") labelDefaultMode = "opinionated";
+		const f = expandRefsForLayer(catalog, rule.functional, "functional");
+		for (const s of f.skillNames) {
+			funcSkills.add(s);
+			recordLabel(s, label);
+		}
+		const o = expandRefsForLayer(catalog, rule.opinionated, "opinionated");
+		for (const s of o.skillNames) {
+			opinSkills.add(s);
+			recordLabel(s, label);
+		}
+		for (const pid of o.rulePackIds) opinRulePacks.add(pid);
+	}
+
+	const projectAddedSkills = new Set<string>();
+
+	// Legacy/explicit frontmatter `agent-packs` applies both layers present in each named pack.
+	if (projectFrontmatter?.packs?.length) {
+		const fmF = expandRefsForLayer(catalog, projectFrontmatter.packs, "functional");
+		const fmO = expandRefsForLayer(catalog, projectFrontmatter.packs, "opinionated");
+		for (const s of fmF.skillNames) {
+			funcSkills.add(s);
+			projectAddedSkills.add(s);
+		}
+		for (const s of fmO.skillNames) {
+			opinSkills.add(s);
+			projectAddedSkills.add(s);
+		}
+		for (const pid of fmO.rulePackIds) opinRulePacks.add(pid);
+	}
+
+	// Frontmatter + catalog per-project add/remove overrides
+	const applyOverride = (ov: ProjectSkillOverride | ProjectModeFrontmatter | null | undefined) => {
+		if (!ov) return;
+		if (ov.addFunctional?.length) {
+			const added = expandRefsForLayer(catalog, ov.addFunctional, "functional");
+			for (const s of added.skillNames) {
+				funcSkills.add(s);
+				projectAddedSkills.add(s);
+			}
+		}
+		if (ov.removeFunctional?.length) {
+			const removed = expandRefsForLayer(catalog, ov.removeFunctional, "functional");
+			for (const s of removed.skillNames) funcSkills.delete(s);
+		}
+		if (ov.addOpinionated?.length) {
+			const added = expandRefsForLayer(catalog, ov.addOpinionated, "opinionated");
+			for (const s of added.skillNames) {
+				opinSkills.add(s);
+				projectAddedSkills.add(s);
+			}
+			for (const pid of added.rulePackIds) opinRulePacks.add(pid);
+		}
+		if (ov.removeOpinionated?.length) {
+			const removed = expandRefsForLayer(catalog, ov.removeOpinionated, "opinionated");
+			for (const s of removed.skillNames) opinSkills.delete(s);
+			for (const pid of removed.rulePackIds) opinRulePacks.delete(pid);
+		}
+	};
+	applyOverride(projectFrontmatter);
+	applyOverride(override);
+
+	const vaultBase = effectiveVaultDefaults(catalog, savedDefaults);
+	let mode: AgentModeKind = override?.mode ?? projectFrontmatter?.mode ?? labelDefaultMode ?? vaultBase.mode;
+	if (!override?.mode && !projectFrontmatter?.mode && !labelDefaultMode && projectFrontmatter?.packs?.length) {
+		const hasOpin = opinSkills.size > 0 || opinRulePacks.size > 0;
+		const hasFunc = funcSkills.size > 0;
+		if (hasOpin && !hasFunc) mode = "opinionated";
+	}
+
+	// Compact into TabModeState: enable whole packs when all/rules are active, or use disabledSkills/enabledSkills cleanly.
+	const enabledPacks: string[] = [];
+	const disabledSkills: Record<string, string[]> = {};
+	const enabledSkills: string[] = [];
+
+	for (const pack of catalog.packs) {
+		if (pack.baseline) continue;
+		const packFunc = pack.skills.filter((s) => s.layer === "functional");
+		const packOpin = pack.skills.filter((s) => s.layer === "opinionated");
+		const wantedInPack = pack.skills.filter((s) => (s.layer === "functional" ? funcSkills.has(s.name) : opinSkills.has(s.name)));
+		const wantsRules = opinRulePacks.has(pack.id);
+
+		if (!wantedInPack.length && !wantsRules) continue;
+
+		const allFuncWanted = packFunc.length > 0 && packFunc.every((s) => funcSkills.has(s.name));
+		const allOpinWanted = packOpin.length > 0 && packOpin.every((s) => opinSkills.has(s.name));
+
+		if (wantsRules || (allFuncWanted && (packOpin.length === 0 || allOpinWanted)) || (packFunc.length === 0 && allOpinWanted)) {
+			enabledPacks.push(pack.id);
+			const off = pack.skills.filter((s) => !(s.layer === "functional" ? funcSkills.has(s.name) : opinSkills.has(s.name))).map((s) => s.name);
+			if (off.length) disabledSkills[pack.id] = off;
+		} else {
+			for (const s of wantedInPack) enabledSkills.push(s.name);
+		}
+	}
+
+	const state: TabModeState = {
+		mode,
+		enabledPacks,
+		disabledSkills,
+		...(enabledSkills.length ? { enabledSkills } : {}),
+		manualOverride: false,
+	};
+
+	for (const pack of catalog.packs) {
+		for (const s of pack.skills) {
+			const selected = s.layer === "functional" ? funcSkills.has(s.name) : opinSkills.has(s.name);
+			const active = selected && (s.layer === "functional" || mode === "opinionated");
+			const fromLabels = [...(skillLabels.get(s.name) ?? [])].sort();
+			const source: SkillProvenanceSource = !selected
+				? "off"
+				: projectAddedSkills.has(s.name) && fromLabels.length === 0
+					? "project"
+					: fromLabels.length > 0
+						? "label"
+						: "project";
+			provenance.set(s.name, { source, labels: fromLabels, selected, active });
+		}
+	}
+
+	return { state, labels, provenance, hasProjectProfile: true };
+}
+
+function populateProvenanceFromState(
+	provenance: Map<string, SkillProvenance>,
+	catalog: PackCatalog,
+	state: TabModeState,
+	defaultSource: SkillProvenanceSource,
+	backend?: AgentBackend,
+): void {
+	for (const pack of catalog.packs) {
+		if (backend && !packMatchesBackend(pack, backend)) continue;
+		const packOn = pack.baseline || state.enabledPacks.includes(pack.id);
+		const disabled = new Set(state.disabledSkills[pack.id] ?? []);
+		const explicitOn = new Set(state.enabledSkills ?? []);
+		const explicitOff = new Set(state.excludedSkills ?? []);
+		for (const s of pack.skills) {
+			if (backend && !skillMatchesBackend(s, backend)) continue;
+			const selected =
+				!explicitOff.has(s.name) &&
+				((packOn && !disabled.has(s.name)) || explicitOn.has(s.name) || explicitOn.has(`${pack.id}/${s.name}`));
+			const active = selected && (s.layer === "functional" || state.mode === "opinionated");
+			provenance.set(s.name, {
+				source: pack.baseline ? "baseline" : selected ? defaultSource : "off",
+				labels: [],
+				selected,
+				active,
+			});
+		}
+	}
+}
+
+/** Computes a per-project override diff between a tab's current state and the project's label-derived baseline. */
+export function computeProjectSkillOverride(opts: {
+	catalog: PackCatalog;
+	tabState: TabModeState;
+	projectKey: string;
+	projectCatalog: ProjectCatalogConfig;
+	projectFrontmatter?: ProjectModeFrontmatter | null;
+}): ProjectSkillOverride | null {
+	const { catalog, tabState, projectKey, projectCatalog, projectFrontmatter } = opts;
+	// Compute what the project gets from labels alone (without existing projectSkills override).
+	const catalogWithoutOverride: ProjectCatalogConfig = {
+		...projectCatalog,
+		projectSkills: {},
+	};
+	const base = resolveProjectTabModeState({
+		catalog,
+		projectKey,
+		projectCatalog: catalogWithoutOverride,
+		projectFrontmatter: projectFrontmatter ? { labels: projectFrontmatter.labels } : null,
+	});
+
+	const baseSelectedFunc = new Set<string>();
+	const baseSelectedOpin = new Set<string>();
+	const baseRulePacks = new Set<string>();
+	for (const pack of catalog.packs) {
+		if (pack.baseline) continue;
+		const packOn = base.state.enabledPacks.includes(pack.id);
+		const disabled = new Set(base.state.disabledSkills[pack.id] ?? []);
+		const explicitOn = new Set(base.state.enabledSkills ?? []);
+		const explicitOff = new Set(base.state.excludedSkills ?? []);
+		if (packOn && (pack.rulesContent || pack.stance)) baseRulePacks.add(pack.id);
+		for (const s of pack.skills) {
+			const sel = !explicitOff.has(s.name) && ((packOn && !disabled.has(s.name)) || explicitOn.has(s.name));
+			if (sel) {
+				if (s.layer === "functional") baseSelectedFunc.add(s.name);
+				else baseSelectedOpin.add(s.name);
+			}
+		}
+	}
+
+	const tabSelectedFunc = new Set<string>();
+	const tabSelectedOpin = new Set<string>();
+	const tabRulePacks = new Set<string>();
+	for (const pack of catalog.packs) {
+		if (pack.baseline) continue;
+		const packOn = tabState.enabledPacks.includes(pack.id);
+		const disabled = new Set(tabState.disabledSkills[pack.id] ?? []);
+		const explicitOn = new Set(tabState.enabledSkills ?? []);
+		const explicitOff = new Set(tabState.excludedSkills ?? []);
+		if (packOn && (pack.rulesContent || pack.stance)) tabRulePacks.add(pack.id);
+		for (const s of pack.skills) {
+			const sel = !explicitOff.has(s.name) && ((packOn && !disabled.has(s.name)) || explicitOn.has(s.name));
+			if (sel) {
+				if (s.layer === "functional") tabSelectedFunc.add(s.name);
+				else tabSelectedOpin.add(s.name);
+			}
+		}
+	}
+
+	const addFunctional = [...tabSelectedFunc].filter((s) => !baseSelectedFunc.has(s)).sort();
+	const removeFunctional = [...baseSelectedFunc].filter((s) => !tabSelectedFunc.has(s)).sort();
+	const addOpinionated = [
+		...[...tabSelectedOpin].filter((s) => !baseSelectedOpin.has(s)),
+		...[...tabRulePacks].filter((pid) => !baseRulePacks.has(pid)).map((pid) => `${pid}/rules`),
+	].sort();
+	const removeOpinionated = [
+		...[...baseSelectedOpin].filter((s) => !tabSelectedOpin.has(s)),
+		...[...baseRulePacks].filter((pid) => !tabRulePacks.has(pid)).map((pid) => `${pid}/rules`),
+	].sort();
+
+	const modeDiff = tabState.mode !== base.state.mode ? tabState.mode : undefined;
+	if (!modeDiff && !addFunctional.length && !removeFunctional.length && !addOpinionated.length && !removeOpinionated.length) {
+		return null;
+	}
+	return {
+		...(modeDiff ? { mode: modeDiff } : {}),
+		...(addFunctional.length ? { addFunctional } : {}),
+		...(removeFunctional.length ? { removeFunctional } : {}),
+		...(addOpinionated.length ? { addOpinionated } : {}),
+		...(removeOpinionated.length ? { removeOpinionated } : {}),
 	};
 }
 
@@ -416,6 +972,8 @@ export function seedTabModeState(
 			mode: base.mode,
 			enabledPacks: [...base.enabledPacks],
 			disabledSkills: cloneDisabledSkills(base.disabledSkills),
+			...(base.enabledSkills?.length ? { enabledSkills: [...base.enabledSkills] } : {}),
+			...(base.excludedSkills?.length ? { excludedSkills: [...base.excludedSkills] } : {}),
 			manualOverride: false,
 		};
 	}
@@ -427,7 +985,10 @@ export function seedTabModeState(
 	// If frontmatter lists any opinionated pack without an explicit agent-mode, imply opinionated mode.
 	let mode: AgentModeKind = projectFrontmatter.mode ?? base.mode;
 	if (!projectFrontmatter.mode && projectFrontmatter.packs?.length) {
-		const hasOpinionated = packs.some((id) => catalog.packs.find((p) => p.id === id)?.kind === "opinionated");
+		const hasOpinionated = packs.some((id) => {
+			const p = catalog.packs.find((item) => item.id === id);
+			return p ? p.kind === "opinionated" || (p.kind === "domain" && !packHasLayer(p, "functional") && packHasLayer(p, "opinionated")) : false;
+		});
 		if (hasOpinionated) mode = "opinionated";
 	}
 
@@ -435,6 +996,8 @@ export function seedTabModeState(
 		mode,
 		enabledPacks: packs,
 		disabledSkills: cloneDisabledSkills(base.disabledSkills),
+		...(base.enabledSkills?.length ? { enabledSkills: [...base.enabledSkills] } : {}),
+		...(base.excludedSkills?.length ? { excludedSkills: [...base.excludedSkills] } : {}),
 		manualOverride: false,
 	};
 }
@@ -452,56 +1015,93 @@ export function cloneTabModeState(state: TabModeState): TabModeState {
 		mode: state.mode,
 		enabledPacks: [...state.enabledPacks],
 		disabledSkills: cloneDisabledSkills(state.disabledSkills),
+		...(state.enabledSkills?.length ? { enabledSkills: [...state.enabledSkills] } : {}),
+		...(state.excludedSkills?.length ? { excludedSkills: [...state.excludedSkills] } : {}),
 		manualOverride: state.manualOverride,
 	};
 }
 
-export function modeStatesEqual(a: Pick<TabModeState, "mode" | "enabledPacks" | "disabledSkills">, b: Pick<TabModeState, "mode" | "enabledPacks" | "disabledSkills">): boolean {
+export function modeStatesEqual(
+	a: Pick<TabModeState, "mode" | "enabledPacks" | "disabledSkills" | "enabledSkills" | "excludedSkills">,
+	b: Pick<TabModeState, "mode" | "enabledPacks" | "disabledSkills" | "enabledSkills" | "excludedSkills">,
+): boolean {
 	if (a.mode !== b.mode) return false;
-	const aPacks = [...new Set(a.enabledPacks)].sort();
-	const bPacks = [...new Set(b.enabledPacks)].sort();
-	if (aPacks.length !== bPacks.length || aPacks.some((v, i) => v !== bPacks[i])) return false;
+	const eqList = (x?: string[], y?: string[]): boolean => {
+		const ax = [...new Set(x ?? [])].sort();
+		const by = [...new Set(y ?? [])].sort();
+		return ax.length === by.length && ax.every((v, i) => v === by[i]);
+	};
+	if (!eqList(a.enabledPacks, b.enabledPacks)) return false;
+	if (!eqList(a.enabledSkills, b.enabledSkills)) return false;
+	if (!eqList(a.excludedSkills, b.excludedSkills)) return false;
 	const aKeys = Object.keys(a.disabledSkills).filter((k) => (a.disabledSkills[k]?.length ?? 0) > 0).sort();
 	const bKeys = Object.keys(b.disabledSkills).filter((k) => (b.disabledSkills[k]?.length ?? 0) > 0).sort();
 	if (aKeys.length !== bKeys.length || aKeys.some((k, i) => k !== bKeys[i])) return false;
 	for (const k of aKeys) {
-		const av = [...new Set(a.disabledSkills[k])].sort();
-		const bv = [...new Set(b.disabledSkills[k])].sort();
-		if (av.length !== bv.length || av.some((v, i) => v !== bv[i])) return false;
+		if (!eqList(a.disabledSkills[k], b.disabledSkills[k])) return false;
 	}
 	return true;
 }
 
-/** Sticky mode switch: remembers checked opinionated packs across Functional <-> Opinionated flips. */
+/** Check whether a specific skill is selected in `state` (ignoring the mode gate). */
+export function isSkillSelectedInState(pack: PackDefinition, skill: PackSkillMeta, state: TabModeState): boolean {
+	if (pack.baseline) return true;
+	if (state.excludedSkills?.includes(skill.name)) return false;
+	const packSelected = state.enabledPacks.includes(pack.id);
+	const disabled = state.disabledSkills[pack.id] ?? [];
+	if (packSelected && !disabled.includes(skill.name)) return true;
+	if (state.enabledSkills?.includes(skill.name) || state.enabledSkills?.includes(`${pack.id}/${skill.name}`)) return true;
+	return false;
+}
+
+/** Check whether a specific skill is actively loaded at runtime (respecting Functional vs Opinionated mode gate). */
+export function isSkillActiveInState(pack: PackDefinition, skill: PackSkillMeta, state: TabModeState): boolean {
+	if (!isSkillSelectedInState(pack, skill, state)) return false;
+	if (skill.layer === "opinionated" && state.mode !== "opinionated") return false;
+	return true;
+}
+
+/** Sticky mode switch: remembers checked opinionated packs/skills across Functional <-> Opinionated flips. */
 export function setTabMode(
 	state: TabModeState,
 	mode: AgentModeKind,
 	catalog: PackCatalog,
 	savedDefaults?: ModeDefaults | null,
+	opts?: { skipFallback?: boolean },
 ): TabModeState {
 	const next = cloneTabModeState(state);
 	next.mode = mode;
 	next.manualOverride = true;
 
-	if (mode === "opinionated") {
-		const hasOpinionatedSelected = next.enabledPacks.some(
-			(id) => catalog.packs.find((p) => p.id === id)?.kind === "opinionated",
-		);
-		if (!hasOpinionatedSelected) {
-			const defaults = effectiveVaultDefaults(catalog, savedDefaults);
-			const defaultOpinionated = defaults.enabledPacks.filter(
-				(id) => catalog.packs.find((p) => p.id === id)?.kind === "opinionated",
+	if (mode === "opinionated" && !opts?.skipFallback) {
+		const hasAnyOpinionatedSelected =
+			next.enabledPacks.some((id) => {
+				const p = catalog.packs.find((item) => item.id === id);
+				return p ? packHasLayer(p, "opinionated") : false;
+			}) ||
+			(next.enabledSkills ?? []).some((name) =>
+				catalog.packs.some((p) => p.skills.some((s) => (s.name === name || `${p.id}/${s.name}` === name) && s.layer === "opinionated")),
 			);
+		// Only seed fallback opinionated packs when the tab has zero packs/skills configured at all (unscoped vault usage).
+		const hasAnySelection = next.enabledPacks.length > 0 || (next.enabledSkills?.length ?? 0) > 0;
+		if (!hasAnyOpinionatedSelected && !hasAnySelection) {
+			const defaults = effectiveVaultDefaults(catalog, savedDefaults);
+			const defaultOpinionated = defaults.enabledPacks.filter((id) => {
+				const p = catalog.packs.find((item) => item.id === id);
+				return p ? packHasLayer(p, "opinionated") : false;
+			});
 			const fallback = defaultOpinionated.length
 				? defaultOpinionated
-				: catalog.packs.filter((p) => p.kind === "opinionated" && !p.archived && !p.baseline).map((p) => p.id);
-			next.enabledPacks = [...new Set([...next.enabledPacks, ...fallback])];
+				: catalog.packs
+						.filter((p) => !p.archived && !p.baseline && p.kind === "opinionated")
+						.map((p) => p.id);
+			if (fallback.length) next.enabledPacks = [...new Set([...next.enabledPacks, ...fallback])];
 		}
 	}
 	return next;
 }
 
-/** Toggles a pack. Enabling an opinionated pack while Functional auto-flips the tab to Opinionated. */
+/** Toggles a pack. Enabling a pure-opinionated pack while Functional auto-flips the tab to Opinionated. */
 export function togglePackInState(
 	state: TabModeState,
 	packId: string,
@@ -513,23 +1113,39 @@ export function togglePackInState(
 
 	const next = cloneTabModeState(state);
 	next.manualOverride = true;
+
+	const pureOpinionated = packHasLayer(pack, "opinionated") && !packHasLayer(pack, "functional");
 	const currentlyOn = next.enabledPacks.includes(packId);
-	const effectiveOn = pack.kind === "opinionated" ? next.mode === "opinionated" && currentlyOn : currentlyOn;
+	const effectiveOn = pureOpinionated ? next.mode === "opinionated" && currentlyOn : currentlyOn;
 	const target = forceEnabled !== undefined ? forceEnabled : !effectiveOn;
+
+	const packSkillNames = new Set(pack.skills.map((s) => s.name));
 
 	if (target) {
 		if (!next.enabledPacks.includes(packId)) next.enabledPacks.push(packId);
-		if (pack.kind === "opinionated") next.mode = "opinionated";
-		// If all skills had been disabled previously, re-enable them when turning the pack back on.
-		const disabled = next.disabledSkills[packId];
-		if (disabled && disabled.length >= pack.skills.length) delete next.disabledSkills[packId];
+		if (pureOpinionated) next.mode = "opinionated";
+		// Re-enable all skills in this pack when turning the whole pack on.
+		delete next.disabledSkills[packId];
+		if (next.excludedSkills?.length) {
+			next.excludedSkills = next.excludedSkills.filter((n) => !packSkillNames.has(n));
+			if (!next.excludedSkills.length) delete next.excludedSkills;
+		}
+		if (next.enabledSkills?.length) {
+			next.enabledSkills = next.enabledSkills.filter((n) => !packSkillNames.has(n) && !n.startsWith(`${packId}/`));
+			if (!next.enabledSkills.length) delete next.enabledSkills;
+		}
 	} else {
 		next.enabledPacks = next.enabledPacks.filter((id) => id !== packId);
+		delete next.disabledSkills[packId];
+		if (next.enabledSkills?.length) {
+			next.enabledSkills = next.enabledSkills.filter((n) => !packSkillNames.has(n) && !n.startsWith(`${packId}/`));
+			if (!next.enabledSkills.length) delete next.enabledSkills;
+		}
 	}
 	return next;
 }
 
-/** Toggles an individual skill inside a pack. */
+/** Toggles an individual skill inside a pack. Enabling an opinionated skill auto-flips the tab to Opinionated. */
 export function toggleSkillInState(
 	state: TabModeState,
 	packId: string,
@@ -542,42 +1158,50 @@ export function toggleSkillInState(
 	if (!pack) return state;
 
 	const visible = visibleSkillsForBackend(pack, backend);
-	if (!visible.some((s) => s.name === skillName)) return state;
+	const skill = visible.find((s) => s.name === skillName);
+	if (!skill) return state;
 
 	const next = cloneTabModeState(state);
 	next.manualOverride = true;
 
+	const currentlyActive = isSkillActiveInState(pack, skill, next);
+	const target = forceEnabled !== undefined ? forceEnabled : !currentlyActive;
+
 	const packSelected = next.enabledPacks.includes(packId);
-	const packActive = pack.baseline || (pack.kind === "opinionated" ? next.mode === "opinionated" && packSelected : packSelected);
 	const disabled = new Set(next.disabledSkills[packId] ?? []);
-	const skillCurrentlyOn = packActive && !disabled.has(skillName);
-	const target = forceEnabled !== undefined ? forceEnabled : !skillCurrentlyOn;
+	const explicitOn = new Set(next.enabledSkills ?? []);
+	const explicitOff = new Set(next.excludedSkills ?? []);
 
 	if (target) {
-		if (!pack.baseline && !packActive) {
-			// Turning on one skill in an inactive pack activates the pack with ONLY this skill enabled
-			// (unless the pack was previously selected with specific disabledSkills).
-			if (!packSelected) {
-				next.enabledPacks.push(packId);
-				for (const s of visible) {
-					if (s.name !== skillName) disabled.add(s.name);
-				}
-			}
-			if (pack.kind === "opinionated") next.mode = "opinionated";
+		explicitOff.delete(skillName);
+		if (skill.layer === "opinionated") next.mode = "opinionated";
+		if (packSelected) {
+			disabled.delete(skillName);
+		} else {
+			explicitOn.add(skillName);
 		}
-		disabled.delete(skillName);
 	} else {
-		disabled.add(skillName);
-		// If every visible skill in a non-baseline pack without rules is now off, turn the pack off cleanly.
-		const anyLeft = visible.some((s) => !disabled.has(s.name));
-		if (!anyLeft && !pack.baseline && !pack.rulesContent && !pack.stance) {
-			next.enabledPacks = next.enabledPacks.filter((id) => id !== packId);
-			disabled.clear();
+		explicitOn.delete(skillName);
+		explicitOn.delete(`${packId}/${skillName}`);
+		if (packSelected) {
+			disabled.add(skillName);
+			const anyLeft = visible.some((s) => !disabled.has(s.name));
+			if (!anyLeft && !pack.baseline && !pack.rulesContent && !pack.stance) {
+				next.enabledPacks = next.enabledPacks.filter((id) => id !== packId);
+				disabled.clear();
+			}
+		} else {
+			explicitOff.add(skillName);
 		}
 	}
 
 	if (disabled.size) next.disabledSkills[packId] = [...disabled];
 	else delete next.disabledSkills[packId];
+	if (explicitOn.size) next.enabledSkills = [...explicitOn];
+	else delete next.enabledSkills;
+	if (explicitOff.size) next.excludedSkills = [...explicitOff];
+	else delete next.excludedSkills;
+
 	return next;
 }
 
@@ -597,24 +1221,34 @@ export function resolveModeRuntime(
 
 	for (const pack of catalog.packs) {
 		if (!packMatchesBackend(pack, backend)) continue;
-		const isSelected = state.enabledPacks.includes(pack.id);
-		const isActive =
-			pack.baseline ||
-			(pack.kind === "functional" ? isSelected : state.mode === "opinionated" && isSelected);
-		if (!isActive) continue;
+		const visible = visibleSkillsForBackend(pack, backend);
+		const packSelected = pack.baseline || state.enabledPacks.includes(pack.id);
 
-		activePacks.push(pack);
-		if (pack.kind === "opinionated") activeOpinionatedPacks.push(pack);
-		else if (!pack.baseline) activeToolPacks.push(pack);
+		const packActiveFunc: PackSkillMeta[] = [];
+		const packActiveOpin: PackSkillMeta[] = [];
 
-		const disabled = new Set(state.disabledSkills[pack.id] ?? []);
-		for (const skill of visibleSkillsForBackend(pack, backend)) {
-			if (disabled.has(skill.name)) continue;
+		for (const skill of visible) {
+			if (!isSkillActiveInState(pack, skill, state)) continue;
 			if (seenSkillNames.has(skill.name)) continue;
 			seenSkillNames.add(skill.name);
 			activeSkills.push(skill);
 			skillDirs.push(skill.dirPath);
+			if (skill.layer === "opinionated") packActiveOpin.push(skill);
+			else packActiveFunc.push(skill);
 		}
+
+		const hasRules = Boolean(pack.rulesContent || pack.stance);
+		const rulesActive =
+			state.mode === "opinionated" &&
+			hasRules &&
+			(packSelected || packActiveOpin.length > 0);
+
+		const packIsActive = pack.baseline || packActiveFunc.length > 0 || packActiveOpin.length > 0 || rulesActive;
+		if (!packIsActive) continue;
+
+		activePacks.push(pack);
+		if (rulesActive || packActiveOpin.length > 0) activeOpinionatedPacks.push(pack);
+		if (!pack.baseline && packActiveFunc.length > 0) activeToolPacks.push(pack);
 	}
 
 	const promptParts: string[] = [];
@@ -675,8 +1309,6 @@ export function resolveModeRuntime(
 
 /**
  * Formats a compact turn-delta block for Agy ACP when the user changes mode/packs mid-session.
- * Because `session/load` can keep the original session's initial system prompt, injecting this
- * once on the next turn guarantees immediate compliance without losing conversation history.
  */
 export function formatModeDeltaBlock(resolved: ResolvedModeRuntime): string {
 	const lines: string[] = [
@@ -718,9 +1350,10 @@ export type ModeCommandAction =
 	| { kind: "status" }
 	| { kind: "set_mode"; mode: AgentModeKind }
 	| { kind: "toggle_pack"; packId: string; enabled?: boolean }
+	| { kind: "toggle_skill"; packId: string; skillName: string; enabled?: boolean }
 	| { kind: "error"; message: string };
 
-/** Parses `/mode` arguments: `/mode`, `/mode functional|opinionated`, `/mode +epistemic`, `/mode -life-ops`, `/mode epistemic`, `/mode status`. */
+/** Parses `/mode` arguments: `/mode`, `/mode functional|opinionated`, `/mode +epistemic`, `/mode -life`, `/mode +formal-logic`, `/mode status`. */
 export function parseModeCommand(rawArgs: string, catalog: PackCatalog): ModeCommandAction {
 	const arg = rawArgs.trim();
 	if (!arg) return { kind: "open" };
@@ -749,16 +1382,23 @@ export function parseModeCommand(rawArgs: string, catalog: PackCatalog): ModeCom
 		return { kind: "toggle_pack", packId: matched.id, enabled };
 	}
 
+	for (const pack of catalog.packs) {
+		const skill = pack.skills.find((s) => s.name.toLowerCase() === token);
+		if (skill) {
+			return { kind: "toggle_skill", packId: pack.id, skillName: skill.name, enabled };
+		}
+	}
+
 	const available = catalog.packs.filter((p) => !p.baseline && !p.archived).map((p) => p.id);
 	return {
 		kind: "error",
 		message: available.length
-			? `Unknown mode or pack "${arg}". Try functional, opinionated, or: ${available.join(", ")}.`
+			? `Unknown mode, pack, or skill "${arg}". Try functional, opinionated, or: ${available.join(", ")}.`
 			: `Unknown mode "${arg}". Try functional or opinionated.`,
 	};
 }
 
-/** Compact pill state for the composer footer (calm: icon alone when baseline Functional, icon + count when active). */
+/** Compact pill state for the composer footer (calm: icon alone when baseline Functional, icon + active skill count when active). */
 export function describeModePill(resolved: ResolvedModeRuntime, pending: boolean): {
 	opinionated: boolean;
 	count: number;
@@ -768,9 +1408,12 @@ export function describeModePill(resolved: ResolvedModeRuntime, pending: boolean
 	const nonBaseline = resolved.activePacks.filter((p) => !p.baseline);
 	const count = nonBaseline.length;
 	const opinionated = resolved.mode === "opinionated";
-	const names = nonBaseline.map((p) => p.label).join(", ");
+	const packNames = nonBaseline.map((p) => p.label).join(", ");
 	const modeLabel = opinionated ? "Opinionated" : "Functional";
-	const baseTooltip = names ? `Mode: ${modeLabel} · ${names}` : `Mode: ${modeLabel}`;
+	const detail = packNames
+		? `${packNames} (${resolved.activeSkills.length} ${resolved.activeSkills.length === 1 ? "skill" : "skills"})`
+		: "Baseline only";
+	const baseTooltip = `Mode: ${modeLabel} · ${detail}`;
 	const tooltip = pending ? `${baseTooltip} (syncs on send)` : baseTooltip;
 	const label = count > 0 ? `${count}${pending ? "·" : ""}` : pending ? "·" : "";
 	return { opinionated, count, label, tooltip };

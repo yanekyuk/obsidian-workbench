@@ -27,6 +27,7 @@ export interface PromptContext {
 	project?: string | null;
 	projectMode?: ProjectScopeMode;
 	projectBrief?: string | null;
+	projectMemory?: string | null;
 	modeDelta?: string | null;
 	/** Allow prepending `<agent-mode-update>` even when the message starts with `/` (e.g. Agy pack-skill invocations). */
 	allowSlashModeDelta?: boolean;
@@ -114,6 +115,7 @@ export function withContext(message: string, ctx: PromptContext | null): string 
 	const project = ctx.project?.trim() || null;
 	const projectMode = ctx.projectMode;
 	const projectBrief = ctx.projectBrief?.trim() || null;
+	const projectMemory = ctx.projectMemory?.trim() || null;
 	const hasProjectLine = projectMode === "cleared" || Boolean(project);
 	if (!hasProjectLine && !modeDelta) return message;
 	const prefixParts: string[] = [];
@@ -131,6 +133,9 @@ export function withContext(message: string, ctx: PromptContext | null): string 
 					"Project brief:",
 					clipped ? projectBrief.slice(0, MAX_PROJECT_BRIEF_CHARS).trimEnd() + "…" : projectBrief,
 				);
+			}
+			if (projectMemory) {
+				lines.push("Project memory (auto-maintained tasks & knowledge):", projectMemory);
 			}
 		}
 		prefixParts.push(`<${CONTEXT_TAG}>\n${lines.join("\n")}\n</${CONTEXT_TAG}>`);

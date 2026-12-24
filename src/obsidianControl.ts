@@ -1,5 +1,5 @@
 import { TFile, getAllTags, type App, type CachedMetadata } from "obsidian";
-import type { ProjectCatalogConfig, ProjectCatalogPatch, ProjectOption } from "./projectScope";
+import type { LabelSkillMapping, ProjectCatalogConfig, ProjectCatalogPatch, ProjectOption, ProjectSkillOverride } from "./projectScope";
 import type { VaultSearch } from "./search/VaultSearch";
 
 export interface ProjectsBridge {
@@ -35,6 +35,9 @@ interface ObsidianRequest {
 	loaded?: string[];
 	custom?: string[];
 	groups?: Array<{ name: string; projects: string[] }>;
+	projectLabels?: Record<string, string[]>;
+	labelSkills?: Record<string, LabelSkillMapping>;
+	projectSkills?: Record<string, ProjectSkillOverride>;
 	hidden?: string[];
 	labels?: Record<string, string>;
 	merges?: Record<string, string>;
@@ -232,6 +235,9 @@ export class ObsidianControl {
 				loaded: request.loaded,
 				custom: request.custom,
 				groups: request.groups,
+				projectLabels: request.projectLabels,
+				labelSkills: request.labelSkills,
+				projectSkills: request.projectSkills,
 				hidden: request.hidden,
 				labels: request.labels,
 				merges: request.merges,
@@ -244,6 +250,8 @@ export class ObsidianControl {
 				activeProject: updated.activeProject,
 				loadedCount: updated.catalog.loaded.length,
 				groupCount: updated.catalog.groups.length,
+				projectLabelCount: Object.keys(updated.catalog.projectLabels).length,
+				labelSkillCount: Object.keys(updated.catalog.labelSkills).length,
 				hiddenCount: updated.catalog.hidden.length,
 				mergeCount: Object.keys(updated.catalog.merges).length,
 				catalog: updated.catalog,

@@ -6,6 +6,7 @@ import { join, resolve } from "path";
 import { StringDecoder } from "string_decoder";
 import { readAdvisorConfig, writeAdvisorConfig } from "../advisor";
 import { normalizeSessionRef, type BriefSuggestion } from "../conversationBriefs";
+import type { ConversationTurnExcerpt, ProjectMemory, ProjectTaskStatus } from "../projectMemory";
 import { normalizeModeDefaults, normalizeTabModeState, type ModeDefaults, type PackCatalog, type TabModeState } from "../modes";
 import { unusableMcpServers } from "../mcp";
 import { resolveLinked } from "../noteLink";
@@ -62,6 +63,17 @@ export interface RemoteServerHost {
 		input: string;
 		model?: { provider: string; id: string } | null;
 	}): Promise<BriefSuggestion | null>;
+	getProjectMemory?(projectKey: string): Promise<ProjectMemory>;
+	toggleProjectTask?(projectKey: string, taskIndex: number, nextStatus: ProjectTaskStatus): Promise<ProjectMemory>;
+	syncConversationMemory?(opts: {
+		projectKey: string | null;
+		sessionFile: string;
+		backend: AgentBackend;
+		currentTitle: string;
+		turns: ConversationTurnExcerpt[];
+		messageCount: number;
+		titleLocked?: boolean;
+	}): Promise<{ title?: string; memory?: ProjectMemory | null }>;
 	onSessionsChanged?(): void;
 }
 
@@ -69,13 +81,15 @@ function remoteModeSignature(raw?: TabModeState): string {
 	const norm = normalizeTabModeState(raw);
 	if (!norm) return "";
 	const enabledPacks = [...new Set(norm.enabledPacks)].sort();
+	const enabledSkills = [...new Set(norm.enabledSkills ?? [])].sort();
+	const excludedSkills = [...new Set(norm.excludedSkills ?? [])].sort();
 	const disabledSkills = Object.fromEntries(
 		Object.entries(norm.disabledSkills)
 			.filter(([, list]) => list.length > 0)
 			.sort(([a], [b]) => a.localeCompare(b))
 			.map(([k, list]) => [k, [...new Set(list)].sort()]),
 	);
-	return JSON.stringify({ mode: norm.mode, enabledPacks, disabledSkills });
+	return JSON.stringify({ mode: norm.mode, enabledPacks, enabledSkills, excludedSkills, disabledSkills });
 }
 
 interface ActiveToolStream {
@@ -414,6 +428,29 @@ export class PiRemoteServer {
 						: null;
 				const suggestion = await this.host.suggestBrief({ backend, input, model });
 				return { suggestion };
+			}
+			case "get_project_memory": {
+				const projectKey = typeof payload.projectKey === "string" ? payload.projectKey : "";
+				if (!this.host.getProjectMemory || !projectKey) return { memory: null };
+				return { memory: await this.host.getProjectMemory(projectKey) };
+			}
+			case "toggle_project_task": {
+				const projectKey = typeof payload.projectKey === "string" ? payload.projectKey : "";
+				const taskIndex = typeof payload.taskIndex === "number" ? payload.taskIndex : -1;
+				const nextStatus = payload.nextStatus as ProjectTaskStatus;
+				if (!this.host.toggleProjectTask || !projectKey || taskIndex < 0) return { memory: null };
+				return { memory: await this.host.toggleProjectTask(projectKey, taskIndex, nextStatus) };
+			}
+			case "sync_conversation_memory": {
+				if (!this.host.syncConversationMemory) return { title: undefined, memory: null };
+				const projectKey = typeof payload.projectKey === "string" && payload.projectKey ? payload.projectKey : null;
+				const sessionFile = typeof payload.sessionFile === "string" ? payload.sessionFile : "";
+				const backend: AgentBackend = payload.backend === "acp" ? "acp" : "pi";
+				const currentTitle = typeof payload.currentTitle === "string" ? payload.currentTitle : "";
+				const turns = Array.isArray(payload.turns) ? (payload.turns as ConversationTurnExcerpt[]) : [];
+				const messageCount = typeof payload.messageCount === "number" ? payload.messageCount : turns.length;
+				const titleLocked = Boolean(payload.titleLocked);
+				return await this.host.syncConversationMemory({ projectKey, sessionFile, backend, currentTitle, turns, messageCount, titleLocked });
 			}
 			default:
 				throw new Error(`Unknown API action: ${action}`);

@@ -36,8 +36,10 @@ import {
 	parseModeCommand,
 	setTabMode,
 	togglePackInState,
+	toggleSkillInState,
 	type TabModeState,
 } from "../modes";
+import type { ConversationTurnExcerpt } from "../projectMemory";
 import { ModePopover } from "./ModePopover";
 import { renderInline } from "./markdown";
 import { ModelPicker, pickOne, promptText } from "./modals";
@@ -82,9 +84,8 @@ const PANEL_COMMANDS: SlashCommand[] = [
 	{ name: "compact", description: "Summarize the conversation to free up context. Optional: what to focus on.", source: "panel" },
 	{ name: "reload", description: "Reload extensions, skills, prompt templates, context files and settings. The conversation stays.", source: "panel" },
 	{ name: "handoff", description: "Create a structured clean-context handoff contract in a fresh tab.", source: "panel" },
-	{ name: "brief", description: "Save or update a portable Agy/Pi conversation brief note in the Conversations folder.", source: "panel" },
 	{ name: "project", description: "Assign or switch this conversation's project scope. Optional: project name or 'clear'.", source: "panel" },
-	{ name: "mode", description: "Switch Functional / Opinionated mode or toggle skill packs (e.g. /mode +epistemic).", source: "panel" },
+	{ name: "mode", description: "Switch Functional / Opinionated mode or toggle domain packs/skills (e.g. /mode +epistemic).", source: "panel" },
 	{ name: "evaluate", description: "Open a blind evaluator in a fresh tab (cross-backend) to audit recent changes.", source: "panel" },
 	{ name: "retro", description: "Inspect recorded friction events and propose permanent mechanical harness fixes.", source: "panel" },
 ];
@@ -248,6 +249,10 @@ export class ChatSession {
 	private pendingModeApply = false;
 	private modeSyncPromise: Promise<void> | null = null;
 	private lastRawAgentCommands: SlashCommand[] = [];
+	private memoryIdleTimer: number | null = null;
+	private turnExcerpts: ConversationTurnExcerpt[] = [];
+	private lastMemorySyncedCount = 0;
+	private titleManuallyLocked = false;
 	private statsEl!: HTMLElement;
 	private compactBtn!: HTMLElement;
 	private stopBtn!: HTMLElement;
@@ -373,6 +378,129 @@ export class ChatSession {
 				}
 			}
 		}
+	}
+
+	resyncProjectSkillsIfAutomatic(): void {
+		if (this.modeState.manualOverride) return;
+		const scope = this.effectiveProjectScope();
+		const seeded = this.plugin.seedModeStateForProject(scope);
+		if (modeStatesEqual(seeded, this.modeState)) return;
+		this.modeState = seeded;
+		if (this.lastRawAgentCommands.length || this.backend === "acp") {
+			this.applyAgentCommands(this.lastRawAgentCommands);
+		}
+		const resolved = this.plugin.resolveModeForTab(this.modeState, this.backend);
+		this.pendingModeApply = this.client.running && resolved.signature !== this.lastAppliedModeSig;
+		this.renderModePill();
+		if (this.client.running && this.replaceable && !this.hasConversation && resolved.signature !== this.lastAppliedModeSig) {
+			void this.startModeSync();
+		}
+	}
+
+	private clearMemoryIdleTimer(): void {
+		if (this.memoryIdleTimer !== null) {
+			window.clearTimeout(this.memoryIdleTimer);
+			this.memoryIdleTimer = null;
+		}
+	}
+
+	private scheduleMemoryIdleSync(): void {
+		this.clearMemoryIdleTimer();
+		if (!this.plugin.settings.projectMemoryEnabled) return;
+		if (!this.hasConversation || !this.heldSessionFile) return;
+		const delayMin = Math.max(0, this.plugin.settings.projectMemoryIdleMinutes ?? 2);
+		const delayMs = delayMin * 60_000;
+		this.memoryIdleTimer = window.setTimeout(() => {
+			this.memoryIdleTimer = null;
+			if (!this.busy) void this.syncMemoryNow(false);
+		}, delayMs);
+	}
+
+	flushMemoryOnClose(): void {
+		this.clearMemoryIdleTimer();
+		if (!this.plugin.settings.projectMemoryEnabled) return;
+		if (!this.hasConversation || !this.heldSessionFile) return;
+		if (this.turnExcerpts.length <= this.lastMemorySyncedCount) return;
+		const turns = [...this.turnExcerpts];
+		const sessionFile = this.heldSessionFile;
+		const projectKey = this.project;
+		const backend = this.backend;
+		const currentTitle = this.title;
+		const target = this.target;
+		const titleLocked = this.titleManuallyLocked;
+		this.lastMemorySyncedCount = turns.length;
+		void this.plugin.syncConversationMemory({
+			projectKey,
+			sessionFile,
+			backend,
+			currentTitle,
+			turns,
+			messageCount: turns.length,
+			titleLocked,
+			target,
+		});
+	}
+
+	async syncMemoryNow(force = false): Promise<boolean> {
+		this.clearMemoryIdleTimer();
+		if (!this.plugin.settings.projectMemoryEnabled && !force) return false;
+		const sessionFile = this.heldSessionFile;
+		if (!sessionFile || !this.hasConversation) return false;
+
+		let turns = [...this.turnExcerpts];
+		if (!turns.length && this.client.running) {
+			const messages = await this.client.getMessages().catch(() => [] as AgentMessage[]);
+			turns = messages
+				.filter((m): m is UserMessage | AssistantMessage => m.role === "user" || m.role === "assistant")
+				.map((m) => ({
+					role: m.role,
+					text: m.role === "user" ? splitContext(contentText(m.content)).text : contentText(m.content),
+				}))
+				.filter((t) => Boolean(t.text.trim()));
+			this.turnExcerpts = turns;
+		}
+		if (!turns.length) return false;
+		if (!force && turns.length <= this.lastMemorySyncedCount) return false;
+
+		const res = await this.plugin.syncConversationMemory({
+			projectKey: this.project,
+			sessionFile,
+			backend: this.backend,
+			currentTitle: this.title,
+			turns,
+			messageCount: turns.length,
+			titleLocked: this.titleManuallyLocked,
+			target: this.target,
+		});
+		if (res.memory !== undefined || res.title) {
+			this.lastMemorySyncedCount = turns.length;
+			if (res.title) await this.applyAutoTitle(res.title);
+			return true;
+		}
+		return false;
+	}
+
+	async applyAutoTitle(nextTitle: string): Promise<void> {
+		const trimmed = nextTitle.trim();
+		if (!trimmed || this.titleManuallyLocked) return;
+		if (this.title === trimmed) return;
+		this.savedTitle = trimmed;
+		if (this.backend === "pi") {
+			if (this.client.running && this.hasConversation) {
+				await this.client
+					.setSessionName(trimmed)
+					.then(() => {
+						if (this.state) this.state = { ...this.state, sessionName: trimmed };
+					})
+					.catch(() => {});
+			} else {
+				this.pendingPiNamePersist = trimmed;
+			}
+		} else if (this.state) {
+			this.state = { ...this.state, sessionName: trimmed };
+		}
+		this.host.changed(this);
+		this.host.sessionsChanged();
 	}
 
 	get tabModeState(): TabModeState {
@@ -517,11 +645,13 @@ export class ChatSession {
 	// Stops the agent process while keeping the tab in memory as "unloaded" so it resumes on next open.
 	async unload(): Promise<void> {
 		if (!this.started) return;
+		this.clearMemoryIdleTimer();
 		this.cancelScheduledScroll();
 		if (this.reconnectBannerTimer !== null) {
 			window.clearTimeout(this.reconnectBannerTimer);
 			this.reconnectBannerTimer = null;
 		}
+		this.flushMemoryOnClose();
 		if (this.title && this.title !== "New session") this.savedTitle = this.title;
 		this.sessionFile = this.heldSessionFile;
 		this.stopSubagentPolling();
@@ -541,6 +671,7 @@ export class ChatSession {
 
 	// Stops pi and takes the tab off the screen for good.
 	async dispose(): Promise<void> {
+		this.clearMemoryIdleTimer();
 		this.cancelScheduledScroll();
 		if (this.reconnectBannerTimer !== null) {
 			window.clearTimeout(this.reconnectBannerTimer);
@@ -672,12 +803,29 @@ export class ChatSession {
 			backend: () => this.backend,
 			state: () => this.modeState,
 			vaultDefaults: () => this.plugin.settings.modeDefaults,
-			projectHasDefaults: () => Boolean(this.plugin.readProjectModeFrontmatter(this.effectiveProjectScope())),
+			projectContext: () => this.plugin.resolveProjectModeContext(this.effectiveProjectScope(), this.backend),
 			refreshCatalog: () => this.plugin.loadPackCatalogFresh(this.target),
 			onChange: (next) => this.updateModeStateDraft(next),
 			onCommit: (next) => this.commitModeState(next),
 			onSaveDefault: async (defaults) => {
 				await this.plugin.saveModeDefaults(defaults, this.target);
+			},
+			onSaveToProject: async (next) => {
+				const proj = this.effectiveProjectScope();
+				if (!proj) return;
+				await this.plugin.saveProjectSkillState(proj, next);
+				this.modeState = { ...cloneTabModeState(next), manualOverride: false };
+				this.renderModePill();
+			},
+			onResetToProject: () => {
+				const proj = this.effectiveProjectScope();
+				const reset = this.plugin.seedModeStateForProject(proj);
+				this.modeState = reset;
+				return reset;
+			},
+			onEditProjectLabels: () => {
+				const proj = this.effectiveProjectScope();
+				if (proj) void this.plugin.editProjectLabelsInteractive(proj);
 			},
 		});
 		this.component.register(() => this.modePopover.destroy());
@@ -770,8 +918,12 @@ export class ChatSession {
 			sameProject(a, b, this.plugin.projectCatalog),
 		);
 		let projectBrief: string | null = null;
+		let projectMemory: string | null = null;
 		if (plan.inject && plan.project && (plan.mode === "initial" || plan.mode === "changed")) {
-			projectBrief = await readProjectBrief(this.app, plan.project);
+			[projectBrief, projectMemory] = await Promise.all([
+				readProjectBrief(this.app, plan.project),
+				this.plugin.readProjectMemoryPromptContext(plan.project, this.target),
+			]);
 		}
 		const ctx: PromptContext | null =
 			plan.inject || modeDelta
@@ -779,6 +931,7 @@ export class ChatSession {
 						project: plan.inject ? plan.project : null,
 						projectMode: plan.inject ? plan.mode : undefined,
 						projectBrief,
+						projectMemory,
 						modeDelta,
 					}
 				: null;
@@ -1932,10 +2085,6 @@ export class ChatSession {
 			void this.handoffToFreshTab();
 			return true;
 		}
-		if (/^\/brief\s*$/.test(text)) {
-			void this.saveBrief();
-			return true;
-		}
 		const projectCmd = text.match(/^\/project(?:\s+([\s\S]*))?$/);
 		if (projectCmd) {
 			const arg = projectCmd[1]?.trim() ?? "";
@@ -1993,6 +2142,12 @@ export class ChatSession {
 			const nowOn = next.enabledPacks.includes(action.packId) && (pack?.kind !== "opinionated" || next.mode === "opinionated");
 			this.commitModeState(next);
 			new Notice(`${pack?.label ?? action.packId}: ${nowOn ? "on" : "off"}`);
+			return;
+		}
+		if (action.kind === "toggle_skill") {
+			const next = toggleSkillInState(this.modeState, action.packId, action.skillName, catalog, this.backend, action.enabled);
+			this.commitModeState(next);
+			new Notice(`Toggled skill ${action.skillName}.`);
 		}
 	}
 
@@ -2342,12 +2497,14 @@ export class ChatSession {
 		if (!name?.trim()) return;
 		try {
 			const trimmed = name.trim();
+			this.titleManuallyLocked = true;
 			this.pendingSessionName = null;
 			this.pendingPiNamePersist = null;
 			await this.client.setSessionName(trimmed);
 			if (this.backend === "acp" && this.heldSessionFile) {
 				await this.plugin.setAcpSessionTitle(this.heldSessionFile, trimmed);
 			}
+			void this.plugin.markSessionTitleLocked(this.heldSessionFile, this.project);
 			this.state = await this.client.getState();
 			this.renderControls();
 			this.host.sessionsChanged();
@@ -2525,13 +2682,20 @@ export class ChatSession {
 				} else if (this.pendingModeApply && this.replaceable) {
 					void this.startModeSync();
 				}
+				if (!e.aborted && this.hasConversation) {
+					this.scheduleMemoryIdleSync();
+				}
 				break;
 			case "message_start":
 				if (e.message.role === "user") {
+					this.clearMemoryIdleTimer();
 					this.hasConversation = true;
 					this.projectLocked = true;
-					const extracted = extractProjectScope(contentText(e.message.content));
+					const rawUserText = contentText(e.message.content);
+					const extracted = extractProjectScope(rawUserText);
 					if (extracted.present) this.lastInjectedProject = extracted.project;
+					const cleanUser = splitContext(rawUserText).text.trim();
+					if (cleanUser) this.turnExcerpts.push({ role: "user", text: cleanUser });
 					this.settleToolGroup();
 					this.live = null;
 					this.renderUser(e.message as UserMessage);
@@ -2547,6 +2711,8 @@ export class ChatSession {
 				if (e.message.role === "assistant") {
 					const live = this.live ?? this.beginAssistant();
 					this.finishAssistant(live, e.message as AssistantMessage);
+					const asstText = contentText(e.message.content).trim();
+					if (asstText) this.turnExcerpts.push({ role: "assistant", text: asstText });
 					const isToolTurn =
 						e.message.stopReason === "toolUse" ||
 						(e.message as AssistantMessage).content.some((b) => b.type === "toolCall");

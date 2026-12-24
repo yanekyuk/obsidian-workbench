@@ -172,6 +172,9 @@ function catalogHasData(catalog: ProjectCatalogConfig): boolean {
 		catalog.loaded.length > 0 ||
 		catalog.custom.length > 0 ||
 		catalog.groups.length > 0 ||
+		Object.keys(catalog.projectLabels).length > 0 ||
+		Object.keys(catalog.labelSkills).length > 0 ||
+		Object.keys(catalog.projectSkills).length > 0 ||
 		catalog.hidden.length > 0 ||
 		Object.keys(catalog.labels).length > 0 ||
 		Object.keys(catalog.merges).length > 0
@@ -192,6 +195,9 @@ export function mergeSyncedStates(localRaw: SyncedWorkbenchState, incomingRaw: S
 			loaded: [...a.projectCatalog.loaded, ...b.projectCatalog.loaded],
 			custom: [...a.projectCatalog.custom, ...b.projectCatalog.custom],
 			groups: [...a.projectCatalog.groups, ...b.projectCatalog.groups],
+			projectLabels: { ...a.projectCatalog.projectLabels, ...b.projectCatalog.projectLabels },
+			labelSkills: { ...a.projectCatalog.labelSkills, ...b.projectCatalog.labelSkills },
+			projectSkills: { ...a.projectCatalog.projectSkills, ...b.projectCatalog.projectSkills },
 			hidden: [...a.projectCatalog.hidden, ...b.projectCatalog.hidden],
 			labels: { ...a.projectCatalog.labels, ...b.projectCatalog.labels },
 			merges: { ...a.projectCatalog.merges, ...b.projectCatalog.merges },

@@ -40,6 +40,11 @@ export interface PiAgentSettings {
 	projectCatalog: ProjectCatalogConfig;
 	// Optional user-saved default mode & packs (overrides .agents/modes.json when non-null).
 	modeDefaults: ModeDefaults | null;
+	// Automatic background Project Memory & conversation auto-titling.
+	projectMemoryEnabled: boolean;
+	projectMemoryIdleMinutes: number;
+	memoryBriefingModelPi: string;
+	memoryBriefingModelAgy: string;
 	connectMcpOnStart: boolean;
 	browserControl: boolean;
 	// pi's obsidian_* tools: metadata cache, properties, commands.
@@ -101,6 +106,10 @@ export const DEFAULT_SETTINGS: PiAgentSettings = {
 	sessionProjects: {},
 	projectCatalog: DEFAULT_PROJECT_CATALOG,
 	modeDefaults: null,
+	projectMemoryEnabled: true,
+	projectMemoryIdleMinutes: 2,
+	memoryBriefingModelPi: "",
+	memoryBriefingModelAgy: "",
 	connectMcpOnStart: true,
 	browserControl: false,
 	obsidianControl: true,
@@ -181,14 +190,66 @@ export class PiAgentSettingTab extends PluginSettingTab {
 				}),
 			);
 
+		new Setting(containerEl).setName("Projects, labels & background memory").setHeading();
+
 		new Setting(containerEl)
-			.setName("Conversations folder")
-			.setDesc("Vault folder where summarized conversation briefs are saved and indexed so you can spin up new Agy or Pi tabs from past goals and ideas.")
-			.addText((t) =>
-				t.setPlaceholder(DEFAULT_CONVERSATIONS_FOLDER).setValue(s.conversationsFolder).onChange(async (v) => {
-					s.conversationsFolder = v.trim() || DEFAULT_CONVERSATIONS_FOLDER;
+			.setName("Label → Skill mappings")
+			.setDesc("Map composable project labels (e.g. gaming, graphics, linux, research, life) to functional and opinionated domain packs so skills enable automatically in the background.")
+			.addButton((b) =>
+				b.setButtonText("Configure mappings…").onClick(() => {
+					void this.plugin.manageLabelSkillsInteractive();
+				}),
+			);
+
+		new Setting(containerEl)
+			.setName("Automatic project memory & auto-titling")
+			.setDesc("Quietly maintain per-project tasks, learned knowledge, dead ends (in .agent-workbench/memory/), and crisp conversation titles on idle and tab close.")
+			.addToggle((t) =>
+				t.setValue(s.projectMemoryEnabled).onChange(async (v) => {
+					s.projectMemoryEnabled = v;
 					await save();
 				}),
+			);
+
+		new Setting(containerEl)
+			.setName("Idle delay before background sync (minutes)")
+			.setDesc("Minutes of inactivity after a turn ends before running the incremental project memory & title update (tab close also triggers sync).")
+			.addText((t) =>
+				t
+					.setPlaceholder("2")
+					.setValue(String(s.projectMemoryIdleMinutes ?? 2))
+					.onChange(async (v) => {
+						const parsed = Number(v.trim());
+						if (!Number.isFinite(parsed) || parsed < 0) return;
+						s.projectMemoryIdleMinutes = Math.round(parsed);
+						await save();
+					}),
+			);
+
+		new Setting(containerEl)
+			.setName("Briefing model (Pi)")
+			.setDesc('Fast model used for background project memory & auto-titling on Pi conversations (e.g. "google/gemini-2.5-flash"). Leave empty for Pi\'s default.')
+			.addText((t) =>
+				t
+					.setPlaceholder("Pi default model")
+					.setValue(s.memoryBriefingModelPi)
+					.onChange(async (v) => {
+						s.memoryBriefingModelPi = v.trim();
+						await save();
+					}),
+			);
+
+		new Setting(containerEl)
+			.setName("Briefing model (Agy)")
+			.setDesc('Fast model used for background project memory & auto-titling on Agy ACP conversations (e.g. "flash"). Leave empty for Agy\'s default.')
+			.addText((t) =>
+				t
+					.setPlaceholder("Agy default model")
+					.setValue(s.memoryBriefingModelAgy)
+					.onChange(async (v) => {
+						s.memoryBriefingModelAgy = v.trim();
+						await save();
+					}),
 			);
 
 		if (hasLocal) {
