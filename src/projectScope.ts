@@ -176,7 +176,7 @@ function normalizeModePref(raw: unknown): ProjectModePreference | undefined {
 	if (typeof raw !== "string") return undefined;
 	const v = raw.trim().toLowerCase();
 	if (v === "opinionated" || v === "on") return "opinionated";
-	if (v === "functional" || v === "off" || v === "non-opinionated") return "functional";
+	if (v === "functional" || v === "agnostic" || v === "off" || v === "non-opinionated") return "functional";
 	return undefined;
 }
 
@@ -194,12 +194,25 @@ export function normalizeLabelList(raw: unknown): string[] {
 	return out.sort((a, b) => a.localeCompare(b));
 }
 
+/** Strip accidental outer straight quotes (e.g. from serialized MCP map keys like `"[[Projects/X]]"`). */
+function stripAccidentalQuotes(value: string): string {
+	let s = value.trim();
+	while ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+		s = s.slice(1, -1).trim();
+	}
+	return s;
+}
+
 /** Normalize a stored project string into a consistent canonical key (trimmed wikilink if note-like, or plain name). */
 export function normalizeProjectKey(raw: string | null | undefined): string | null {
-	const trimmed = (raw ?? "").trim();
+	const trimmed = stripAccidentalQuotes(raw ?? "");
 	if (!trimmed) return null;
 	if (/^\[\[.*\]\]$/.test(trimmed)) {
-		const inner = trimmed.slice(2, -2).split("|")[0]?.trim().replace(/\.md$/i, "") ?? "";
+		const unquotedInner = stripAccidentalQuotes(trimmed.slice(2, -2));
+		if (/^\[\[.*\]\]$/.test(unquotedInner)) {
+			return normalizeProjectKey(unquotedInner);
+		}
+		const inner = unquotedInner.split("|")[0]?.trim().replace(/\.md$/i, "") ?? "";
 		return inner ? `[[${inner}]]` : null;
 	}
 	if (trimmed.includes("/") || trimmed.endsWith(".md")) {

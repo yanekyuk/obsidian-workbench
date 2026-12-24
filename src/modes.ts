@@ -139,7 +139,7 @@ function normalizeModeKind(raw: unknown): AgentModeKind | undefined {
 	if (typeof raw !== "string") return undefined;
 	const v = raw.trim().toLowerCase();
 	if (v === "opinionated" || v === "on") return "opinionated";
-	if (v === "functional" || v === "non-opinionated" || v === "non_opinionated" || v === "off" || v === "base") {
+	if (v === "functional" || v === "agnostic" || v === "non-opinionated" || v === "non_opinionated" || v === "off" || v === "base") {
 		return "functional";
 	}
 	return undefined;
@@ -149,7 +149,7 @@ function normalizeSkillLayer(raw: unknown): SkillLayer | undefined {
 	if (typeof raw !== "string") return undefined;
 	const v = raw.trim().toLowerCase();
 	if (v === "opinionated") return "opinionated";
-	if (v === "functional") return "functional";
+	if (v === "functional" || v === "agnostic") return "functional";
 	return undefined;
 }
 
@@ -235,7 +235,7 @@ export function parseProjectModeFrontmatter(frontmatter: Record<string, unknown>
 	const packs = rawPacks !== undefined ? normalizeStringArray(rawPacks) : undefined;
 	const rawLabels = frontmatter["agent-labels"] ?? frontmatter["agentLabels"];
 	const labels = rawLabels !== undefined ? normalizeLabelList(rawLabels) : undefined;
-	const addFunctional = normalizeStringArray(frontmatter["agent-skills-functional"] ?? frontmatter["agent-skills-add"]);
+	const addFunctional = normalizeStringArray(frontmatter["agent-skills-agnostic"] ?? frontmatter["agent-skills-functional"] ?? frontmatter["agent-skills-add"]);
 	const removeFunctional = normalizeStringArray(frontmatter["agent-skills-remove"]);
 	const addOpinionated = normalizeStringArray(frontmatter["agent-skills-opinionated"]);
 	const removeOpinionated = normalizeStringArray(frontmatter["agent-opinionated-remove"]);
@@ -1312,11 +1312,11 @@ export function resolveModeRuntime(
  */
 export function formatModeDeltaBlock(resolved: ResolvedModeRuntime): string {
 	const lines: string[] = [
-		`Mode is now: ${resolved.mode === "opinionated" ? "Opinionated" : "Functional (non-opinionated)"}`,
+		`Mode is now: ${resolved.mode === "opinionated" ? "Opinionated (contentful ideas, taste & choices)" : "Agnostic (purely functional)"}`,
 		"This update replaces any earlier <opinionated-mode> and <active-pack-skills> blocks for this tab. Only the packs and skills listed below are currently active; treat any previously listed pack rules or skills omitted here as OFF and do not use them.",
 	];
 	if (resolved.mode === "functional") {
-		lines.push("All opinionated pack rules, stances, and opinionated skills are now OFF. Follow strictly functional vault rules.");
+		lines.push("All opinionated pack rules, stances, and opinionated skills are now OFF. Follow strictly agnostic functional vault rules.");
 	}
 	if (resolved.activeOpinionatedPacks.length) {
 		lines.push(`Active opinionated packs: ${resolved.activeOpinionatedPacks.map((p) => p.label).join(", ")}`);
@@ -1393,12 +1393,12 @@ export function parseModeCommand(rawArgs: string, catalog: PackCatalog): ModeCom
 	return {
 		kind: "error",
 		message: available.length
-			? `Unknown mode, pack, or skill "${arg}". Try functional, opinionated, or: ${available.join(", ")}.`
-			: `Unknown mode "${arg}". Try functional or opinionated.`,
+			? `Unknown mode, pack, or skill "${arg}". Try agnostic (functional), opinionated, or: ${available.join(", ")}.`
+			: `Unknown mode "${arg}". Try agnostic (functional) or opinionated.`,
 	};
 }
 
-/** Compact pill state for the composer footer (calm: icon alone when baseline Functional, icon + active skill count when active). */
+/** Compact pill state for the composer footer (calm: icon alone when baseline Agnostic, icon + active skill count when active). */
 export function describeModePill(resolved: ResolvedModeRuntime, pending: boolean): {
 	opinionated: boolean;
 	count: number;
@@ -1409,7 +1409,7 @@ export function describeModePill(resolved: ResolvedModeRuntime, pending: boolean
 	const count = nonBaseline.length;
 	const opinionated = resolved.mode === "opinionated";
 	const packNames = nonBaseline.map((p) => p.label).join(", ");
-	const modeLabel = opinionated ? "Opinionated" : "Functional";
+	const modeLabel = opinionated ? "Opinionated" : "Agnostic";
 	const detail = packNames
 		? `${packNames} (${resolved.activeSkills.length} ${resolved.activeSkills.length === 1 ? "skill" : "skills"})`
 		: "Baseline only";

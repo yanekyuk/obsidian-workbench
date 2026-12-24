@@ -3714,6 +3714,89 @@ textarea.pi-input:active {
 .pi-mode-default-btn.is-primary {
 	font-weight: var(--font-semibold);
 }
+.pi-mode-proposals {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	margin-bottom: 6px;
+}
+.pi-mode-proposal-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	padding: 5px 8px;
+	border-radius: var(--radius-s);
+	background: var(--background-secondary);
+}
+.pi-mode-proposal-info {
+	min-width: 0;
+	flex: 1;
+}
+.pi-mode-proposal-title {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	font-size: var(--font-ui-small);
+	font-weight: var(--font-medium);
+}
+.pi-mode-proposal-meta {
+	font-size: var(--font-ui-smaller);
+	color: var(--text-muted);
+}
+.pi-mode-proposal-actions {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+}
+.pi-skill-studio-tabs {
+	margin-bottom: 12px;
+}
+.pi-skill-studio-searchbar {
+	display: flex;
+	gap: 8px;
+	margin-bottom: 8px;
+}
+.pi-skill-studio-searchbar input {
+	flex: 1;
+}
+.pi-skill-studio-opts {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+	margin-bottom: 10px;
+}
+.pi-skill-studio-opts input,
+.pi-skill-studio-opts select {
+	flex: 1 1 110px;
+	min-width: 0;
+}
+.pi-skill-studio-results {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	max-height: 280px;
+	overflow-y: auto;
+}
+.pi-skill-studio-hit {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 10px;
+	padding: 8px;
+	border-radius: var(--radius-s);
+	border: 1px solid var(--background-modifier-border);
+}
+.pi-skill-studio-hit-meta {
+	min-width: 0;
+	flex: 1;
+}
+.pi-skill-studio-hit-name {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	font-weight: var(--font-medium);
+}
 
 
 /* On touch devices there is no hover, so keep action buttons visible. */

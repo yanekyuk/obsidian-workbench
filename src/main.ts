@@ -16,7 +16,7 @@ import { loadsAllSkills, readPackageEntries, sourceOf } from "./packages";
 import { MCP_ADAPTER, Requirements, type InstalledPackage } from "./requirements";
 import { BrowserControl } from "./browser";
 import { ObsidianMcpBridge } from "./mcpBridge";
-import { ObsidianControl, type ConversationsRequest, type ObsidianCallerContext } from "./obsidianControl";
+import { ObsidianControl, type ConversationsRequest, type ObsidianCallerContext, type SkillsRequest } from "./obsidianControl";
 import {
 	buildFallbackDigest,
 	listAllConversationIndexes,
@@ -61,6 +61,7 @@ import {
 	isNoProjectScope,
 	listProjectOptions,
 	normalizeLabelList,
+	normalizeLabelSlug,
 	normalizeProjectCatalog,
 	normalizeProjectKey,
 	normalizeProjectScope,
@@ -90,6 +91,7 @@ import {
 } from "./projectMemory";
 import { pickOne, pickProject } from "./view/modals";
 import {
+	openSkillStudioModal,
 	promptCreateProject,
 	promptEditProjectLabels,
 	promptManageLabelSkills,
@@ -100,6 +102,7 @@ import { unusableMcpServers } from "./mcp";
 import { modelsFlagPatterns, readEnabledModels } from "./models";
 import {
 	computeProjectSkillOverride,
+	effectiveLabelSkillMap,
 	emptyPackCatalog,
 	loadPackCatalog,
 	normalizeModeDefaults,
@@ -110,8 +113,21 @@ import {
 	type PackCatalog,
 	type ProjectModeFrontmatter,
 	type ResolvedModeRuntime,
+	type SkillLayer,
 	type TabModeState,
 } from "./modes";
+import {
+	buildSkillEvolutionPromptContext,
+	createOrUpdatePackSkill,
+	installInternetSkill,
+	normalizeEvolutionLayer,
+	readSkillEvolutionStore,
+	searchInternetSkills,
+	upsertSkillProposals,
+	writeSkillEvolutionStore,
+	type SkillProposal,
+	type SkillSuggestion,
+} from "./skillEvolution";
 import type { ModePopoverProjectContext } from "./view/ModePopover";
 import { sharedPiEnvironment } from "./piEnvironment";
 import { buildSystemPrompt } from "./prompt";
@@ -179,6 +195,9 @@ export default class PiAgentPlugin extends Plugin {
 		},
 		{
 			query: (request, caller) => this.queryConversations(request, caller),
+		},
+		{
+			handle: (request, caller) => this.handleSkillsRequest(request, caller),
 		},
 	);
 	mcpBridge = new ObsidianMcpBridge(
@@ -372,6 +391,349 @@ export default class PiAgentPlugin extends Plugin {
 		new Notice("Updated label → skill mappings.");
 	}
 
+	// ---------------------------------------------------------------- Skill Evolution (Auto-Create, Web Search & Assign)
+
+	async assignSkillOrPack(opts: {
+		ref: string;
+		layer: SkillLayer;
+		projectKey?: string | null;
+		label?: string | null;
+	}): Promise<{ assignedTo: string }> {
+		const ref = opts.ref.trim();
+		if (!ref) throw new Error("Provide a pack id or packId/skillName reference to assign.");
+		const catalog = this.projectCatalog;
+		const labelSlug = opts.label ? normalizeLabelSlug(opts.label) : "";
+		if (labelSlug) {
+			const effective = effectiveLabelSkillMap(this.packCatalogCache, catalog);
+			const existing = effective[labelSlug] ?? { functional: [], opinionated: [] };
+			const key = opts.layer === "opinionated" ? "opinionated" : "functional";
+			const nextArr = [...new Set([...existing[key], ref])];
+			const nextLabelSkills = {
+				...catalog.labelSkills,
+				[labelSlug]: {
+					functional: existing.functional,
+					opinionated: existing.opinionated,
+					...(existing.defaultMode ? { defaultMode: existing.defaultMode } : {}),
+					[key]: nextArr,
+				},
+			};
+			const nextCatalog = normalizeProjectCatalog({ ...catalog, labelSkills: nextLabelSkills });
+			await this.updateSyncedState((cur) => setSyncedProjectCatalog(cur, nextCatalog, Date.now()));
+			this.refreshProjectSkillsAcrossTabs();
+			return { assignedTo: `label:#${labelSlug}` };
+		}
+
+		const canonical = opts.projectKey ? canonicalProjectKey(opts.projectKey, catalog) : null;
+		if (!canonical) return { assignedTo: "pack-only" };
+		const prev = catalog.projectSkills[canonical] ?? {};
+		const field = opts.layer === "opinionated" ? "addOpinionated" : "addFunctional";
+		const nextOverride = {
+			...prev,
+			[field]: [...new Set([...(prev[field] ?? []), ref])],
+		};
+		const nextCatalog = normalizeProjectCatalog({
+			...catalog,
+			projectSkills: { ...catalog.projectSkills, [canonical]: nextOverride },
+		});
+		await this.updateSyncedState((cur) => setSyncedProjectCatalog(cur, nextCatalog, Date.now()));
+		this.refreshProjectSkillsAcrossTabs(canonical);
+		return { assignedTo: canonical };
+	}
+
+	async createSkillAndAssign(opts: {
+		packId: string;
+		packLabel?: string;
+		skillName: string;
+		description?: string;
+		layer: SkillLayer;
+		content: string;
+		assignToProject?: string | null;
+		assignToLabel?: string | null;
+	}): Promise<{ packId: string; skillName: string; layer: SkillLayer; relSkillPath: string; assignedTo: string }> {
+		if (!this.hasLocalFs) throw new Error("Creating skills on disk requires the desktop host.");
+		const created = await createOrUpdatePackSkill(this.vaultPath, {
+			packId: opts.packId,
+			packLabel: opts.packLabel,
+			skillName: opts.skillName,
+			description: opts.description,
+			layer: opts.layer,
+			content: opts.content,
+			assignToLabel: opts.assignToLabel ?? undefined,
+		});
+		await this.loadPackCatalogFresh("local");
+		const assigned = await this.assignSkillOrPack({
+			ref: `${created.packId}/${created.skillName}`,
+			layer: created.layer,
+			projectKey: opts.assignToProject,
+			label: opts.assignToLabel,
+		});
+		return { ...created, assignedTo: assigned.assignedTo };
+	}
+
+	async installWebSkillAndAssign(opts: {
+		url?: string;
+		source?: string;
+		skillId?: string;
+		packId: string;
+		skillName?: string;
+		layer?: SkillLayer;
+		assignToProject?: string | null;
+		assignToLabel?: string | null;
+	}): Promise<{ packId: string; skillName: string; layer: SkillLayer; relSkillPath: string; sourceUrl: string; assignedTo: string }> {
+		if (!this.hasLocalFs) throw new Error("Installing web skills requires the desktop host.");
+		if (!this.settings.skillEvolutionWebSearch) throw new Error("Internet skill search is disabled in Agent Workbench settings.");
+		const installed = await installInternetSkill(this.vaultPath, {
+			url: opts.url,
+			source: opts.source,
+			skillId: opts.skillId,
+			packId: opts.packId,
+			skillName: opts.skillName,
+			layer: opts.layer,
+			assignToLabel: opts.assignToLabel ?? undefined,
+		});
+		await this.loadPackCatalogFresh("local");
+		const assigned = await this.assignSkillOrPack({
+			ref: `${installed.packId}/${installed.skillName}`,
+			layer: installed.layer,
+			projectKey: opts.assignToProject,
+			label: opts.assignToLabel,
+		});
+		return { ...installed, assignedTo: assigned.assignedTo };
+	}
+
+	async getPendingSkillProposals(projectKey?: string | null): Promise<SkillProposal[]> {
+		if (!this.hasLocalFs) return [];
+		const store = await readSkillEvolutionStore(this.vaultPath);
+		const canonical = projectKey ? canonicalProjectKey(projectKey, this.projectCatalog) : null;
+		return store.proposals.filter((p) => {
+			if (p.status !== "pending") return false;
+			if (!canonical) return true;
+			return sameProject(p.project, canonical, this.projectCatalog);
+		});
+	}
+
+	async applySkillProposal(proposalId: string): Promise<SkillProposal | null> {
+		if (!this.hasLocalFs) return null;
+		const store = await readSkillEvolutionStore(this.vaultPath);
+		const prop = store.proposals.find((p) => p.id === proposalId);
+		if (!prop) return null;
+
+		const assignLabel = prop.targetScope === "label" ? (prop.targetLabel || prop.labels[0] || null) : null;
+		const assignProject = assignLabel ? null : prop.project;
+
+		if (prop.action === "assign-existing") {
+			await this.assignSkillOrPack({
+				ref: `${prop.packId}/${prop.skillName}`,
+				layer: prop.layer,
+				projectKey: assignProject,
+				label: assignLabel,
+			});
+			prop.status = "applied";
+			prop.updatedAt = Date.now();
+		} else if (prop.action === "create") {
+			const res = await this.createSkillAndAssign({
+				packId: prop.packId,
+				skillName: prop.skillName,
+				description: prop.description || prop.rationale,
+				layer: prop.layer,
+				content: prop.draftContent || `# ${prop.skillName}\n\n${prop.rationale}\n`,
+				assignToProject: assignProject,
+				assignToLabel: assignLabel,
+			});
+			prop.status = "applied";
+			prop.appliedPath = res.relSkillPath;
+			prop.updatedAt = Date.now();
+		} else if (prop.action === "search-web") {
+			if (!this.settings.skillEvolutionWebSearch) return null;
+			const hits = await searchInternetSkills(prop.searchQuery || prop.skillName, { limit: 5 });
+			const top = hits[0];
+			if (!top) return null;
+			const res = await this.installWebSkillAndAssign({
+				source: top.source,
+				skillId: top.skillId,
+				url: top.url,
+				packId: prop.packId,
+				skillName: top.name,
+				layer: prop.layer,
+				assignToProject: assignProject,
+				assignToLabel: assignLabel,
+			});
+			prop.status = "applied";
+			prop.appliedPath = res.relSkillPath;
+			prop.sourceUrl = res.sourceUrl;
+			prop.updatedAt = Date.now();
+		}
+
+		store.updatedAt = Date.now();
+		await writeSkillEvolutionStore(this.vaultPath, store);
+		return prop;
+	}
+
+	async dismissSkillProposal(proposalId: string): Promise<boolean> {
+		if (!this.hasLocalFs) return false;
+		const store = await readSkillEvolutionStore(this.vaultPath);
+		const prop = store.proposals.find((p) => p.id === proposalId);
+		if (!prop) return false;
+		prop.status = "dismissed";
+		prop.updatedAt = Date.now();
+		store.updatedAt = Date.now();
+		await writeSkillEvolutionStore(this.vaultPath, store);
+		return true;
+	}
+
+	private async processSkillSuggestions(projectKey: string, suggestions: SkillSuggestion[]): Promise<void> {
+		if (!this.hasLocalFs || !suggestions.length || this.settings.skillEvolutionMode === "off") return;
+		const labels = projectLabelsOf(projectKey, this.projectCatalog);
+		const store = await readSkillEvolutionStore(this.vaultPath);
+		const { store: nextStore, added } = upsertSkillProposals(store, {
+			project: projectKey,
+			labels,
+			suggestions,
+		});
+		await writeSkillEvolutionStore(this.vaultPath, nextStore);
+		if (!added.length || this.settings.skillEvolutionMode !== "auto") return;
+
+		for (const prop of added) {
+			if (prop.action === "search-web" && !this.settings.skillEvolutionWebSearch) continue;
+			try {
+				await this.applySkillProposal(prop.id);
+			} catch (err) {
+				console.warn("[agent-workbench] auto skill evolution skipped proposal", prop.skillName, err);
+			}
+		}
+	}
+
+	async handleSkillsRequest(request: SkillsRequest, caller?: ObsidianCallerContext): Promise<Record<string, unknown>> {
+		await this.ensurePackCatalog();
+		const callerProject = caller?.project ?? this.activeProject;
+
+		switch (request.mode) {
+			case "list": {
+				const proposals = await this.getPendingSkillProposals(callerProject);
+				return {
+					evolutionMode: this.settings.skillEvolutionMode,
+					webSearchEnabled: this.settings.skillEvolutionWebSearch,
+					baselineSkills: this.packCatalogCache.baselineSkills.map((s) => ({
+						name: s.name,
+						layer: "agnostic",
+						description: s.description,
+					})),
+					packs: this.packCatalogCache.packs
+						.filter((p) => !p.archived)
+						.map((p) => ({
+							id: p.id,
+							label: p.label,
+							kind: p.kind,
+							hasRules: Boolean(p.rulesContent || p.stance),
+							agnosticSkills: p.skills.filter((s) => s.layer === "functional").map((s) => ({ name: s.name, description: s.description })),
+							opinionatedSkills: p.skills.filter((s) => s.layer === "opinionated").map((s) => ({ name: s.name, description: s.description })),
+						})),
+					labelSkills: effectiveLabelSkillMap(this.packCatalogCache, this.projectCatalog),
+					pendingProposals: proposals,
+				};
+			}
+			case "create": {
+				const layer = normalizeEvolutionLayer(request.layer);
+				if (!layer) throw new Error('Specify layer: "agnostic" (purely functional) or "opinionated" (ideas, taste, choices).');
+				if (!request.skillName?.trim()) throw new Error("Provide skillName.");
+				if (!request.packId?.trim()) throw new Error("Provide packId (existing or new domain pack id).");
+				const res = await this.createSkillAndAssign({
+					packId: request.packId,
+					packLabel: request.packLabel,
+					skillName: request.skillName,
+					description: request.description,
+					layer,
+					content: request.content ?? "",
+					assignToProject: request.assignToLabel ? null : (request.assignToProject ?? callerProject),
+					assignToLabel: request.assignToLabel ?? null,
+				});
+				return { ok: true, ...res, modeLabel: res.layer === "opinionated" ? "opinionated" : "agnostic" };
+			}
+			case "search_web": {
+				if (!this.settings.skillEvolutionWebSearch) throw new Error("Internet skill search is disabled in settings.");
+				const q = request.query?.trim() ?? "";
+				if (!q) throw new Error("Provide a search query.");
+				const candidates = await searchInternetSkills(q, { limit: request.limit ?? 8 });
+				return { query: q, count: candidates.length, candidates };
+			}
+			case "install_web": {
+				if (!request.packId?.trim()) throw new Error("Provide target packId.");
+				const explicitLayer = request.layer ? normalizeEvolutionLayer(request.layer) : undefined;
+				const res = await this.installWebSkillAndAssign({
+					url: request.url,
+					source: request.source,
+					skillId: request.skillId,
+					packId: request.packId,
+					skillName: request.skillName,
+					layer: explicitLayer,
+					assignToProject: request.assignToLabel ? null : (request.assignToProject ?? callerProject),
+					assignToLabel: request.assignToLabel ?? null,
+				});
+				return { ok: true, ...res, modeLabel: res.layer === "opinionated" ? "opinionated" : "agnostic" };
+			}
+			case "assign": {
+				const layer = normalizeEvolutionLayer(request.layer);
+				if (!layer) throw new Error('Specify layer: "agnostic" (functional) or "opinionated".');
+				const ref = request.ref?.trim() || (request.packId && request.skillName ? `${request.packId}/${request.skillName}` : request.packId?.trim() || "");
+				if (!ref) throw new Error('Provide ref (e.g. "software" or "software/project-harness").');
+				const res = await this.assignSkillOrPack({
+					ref,
+					layer,
+					projectKey: request.assignToLabel ? null : (request.assignToProject ?? callerProject),
+					label: request.assignToLabel ?? null,
+				});
+				return { ok: true, ref, layer: layer === "opinionated" ? "opinionated" : "agnostic", ...res };
+			}
+			case "proposals": {
+				const store = await readSkillEvolutionStore(this.vaultPath);
+				return { proposals: store.proposals };
+			}
+			case "apply_proposal": {
+				if (!request.proposalId) throw new Error("Provide proposalId.");
+				const applied = await this.applySkillProposal(request.proposalId);
+				if (!applied) throw new Error(`Proposal "${request.proposalId}" could not be applied.`);
+				return { ok: true, proposal: applied };
+			}
+			case "dismiss_proposal": {
+				if (!request.proposalId) throw new Error("Provide proposalId.");
+				const ok = await this.dismissSkillProposal(request.proposalId);
+				return { ok };
+			}
+		}
+	}
+
+	async openSkillStudioInteractive(projectKey?: string | null): Promise<void> {
+		await this.ensurePackCatalog();
+		const targetProject = projectKey !== undefined ? projectKey : this.activeProject;
+		const canonical = targetProject ? canonicalProjectKey(targetProject, this.projectCatalog) : null;
+		const labels = canonical ? projectLabelsOf(canonical, this.projectCatalog) : [];
+		openSkillStudioModal(this.app, {
+			packCatalog: this.packCatalogCache,
+			projectKey: canonical,
+			projectLabel: canonical ? projectDisplayName(canonical, this.projectCatalog) : null,
+			projectLabels: labels,
+			allowWebSearch: this.settings.skillEvolutionWebSearch,
+			onCreate: async (input) => {
+				const created = await this.createSkillAndAssign(input);
+				new Notice(`Created ${created.layer === "opinionated" ? "opinionated" : "agnostic"} skill "${created.skillName}" in ${created.packId}.`);
+			},
+			onSearchWeb: (q) => searchInternetSkills(q, { limit: 10 }),
+			onInstallWeb: async (input) => {
+				const installed = await this.installWebSkillAndAssign({
+					source: input.candidate.source,
+					skillId: input.candidate.skillId,
+					url: input.candidate.url,
+					packId: input.packId,
+					skillName: input.candidate.name,
+					layer: input.layer,
+					assignToProject: input.assignToProject,
+					assignToLabel: input.assignToLabel,
+				});
+				new Notice(`Installed "${installed.skillName}" (${installed.layer === "opinionated" ? "opinionated" : "agnostic"}) into ${installed.packId}.`);
+			},
+		});
+	}
+
 	// ---------------------------------------------------------------- Background Project Memory & Auto-Titling
 
 	async getProjectMemory(projectKey: string, target?: ExecutionTarget): Promise<ProjectMemory> {
@@ -503,6 +865,34 @@ export default class PiAgentPlugin extends Plugin {
 					}
 				: null;
 
+			let skillContext: string | null = null;
+			if (canonical && this.settings.skillEvolutionMode !== "off") {
+				await this.ensurePackCatalog();
+				const projResolved = resolveProjectTabModeState({
+					catalog: this.packCatalogCache,
+					projectKey: canonical,
+					projectCatalog: this.projectCatalog,
+					projectFrontmatter: this.readProjectModeFrontmatter(canonical),
+					savedDefaults: this.settings.modeDefaults,
+					backend: opts.backend,
+				});
+				const activeFunc: string[] = [];
+				const activeOpin: string[] = [];
+				for (const [name, prov] of projResolved.provenance.entries()) {
+					if (!prov.selected || prov.source === "baseline") continue;
+					const meta = this.packCatalogCache.packs.flatMap((p) => p.skills).find((s) => s.name === name);
+					if (meta?.layer === "opinionated") activeOpin.push(name);
+					else activeFunc.push(name);
+				}
+				skillContext = buildSkillEvolutionPromptContext({
+					catalog: this.packCatalogCache,
+					projectLabels: projResolved.labels,
+					activeFunctionalSkills: activeFunc,
+					activeOpinionatedSkills: activeOpin,
+					allowWebSearch: this.settings.skillEvolutionWebSearch,
+				});
+			}
+
 			const input = buildProjectMemoryPromptInput({
 				project: canonical,
 				currentMemory: currentMem,
@@ -511,6 +901,7 @@ export default class PiAgentPlugin extends Plugin {
 				newTurns,
 				archiving: opts.archiving,
 				existingDigest,
+				skillContext,
 			});
 
 			const [piEnv, agyEnv] = await Promise.all([this.piEnv(), resolveEnv()]);
@@ -567,6 +958,12 @@ export default class PiAgentPlugin extends Plugin {
 				digest: mergedDigest,
 				preserveArchived: !opts.archiving,
 			}).catch((err) => console.warn("[agent-workbench] couldn't update conversation index", err));
+
+			if (canonical && update.skillSuggestions?.length && this.settings.skillEvolutionMode !== "off") {
+				void this.processSkillSuggestions(canonical, update.skillSuggestions).catch((err) =>
+					console.warn("[agent-workbench] skill evolution error", err),
+				);
+			}
 
 			return { title: nextTitle, memory: nextMem };
 		} finally {
@@ -1884,6 +2281,13 @@ export default class PiAgentPlugin extends Plugin {
 			name: "Configure label → skill mappings",
 			callback: async () => {
 				await this.manageLabelSkillsInteractive();
+			},
+		});
+		this.addCommand({
+			id: "manage-skills-studio",
+			name: "Create or search internet for skills",
+			callback: async () => {
+				await this.openSkillStudioInteractive();
 			},
 		});
 		this.addCommand({

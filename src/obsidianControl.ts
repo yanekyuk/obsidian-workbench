@@ -33,6 +33,29 @@ export interface ProjectsBridge {
 	): Promise<{ activeProject: string | null; catalog: ProjectCatalogConfig; projects: ProjectOption[] }>;
 }
 
+export interface SkillsRequest {
+	mode: "list" | "create" | "search_web" | "install_web" | "assign" | "proposals" | "apply_proposal" | "dismiss_proposal";
+	packId?: string;
+	packLabel?: string;
+	skillName?: string;
+	description?: string;
+	layer?: "agnostic" | "functional" | "opinionated";
+	content?: string;
+	query?: string;
+	url?: string;
+	source?: string;
+	skillId?: string;
+	assignToProject?: string;
+	assignToLabel?: string;
+	ref?: string;
+	proposalId?: string;
+	limit?: number;
+}
+
+export interface SkillsBridge {
+	handle(request: SkillsRequest, caller?: ObsidianCallerContext): Promise<Record<string, unknown>>;
+}
+
 // The Obsidian end of pi's obsidian_* tools (pi-extension/obsidian.ts): search, the metadata
 // cache, property edits, the command palette. Requests arrive as a dialog request with this title
 // and leave as its answer, so they never touch the network.
@@ -71,6 +94,19 @@ interface ObsidianRequest {
 	project?: string;
 	includeTranscripts?: boolean;
 	offset?: number;
+	packId?: string;
+	packLabel?: string;
+	skillName?: string;
+	description?: string;
+	layer?: "agnostic" | "functional" | "opinionated";
+	content?: string;
+	url?: string;
+	source?: string;
+	skillId?: string;
+	assignToProject?: string;
+	assignToLabel?: string;
+	ref?: string;
+	proposalId?: string;
 }
 
 interface Command {
@@ -97,6 +133,7 @@ export class ObsidianControl {
 		private vaultSearch: VaultSearch,
 		private projectsBridge?: ProjectsBridge,
 		private conversationsBridge?: ConversationsBridge,
+		private skillsBridge?: SkillsBridge,
 	) {}
 
 	// Always answers, with `{ error }` when something went wrong: pi is blocked on the reply.
@@ -129,6 +166,8 @@ export class ObsidianControl {
 				return this.projects(request);
 			case "conversations":
 				return this.conversations(request, caller);
+			case "skills":
+				return this.skills(request, caller);
 			default:
 				throw new Error(`Unknown Obsidian action: ${String(request.action)}`);
 		}
@@ -307,6 +346,45 @@ export class ObsidianControl {
 				includeTranscripts: request.includeTranscripts,
 				id: typeof request.id === "string" ? request.id : undefined,
 				offset: typeof request.offset === "number" ? request.offset : undefined,
+				limit: typeof request.limit === "number" ? request.limit : undefined,
+			},
+			caller,
+		);
+	}
+
+	private async skills(request: ObsidianRequest, caller?: ObsidianCallerContext): Promise<Record<string, unknown>> {
+		if (!this.skillsBridge) throw new Error("Skill management is not available in this context.");
+		const rawMode = (request.mode ?? "list") as SkillsRequest["mode"];
+		const allowed = new Set<SkillsRequest["mode"]>([
+			"list",
+			"create",
+			"search_web",
+			"install_web",
+			"assign",
+			"proposals",
+			"apply_proposal",
+			"dismiss_proposal",
+		]);
+		if (!allowed.has(rawMode)) {
+			throw new Error(`Unknown skills mode: ${String(rawMode)}. Use list, create, search_web, install_web, assign, proposals, apply_proposal, or dismiss_proposal.`);
+		}
+		return await this.skillsBridge.handle(
+			{
+				mode: rawMode,
+				packId: typeof request.packId === "string" ? request.packId : undefined,
+				packLabel: typeof request.packLabel === "string" ? request.packLabel : undefined,
+				skillName: typeof request.skillName === "string" ? request.skillName : undefined,
+				description: typeof request.description === "string" ? request.description : undefined,
+				layer: request.layer,
+				content: typeof request.content === "string" ? request.content : undefined,
+				query: typeof request.query === "string" ? request.query : undefined,
+				url: typeof request.url === "string" ? request.url : undefined,
+				source: typeof request.source === "string" ? request.source : undefined,
+				skillId: typeof request.skillId === "string" ? request.skillId : undefined,
+				assignToProject: typeof request.assignToProject === "string" ? request.assignToProject : undefined,
+				assignToLabel: typeof request.assignToLabel === "string" ? request.assignToLabel : undefined,
+				ref: typeof request.ref === "string" ? request.ref : undefined,
+				proposalId: typeof request.proposalId === "string" ? request.proposalId : undefined,
 				limit: typeof request.limit === "number" ? request.limit : undefined,
 			},
 			caller,

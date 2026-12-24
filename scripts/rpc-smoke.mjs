@@ -61,8 +61,9 @@ export { commandItemsOf, filterCommandItems } from ${JSON.stringify(join(root, "
 export { PiRemoteServer } from ${JSON.stringify(join(root, "src/remote/server.ts"))};
 export { PiRemoteClient } from ${JSON.stringify(join(root, "src/remote/client.ts"))};
 export { DEFAULT_SERVER_PORT, generateServerToken, tokensMatch, normalizeHttpUrl, normalizeWsUrl } from ${JSON.stringify(join(root, "src/remote/ws.ts"))};
-export { DEFAULT_PROJECT_CATALOG, NO_PROJECT_SCOPE, isNoProjectScope, normalizeProjectScope, activeRealProjectOfScope, matchesProjectScope, normalizeProjectCatalog, applyProjectCatalogPatch, canonicalProjectKey, sameProject, projectDisplayName, isProjectLoaded, isProjectHidden, projectGroupOf, projectLabelsOf, allKnownProjectLabels, normalizeLabelSlug, splitLegacyGroupToLabels, resolveSessionProject, inheritSessionProjectEntry, renameProjectKeyInSettings, buildOrganizeProjectsPrompt, extractProjectBrief, listProjectOptions } from ${JSON.stringify(join(root, "src/projectScope.ts"))};
+export { DEFAULT_PROJECT_CATALOG, NO_PROJECT_SCOPE, isNoProjectScope, normalizeProjectScope, activeRealProjectOfScope, matchesProjectScope, normalizeProjectKey, normalizeProjectCatalog, applyProjectCatalogPatch, canonicalProjectKey, sameProject, projectDisplayName, isProjectLoaded, isProjectHidden, projectGroupOf, projectLabelsOf, allKnownProjectLabels, normalizeLabelSlug, splitLegacyGroupToLabels, resolveSessionProject, inheritSessionProjectEntry, renameProjectKeyInSettings, buildOrganizeProjectsPrompt, extractProjectBrief, listProjectOptions } from ${JSON.stringify(join(root, "src/projectScope.ts"))};
 export { createEmptyProjectMemory, projectMemorySlug, serializeProjectMemory, parseProjectMemory, summarizeProjectMemory, formatProjectMemoryContext, buildProjectMemoryPromptInput, parseProjectMemoryUpdateResponse, applyProjectMemoryUpdate, buildPiMemoryArgs, buildAgyMemoryArgs } from ${JSON.stringify(join(root, "src/projectMemory.ts"))};
+export { normalizeSkillSlug, normalizeEvolutionLayer, classifySkillLayerHeuristic, ensureSkillFrontmatter, createOrUpdatePackSkill, searchInternetSkills, resolveGithubSkillRawUrl, installInternetSkill, buildSkillEvolutionPromptContext, createEmptySkillEvolutionStore, readSkillEvolutionStore, writeSkillEvolutionStore, upsertSkillProposals } from ${JSON.stringify(join(root, "src/skillEvolution.ts"))};
 export { conversationIndexSlug, conversationIndexPath, readConversationIndex, writeConversationIndex, listAllConversationIndexes, upsertConversationIndexEntry, moveConversationIndexEntry, buildFallbackDigest, extractAgyUserRequestText, readPiTranscriptTurns, readAgyTranscriptTurns, readSessionTranscriptTurns, normalizeSearchText, searchConversationEntries, paginateTranscriptTurns } from ${JSON.stringify(join(root, "src/conversationIndex.ts"))};
 export { extractIntentLine } from ${JSON.stringify(join(root, "src/view/blocks.ts"))};
 export { pickIdleTabsToUnload } from ${JSON.stringify(join(root, "src/view/idleReaper.ts"))};
@@ -84,7 +85,7 @@ const obsidianStub = {
 };
 const outfile = join(work, "bundle.mjs");
 await esbuild.build({ entryPoints: [entry], bundle: true, platform: "node", format: "esm", outfile, logLevel: "error", plugins: [obsidianStub, bundledFiles] });
-const { PiRpcClient, Requirements, resolveEnv, sharedPiEnvironment, environmentForShell, DEFAULT_SETTINGS, listSessions, isInternalSessionTitle, splitHeader, splitPreviews, parseOptions, parseMultiSelect, parseElicitationFields, parsePiList, findRequired, manualInstallCommands, REQUIRED_PACKAGES, SKILLS_PACKAGE, OBSIDIAN_SKILLS, tasksFrom, TOOL_RENDERERS, vaultMcpServers, probeMcp, unusableMcpServers, hasLegacyMcpCommand, summarize, scopeModels, backendLabel, savedTabsFrom, panelsIn, extractBundledFiles, USER_AGENT_DIR, HARNESS_AGENT_DIR, prepareAgentDir, sessionDirFor, vaultSessionDirFor, migratePiSessionsToVault, disabled, enabled, isDisabled, loadsAllSkills, readPackageEntries, replacePackageEntry, splitTitle, markdownOf, commandAllowed, ObsidianControl, snapshotBefore, snapshotAfter, unchangedSince, transcriptMarkdown, resolveLinked, sessionDirs, activeBranchesOf, activePathOf, branchTurnsOf, cleanBranchSummary, entryIdOf, BRANCH_ANCHOR_TYPE, BRANCH_START_TYPE, buildSystemPrompt, extractProjectScope, lastInjectedProjectFromMessages, planProjectScopeInjection, DEFAULT_SHELL_TIMEOUT_SECONDS, TREE_COMMAND, rewordMessage, splitContext, withContext, SearchIndex, trimToolOutput, lineHash, formatHashlines, applyHashlineEdits, capMcpText, ObsidianMcpBridge, extractTouchedPath, runVerifyCommand, formatVerifyRetryPrompt, LoopGuard, appendFriction, buildRetroPrompt, buildHandoffPrompt, buildEvaluatorPrompt, parseTranscript, isTranscriptFinished, parentTranscriptReceivedFrom, findSubagentConversationIdInParent, resolveSubagentTranscriptPath, checkSubagentFinished, AcpClient, classifyAcpCommands, loadPackCatalog, parseProjectModeFrontmatter, seedTabModeState, resolveProjectTabModeState, computeProjectSkillOverride, setTabMode, togglePackInState, toggleSkillInState, resolveModeRuntime, formatModeDeltaBlock, packSkillsAsSlashCommands, parseModeCommand, describeModePill, commandItemsOf, filterCommandItems, formatUnifiedDiff, buildPriorConversationContext, PiRemoteServer, PiRemoteClient, DEFAULT_SERVER_PORT, generateServerToken, tokensMatch, normalizeHttpUrl, normalizeWsUrl, DEFAULT_PROJECT_CATALOG, NO_PROJECT_SCOPE, isNoProjectScope, normalizeProjectScope, activeRealProjectOfScope, matchesProjectScope, normalizeProjectCatalog, applyProjectCatalogPatch, canonicalProjectKey, sameProject, projectDisplayName, isProjectLoaded, isProjectHidden, projectGroupOf, projectLabelsOf, allKnownProjectLabels, normalizeLabelSlug, splitLegacyGroupToLabels, resolveSessionProject, inheritSessionProjectEntry, renameProjectKeyInSettings, buildOrganizeProjectsPrompt, extractProjectBrief, listProjectOptions, createEmptyProjectMemory, projectMemorySlug, serializeProjectMemory, parseProjectMemory, summarizeProjectMemory, formatProjectMemoryContext, buildProjectMemoryPromptInput, parseProjectMemoryUpdateResponse, applyProjectMemoryUpdate, buildPiMemoryArgs, buildAgyMemoryArgs, conversationIndexSlug, conversationIndexPath, readConversationIndex, writeConversationIndex, listAllConversationIndexes, upsertConversationIndexEntry, moveConversationIndexEntry, buildFallbackDigest, extractAgyUserRequestText, readPiTranscriptTurns, readAgyTranscriptTurns, readSessionTranscriptTurns, normalizeSearchText, searchConversationEntries, paginateTranscriptTurns, extractIntentLine, pickIdleTabsToUnload, createEmptySyncedState, normalizeSyncedState, mergeSyncedStates, seedSyncedStateFromLegacy, projectMapFromSyncedState, acpTitlesFromSyncedState, sessionHostsFromSyncedState, archivedSessionsFromSyncedState, setSyncedProjectCatalog, setSyncedSessionProject, setSyncedAcpTitle, setSyncedSessionHost, setSyncedSessionArchived, upsertKnownHost, buildBriefSuggestionInput, buildContinuePrompt, buildPolishBriefPrompt, extractBriefContinuationInfo, extractBriefContinuationTitle, formatBriefContinuationTitle, inferBriefDraft, parseBriefSuggestionResponse, stripContinuationTimestamp, buildAgySuggestArgs, buildPiSuggestArgs, extractAgyPrintOutput, extractPiJsonOutput } =
+const { PiRpcClient, Requirements, resolveEnv, sharedPiEnvironment, environmentForShell, DEFAULT_SETTINGS, listSessions, isInternalSessionTitle, splitHeader, splitPreviews, parseOptions, parseMultiSelect, parseElicitationFields, parsePiList, findRequired, manualInstallCommands, REQUIRED_PACKAGES, SKILLS_PACKAGE, OBSIDIAN_SKILLS, tasksFrom, TOOL_RENDERERS, vaultMcpServers, probeMcp, unusableMcpServers, hasLegacyMcpCommand, summarize, scopeModels, backendLabel, savedTabsFrom, panelsIn, extractBundledFiles, USER_AGENT_DIR, HARNESS_AGENT_DIR, prepareAgentDir, sessionDirFor, vaultSessionDirFor, migratePiSessionsToVault, disabled, enabled, isDisabled, loadsAllSkills, readPackageEntries, replacePackageEntry, splitTitle, markdownOf, commandAllowed, ObsidianControl, snapshotBefore, snapshotAfter, unchangedSince, transcriptMarkdown, resolveLinked, sessionDirs, activeBranchesOf, activePathOf, branchTurnsOf, cleanBranchSummary, entryIdOf, BRANCH_ANCHOR_TYPE, BRANCH_START_TYPE, buildSystemPrompt, extractProjectScope, lastInjectedProjectFromMessages, planProjectScopeInjection, DEFAULT_SHELL_TIMEOUT_SECONDS, TREE_COMMAND, rewordMessage, splitContext, withContext, SearchIndex, trimToolOutput, lineHash, formatHashlines, applyHashlineEdits, capMcpText, ObsidianMcpBridge, extractTouchedPath, runVerifyCommand, formatVerifyRetryPrompt, LoopGuard, appendFriction, buildRetroPrompt, buildHandoffPrompt, buildEvaluatorPrompt, parseTranscript, isTranscriptFinished, parentTranscriptReceivedFrom, findSubagentConversationIdInParent, resolveSubagentTranscriptPath, checkSubagentFinished, AcpClient, classifyAcpCommands, loadPackCatalog, parseProjectModeFrontmatter, seedTabModeState, resolveProjectTabModeState, computeProjectSkillOverride, setTabMode, togglePackInState, toggleSkillInState, resolveModeRuntime, formatModeDeltaBlock, packSkillsAsSlashCommands, parseModeCommand, describeModePill, commandItemsOf, filterCommandItems, formatUnifiedDiff, buildPriorConversationContext, PiRemoteServer, PiRemoteClient, DEFAULT_SERVER_PORT, generateServerToken, tokensMatch, normalizeHttpUrl, normalizeWsUrl, DEFAULT_PROJECT_CATALOG, NO_PROJECT_SCOPE, isNoProjectScope, normalizeProjectScope, activeRealProjectOfScope, matchesProjectScope, normalizeProjectKey, normalizeProjectCatalog, applyProjectCatalogPatch, canonicalProjectKey, sameProject, projectDisplayName, isProjectLoaded, isProjectHidden, projectGroupOf, projectLabelsOf, allKnownProjectLabels, normalizeLabelSlug, splitLegacyGroupToLabels, resolveSessionProject, inheritSessionProjectEntry, renameProjectKeyInSettings, buildOrganizeProjectsPrompt, extractProjectBrief, listProjectOptions, createEmptyProjectMemory, projectMemorySlug, serializeProjectMemory, parseProjectMemory, summarizeProjectMemory, formatProjectMemoryContext, buildProjectMemoryPromptInput, parseProjectMemoryUpdateResponse, applyProjectMemoryUpdate, buildPiMemoryArgs, buildAgyMemoryArgs, normalizeSkillSlug, normalizeEvolutionLayer, classifySkillLayerHeuristic, ensureSkillFrontmatter, createOrUpdatePackSkill, searchInternetSkills, resolveGithubSkillRawUrl, installInternetSkill, buildSkillEvolutionPromptContext, createEmptySkillEvolutionStore, readSkillEvolutionStore, writeSkillEvolutionStore, upsertSkillProposals, conversationIndexSlug, conversationIndexPath, readConversationIndex, writeConversationIndex, listAllConversationIndexes, upsertConversationIndexEntry, moveConversationIndexEntry, buildFallbackDigest, extractAgyUserRequestText, readPiTranscriptTurns, readAgyTranscriptTurns, readSessionTranscriptTurns, normalizeSearchText, searchConversationEntries, paginateTranscriptTurns, extractIntentLine, pickIdleTabsToUnload, createEmptySyncedState, normalizeSyncedState, mergeSyncedStates, seedSyncedStateFromLegacy, projectMapFromSyncedState, acpTitlesFromSyncedState, sessionHostsFromSyncedState, archivedSessionsFromSyncedState, setSyncedProjectCatalog, setSyncedSessionProject, setSyncedAcpTitle, setSyncedSessionHost, setSyncedSessionArchived, upsertKnownHost, buildBriefSuggestionInput, buildContinuePrompt, buildPolishBriefPrompt, extractBriefContinuationInfo, extractBriefContinuationTitle, formatBriefContinuationTitle, inferBriefDraft, parseBriefSuggestionResponse, stripContinuationTimestamp, buildAgySuggestArgs, buildPiSuggestArgs, extractAgyPrintOutput, extractPiJsonOutput } =
 	await import(pathToFileURL(outfile).href);
 
 const withPrompt = process.argv.includes("--prompt");
@@ -3209,5 +3210,120 @@ rl.on("line", (line) => {
 			!matchesProjectScope(null, "[[Projects/Alpha]]") &&
 			!matchesProjectScope("[[Projects/Beta]]", "[[Projects/Alpha]]"),
 		"projectScope: normalizeProjectScope, activeRealProjectOfScope, and matchesProjectScope handle All / No project / real projects",
+	);
+
+	// 11. Quote-safe normalizeProjectKey, Agnostic/Opinionated alias, and Skill Evolution (create, web search/install, proposals, MCP)
+	check(
+		normalizeProjectKey('"[[Projects/GTA VI]]"') === "[[Projects/GTA VI]]" &&
+			normalizeProjectKey('[["Projects/GTA VI"]]') === "[[Projects/GTA VI]]" &&
+			normalizeProjectKey('[["[[Projects/GTA VI]]"]]') === "[[Projects/GTA VI]]" &&
+			normalizeProjectKey("'Projects/Life'") === "[[Projects/Life]]" &&
+			normalizeEvolutionLayer("agnostic") === "functional" &&
+			normalizeEvolutionLayer("opinionated") === "opinionated",
+		"projectScope & skillEvolution: strip accidental quotes from project keys and normalize agnostic/opinionated layers",
+	);
+
+	const evoVault = join(work, "skill-evo-vault");
+	mkdirSync(join(evoVault, ".agents"), { recursive: true });
+	writeFileSync(join(evoVault, ".agents/modes.json"), JSON.stringify({ defaultMode: "functional", packOrder: ["archive"], labelSkills: {} }, null, 2));
+
+	const createdAgnostic = await createOrUpdatePackSkill(evoVault, {
+		packId: "software",
+		skillName: "contract-check",
+		description: "Verify API schemas mechanically.",
+		layer: "functional",
+		content: "# Contract Check\n\nRun schema diff.",
+		assignToLabel: "software",
+	});
+	const createdOpin = await createOrUpdatePackSkill(evoVault, {
+		packId: "software",
+		skillName: "calm-taste",
+		description: "Calm minimal UX choices.",
+		layer: "opinionated",
+		content: "# Calm Taste\n\nPrefer progressive disclosure.",
+		assignToLabel: "software",
+	});
+
+	const mockFetcher = async (url) => {
+		if (url.startsWith("https://skills.sh/api/search")) {
+			return {
+				ok: true,
+				status: 200,
+				json: async () => ({
+					skills: [{ id: "acme/skills/godot-oracle", source: "acme/skills", skillId: "godot-oracle", name: "godot-oracle", installs: 4200 }],
+				}),
+				text: async () => "",
+			};
+		}
+		if (url.includes("/git/trees/HEAD")) {
+			return {
+				ok: true,
+				status: 200,
+				json: async () => ({ tree: [{ path: "skills/godot/godot-oracle/SKILL.md", type: "blob" }] }),
+				text: async () => "",
+			};
+		}
+		return {
+			ok: true,
+			status: 200,
+			json: async () => ({}),
+			text: async () => "---\nname: godot-oracle\ndescription: Headless Godot CLI validator.\n---\n\n# Godot Oracle\nRun `godot --headless`.\n",
+		};
+	};
+
+	const webHits = await searchInternetSkills("godot", { fetcher: mockFetcher });
+	const installedWeb = await installInternetSkill(evoVault, {
+		source: webHits[0].source,
+		skillId: webHits[0].skillId,
+		url: webHits[0].url,
+		packId: "game-dev",
+		assignToLabel: "game-dev",
+		fetcher: mockFetcher,
+	});
+	const evoCatalog = await loadPackCatalog(evoVault);
+	const swPack = evoCatalog.packs.find((p) => p.id === "software");
+	const gdPack = evoCatalog.packs.find((p) => p.id === "game-dev");
+	const agnosticCmd = parseModeCommand("agnostic", evoCatalog);
+	const parsedWithSkills = parseProjectMemoryUpdateResponse(
+		JSON.stringify({
+			conversationTitle: "Godot Headless Check",
+			tasks: [{ text: "Add headless check", status: "done" }],
+			skillSuggestions: [
+				{
+					action: "search-web",
+					skillName: "godot-shaders",
+					packId: "game-dev",
+					layer: "agnostic",
+					rationale: "Recurring shader pipeline debugging in Godot.",
+					targetScope: "label",
+					targetLabel: "game-dev",
+					searchQuery: "godot shaders",
+				},
+			],
+		}),
+	);
+	const upserted = upsertSkillProposals(createEmptySkillEvolutionStore(), {
+		project: "[[Projects/3D Tomb Game]]",
+		labels: ["3d", "game-dev"],
+		suggestions: parsedWithSkills?.skillSuggestions ?? [],
+	});
+	await writeSkillEvolutionStore(evoVault, upserted.store);
+	const reloadedStore = await readSkillEvolutionStore(evoVault);
+
+	check(
+		createdAgnostic.layer === "functional" &&
+			createdOpin.layer === "opinionated" &&
+			swPack?.kind === "domain" &&
+			swPack.skills.length === 2 &&
+			webHits.length === 1 &&
+			installedWeb.skillName === "godot-oracle" &&
+			installedWeb.layer === "functional" &&
+			gdPack?.skills.some((s) => s.name === "godot-oracle") &&
+			agnosticCmd.kind === "set_mode" &&
+			agnosticCmd.mode === "functional" &&
+			parsedWithSkills?.skillSuggestions?.length === 1 &&
+			reloadedStore.proposals.length === 1 &&
+			reloadedStore.proposals[0].action === "search-web",
+		"skillEvolution: local creation, web search/install, dual-layer pack updates, agnostic command, and proposal persistence work cleanly",
 	);
 }

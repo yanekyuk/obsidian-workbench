@@ -1,5 +1,5 @@
 import { Modal, Setting, setIcon, type App } from "obsidian";
-import { effectiveLabelSkillMap, packHasLayer, type PackCatalog } from "../modes";
+import { effectiveLabelSkillMap, packHasLayer, type PackCatalog, type SkillLayer } from "../modes";
 import {
 	DEFAULT_PROJECT_FOLDERS,
 	allKnownProjectLabels,
@@ -10,6 +10,7 @@ import {
 	type ProjectOption,
 } from "../projectScope";
 import type { AgentBackend } from "../rpc/AgentClient";
+import type { InternetSkillCandidate } from "../skillEvolution";
 
 export interface CreateProjectResult {
 	name: string;
@@ -32,7 +33,7 @@ function summarizeInheritedSkills(
 		for (const o of rule.opinionated) opin.add(o);
 	}
 	const parts: string[] = [];
-	if (func.size) parts.push(`Functional: ${[...func].join(", ")}`);
+	if (func.size) parts.push(`Agnostic: ${[...func].join(", ")}`);
 	if (opin.size) parts.push(`Opinionated: ${[...opin].join(", ")}`);
 	return parts.length ? parts.join(" · ") : "Baseline skills only";
 }
@@ -349,8 +350,8 @@ export function promptManageLabelSkills(
 			headRow.createEl("strong", { text: `#${activeLabel}` });
 
 			const modeSelect = headRow.createEl("select", { cls: "dropdown" });
-			modeSelect.createEl("option", { value: "", text: "Default mode: Inherit (Functional)" });
-			modeSelect.createEl("option", { value: "functional", text: "Default mode: Functional" });
+			modeSelect.createEl("option", { value: "", text: "Default mode: Inherit (Agnostic)" });
+			modeSelect.createEl("option", { value: "functional", text: "Default mode: Agnostic (Functional)" });
 			modeSelect.createEl("option", { value: "opinionated", text: "Default mode: Opinionated" });
 			modeSelect.value = rule.defaultMode ?? "";
 			modeSelect.addEventListener("change", () => {
@@ -388,7 +389,7 @@ export function promptManageLabelSkills(
 					row.createSpan({ text: pack.label });
 				}
 			};
-			renderCol("Functional packs", "functional");
+			renderCol("Agnostic (functional) packs", "functional");
 			renderCol("Opinionated packs & rules", "opinionated");
 
 			// Optional fine-grained refs input
@@ -414,7 +415,7 @@ export function promptManageLabelSkills(
 					else rule.opinionated = next;
 				});
 			};
-			addExtraField("Specific functional skills:", fExtra, "functional");
+			addExtraField("Specific agnostic skills:", fExtra, "functional");
 			addExtraField("Specific opinionated skills:", oExtra, "opinionated");
 		};
 
@@ -582,4 +583,242 @@ export function promptOrganizeProjects(
 		modal.open();
 		window.setTimeout(() => textareaEl?.focus());
 	});
+}
+
+export interface SkillStudioModalOpts {
+	packCatalog: PackCatalog;
+	projectKey: string | null;
+	projectLabel: string | null;
+	projectLabels: string[];
+	allowWebSearch: boolean;
+	onCreate: (input: {
+		packId: string;
+		skillName: string;
+		layer: SkillLayer;
+		description: string;
+		content: string;
+		assignToProject?: string;
+		assignToLabel?: string;
+	}) => Promise<void>;
+	onSearchWeb: (query: string) => Promise<InternetSkillCandidate[]>;
+	onInstallWeb: (input: {
+		candidate: InternetSkillCandidate;
+		packId: string;
+		layer: SkillLayer;
+		assignToProject?: string;
+		assignToLabel?: string;
+	}) => Promise<void>;
+}
+
+/** Modal to create a strictly Agnostic or Opinionated skill locally, or search the internet (skills.sh / GitHub) and install & assign. */
+export function openSkillStudioModal(app: App, opts: SkillStudioModalOpts): void {
+	const modal = new Modal(app);
+	modal.modalEl.addClass("pi-project-modal pi-skill-studio-modal");
+	modal.setTitle(opts.projectLabel ? `Skills · ${opts.projectLabel}` : "Create or find a skill");
+
+	const availablePacks = opts.packCatalog.packs.filter((p) => !p.baseline && !p.archived).map((p) => p.id);
+	const defaultPack = availablePacks[0] ?? "software";
+	let activeTab: "create" | "web" = "create";
+
+	const tabsRow = modal.contentEl.createDiv({ cls: "pi-mode-seg pi-skill-studio-tabs" });
+	const body = modal.contentEl.createDiv({ cls: "pi-skill-studio-body" });
+
+	const renderTabs = () => {
+		tabsRow.empty();
+		const mk = (id: "create" | "web", label: string) => {
+			const btn = tabsRow.createEl("button", {
+				cls: `pi-mode-seg-btn${activeTab === id ? " is-active" : ""}`,
+				text: label,
+				attr: { type: "button" },
+			});
+			btn.addEventListener("click", () => {
+				activeTab = id;
+				renderTabs();
+				renderBody();
+			});
+		};
+		mk("create", "Create local skill");
+		if (opts.allowWebSearch) mk("web", "Search internet");
+	};
+
+	const renderBody = () => {
+		body.empty();
+		if (activeTab === "create") {
+			let skillName = "";
+			let packId = defaultPack;
+			let layer: SkillLayer = "functional";
+			let description = "";
+			let content = "";
+			let assignScope = opts.projectLabels[0] ? `label:${opts.projectLabels[0]}` : opts.projectKey ? "project" : "none";
+
+			new Setting(body)
+				.setName("Skill name")
+				.setDesc("Lowercase kebab-case identifier (e.g. api-contract-check or brutalist-ui-taste).")
+				.addText((t) => t.setPlaceholder("my-skill").onChange((v) => (skillName = v)));
+
+			new Setting(body)
+				.setName("Mode layer")
+				.setDesc("Every skill is strictly either Agnostic (purely functional) or Opinionated (ideas, taste, choices).")
+				.addDropdown((d) =>
+					d
+						.addOption("functional", "Agnostic (purely functional)")
+						.addOption("opinionated", "Opinionated (ideas, taste, choices)")
+						.setValue(layer)
+						.onChange((v) => {
+							layer = v === "opinionated" ? "opinionated" : "functional";
+						}),
+				);
+
+			new Setting(body)
+				.setName("Domain pack")
+				.setDesc("Existing pack ID or a new lowercase domain pack name.")
+				.addText((t) =>
+					t
+						.setPlaceholder(defaultPack)
+						.setValue(packId)
+						.onChange((v) => (packId = v.trim() || defaultPack)),
+				);
+
+			new Setting(body)
+				.setName("Assign to")
+				.addDropdown((d) => {
+					if (opts.projectKey && opts.projectLabel) d.addOption("project", `Project: ${opts.projectLabel}`);
+					for (const lbl of opts.projectLabels) d.addOption(`label:${lbl}`, `Label: #${lbl} (all matching projects)`);
+					d.addOption("none", "Pack only (manual toggle)");
+					d.setValue(assignScope);
+					d.onChange((v) => (assignScope = v));
+				});
+
+			new Setting(body)
+				.setName("Description")
+				.addText((t) => t.setPlaceholder("One-line trigger description…").onChange((v) => (description = v)));
+
+			const area = body.createEl("textarea", {
+				cls: "pi-project-organize-input",
+				attr: { rows: "6", placeholder: "# Instructions\n\nWrite concise, concrete rules or steps…" },
+			});
+			area.addEventListener("input", () => (content = area.value));
+
+			const buttons = body.createDiv({ cls: "modal-button-container" });
+			const saveBtn = buttons.createEl("button", { text: "Create & assign", cls: "mod-cta" });
+			saveBtn.addEventListener("click", () => {
+				if (!skillName.trim()) return;
+				saveBtn.disabled = true;
+				const assignToLabel = assignScope.startsWith("label:") ? assignScope.slice("label:".length) : undefined;
+				const assignToProject = assignScope === "project" ? (opts.projectKey ?? undefined) : undefined;
+				void opts
+					.onCreate({
+						packId,
+						skillName: skillName.trim(),
+						layer,
+						description: description.trim(),
+						content: content.trim(),
+						assignToProject,
+						assignToLabel,
+					})
+					.then(() => modal.close())
+					.finally(() => {
+						saveBtn.disabled = false;
+					});
+			});
+			buttons.createEl("button", { text: "Cancel" }).addEventListener("click", () => modal.close());
+			return;
+		}
+
+		// Search internet tab
+		let query = opts.projectLabels[0] ?? "";
+		let targetPack = defaultPack;
+		let targetLayer: SkillLayer = "functional";
+		let assignScope = opts.projectLabels[0] ? `label:${opts.projectLabels[0]}` : opts.projectKey ? "project" : "none";
+
+		const controls = body.createDiv({ cls: "pi-skill-studio-searchbar" });
+		const input = controls.createEl("input", {
+			type: "search",
+			cls: "pi-label-skills-input",
+			value: query,
+			attr: { placeholder: "Search skills.sh & GitHub (e.g. godot, playwright, rust, blender)…" },
+		});
+		const searchBtn = controls.createEl("button", { text: "Search", cls: "mod-cta", attr: { type: "button" } });
+
+		const optsRow = body.createDiv({ cls: "pi-skill-studio-opts" });
+		const packInp = optsRow.createEl("input", {
+			type: "text",
+			value: targetPack,
+			attr: { placeholder: "Pack id (e.g. software)" },
+		});
+		packInp.addEventListener("input", () => (targetPack = packInp.value.trim() || defaultPack));
+
+		const layerSel = optsRow.createEl("select", { cls: "dropdown" });
+		layerSel.createEl("option", { value: "functional", text: "Install as: Agnostic" });
+		layerSel.createEl("option", { value: "opinionated", text: "Install as: Opinionated" });
+		layerSel.value = targetLayer;
+		layerSel.addEventListener("change", () => (targetLayer = layerSel.value === "opinionated" ? "opinionated" : "functional"));
+
+		const assignSel = optsRow.createEl("select", { cls: "dropdown" });
+		if (opts.projectKey && opts.projectLabel) assignSel.createEl("option", { value: "project", text: `→ ${opts.projectLabel}` });
+		for (const lbl of opts.projectLabels) assignSel.createEl("option", { value: `label:${lbl}`, text: `→ #${lbl}` });
+		assignSel.createEl("option", { value: "none", text: "Pack only" });
+		assignSel.value = assignScope;
+		assignSel.addEventListener("change", () => (assignScope = assignSel.value));
+
+		const resultsEl = body.createDiv({ cls: "pi-skill-studio-results" });
+		const runSearch = async () => {
+			query = input.value.trim();
+			if (!query) return;
+			resultsEl.empty();
+			resultsEl.createDiv({ cls: "pi-mode-empty", text: `Searching internet for "${query}"…` });
+			searchBtn.disabled = true;
+			try {
+				const hits = await opts.onSearchWeb(query);
+				resultsEl.empty();
+				if (!hits.length) {
+					resultsEl.createDiv({ cls: "pi-mode-empty", text: `No public skills found for "${query}".` });
+					return;
+				}
+				for (const hit of hits) {
+					const row = resultsEl.createDiv({ cls: "pi-skill-studio-hit" });
+					const meta = row.createDiv({ cls: "pi-skill-studio-hit-meta" });
+					const head = meta.createDiv({ cls: "pi-skill-studio-hit-name" });
+					head.createSpan({ text: hit.name });
+					if (hit.installs) head.createSpan({ cls: "pi-mode-meta", text: `${hit.installs.toLocaleString()} installs` });
+					meta.createDiv({ cls: "pi-mode-hint", text: `${hit.source}${hit.description ? ` — ${hit.description}` : ""}` });
+					const instBtn = row.createEl("button", { text: "Install", cls: "pi-mode-inline-btn", attr: { type: "button" } });
+					instBtn.addEventListener("click", () => {
+						instBtn.disabled = true;
+						instBtn.setText("Installing…");
+						const assignToLabel = assignScope.startsWith("label:") ? assignScope.slice("label:".length) : undefined;
+						const assignToProject = assignScope === "project" ? (opts.projectKey ?? undefined) : undefined;
+						void opts
+							.onInstallWeb({
+								candidate: hit,
+								packId: targetPack,
+								layer: targetLayer,
+								assignToProject,
+								assignToLabel,
+							})
+							.then(() => {
+								instBtn.setText("Installed");
+							})
+							.catch(() => {
+								instBtn.disabled = false;
+								instBtn.setText("Retry");
+							});
+					});
+				}
+			} finally {
+				searchBtn.disabled = false;
+			}
+		};
+		searchBtn.addEventListener("click", () => void runSearch());
+		input.addEventListener("keydown", (evt) => {
+			if (evt.key === "Enter") {
+				evt.preventDefault();
+				void runSearch();
+			}
+		});
+	};
+
+	renderTabs();
+	renderBody();
+	modal.open();
 }

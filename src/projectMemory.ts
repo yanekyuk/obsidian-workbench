@@ -6,6 +6,7 @@ import { extractAgyPrintOutput, extractPiJsonOutput } from "./briefSuggest";
 import { normalizeSessionRef } from "./conversationBriefs";
 import { projectMatchKey } from "./projectScope";
 import type { AgentBackend } from "./rpc/AgentClient";
+import { normalizeEvolutionLayer, normalizeSkillSlug, type SkillEvolutionAction, type SkillSuggestion } from "./skillEvolution";
 
 export const PROJECT_MEMORY_DIR = ".agent-workbench/memory";
 export const MAX_PROJECT_MEMORY_CONTEXT_CHARS = 1600;
@@ -62,6 +63,7 @@ export interface ProjectMemoryUpdateResult {
 	knowledge?: string[];
 	deadEnds?: string[];
 	conversationDigest?: ConversationDigestUpdate;
+	skillSuggestions?: SkillSuggestion[];
 }
 
 export function createEmptyProjectMemory(project: string): ProjectMemory {
@@ -335,13 +337,30 @@ export const PROJECT_MEMORY_SYSTEM_PROMPT = [
 	'    "decisions": ["Concrete decision or conclusion reached in this thread"],',
 	'    "topics": ["short-keyword"],',
 	'    "filesTouched": ["path/or/note"]',
-	"  }",
+	"  },",
+	'  "skillSuggestions": [',
+	"    {",
+	'      "action": "assign-existing|create|search-web",',
+	'      "skillName": "kebab-case-skill-name",',
+	'      "packId": "domain-pack-id",',
+	'      "layer": "functional|opinionated",',
+	'      "rationale": "One concise sentence explaining the recurring need or gap",',
+	'      "targetScope": "label|project",',
+	'      "targetLabel": "optional-label-when-targetScope-is-label",',
+	'      "searchQuery": "short query when action is search-web",',
+	'      "description": "One-line SKILL.md description when action is create",',
+	'      "draftContent": "Concise markdown SKILL.md body when action is create (strictly agnostic functional OR strictly opinionated taste/choices)"',
+	"    }",
+	"  ]",
 	"}",
 	"Rules:",
 	"- Merge new updates into the existing tasks/knowledge/deadEnds cleanly: update statuses of existing tasks when completed/blocked/in-progress, deduplicate, and prune superseded items.",
 	"- Keep at most 18 tasks (prioritize open/in-progress/blocked + most recently completed), 20 knowledge bullets, and 10 dead ends.",
 	"- Keep conversationDigest concise and self-contained: summary <= 3 sentences, at most 10 decisions, 12 lowercase topic keywords, and 15 filesTouched.",
 	"- Be factual and specific: include exact file paths, flags, commands, or decisions only when actually observed in the transcript.",
+	"- Only emit skillSuggestions (max 2, omit or [] if none needed) when Project skill context is provided AND the turns show a clear recurring workflow, reusable taste/choice rule, or missing domain capability NOT already covered by active skills.",
+	'- Every skillSuggestion MUST be strictly pure: layer="functional" (agnostic: purely mechanical workflows/checks/commands, zero taste) OR layer="opinionated" (purely contentful ideas, taste, heuristics, choices, zero mechanical boilerplate). Never mix both in one skill.',
+	'- Choose action="assign-existing" if a vault skill already exists, "create" for a bespoke local workflow/taste skill, or "search-web" (only if internet search is allowed) for an established external framework/tool skill.',
 	"- If the conversation has no project (titleOnly mode), return only conversationTitle and (when archiving or non-trivial) conversationDigest.",
 ].join("\n");
 
@@ -353,6 +372,7 @@ export function buildProjectMemoryPromptInput(opts: {
 	newTurns: ConversationTurnExcerpt[];
 	archiving?: boolean;
 	existingDigest?: ConversationDigestUpdate | null;
+	skillContext?: string | null;
 }): string {
 	const parts: string[] = [];
 	if (opts.project) {
@@ -387,6 +407,10 @@ export function buildProjectMemoryPromptInput(opts: {
 			"Existing conversation digest:",
 			JSON.stringify(opts.existingDigest, null, 2),
 		);
+	}
+
+	if (opts.project && opts.skillContext?.trim()) {
+		parts.push("", opts.skillContext.trim());
 	}
 
 	const maxTurnsChars = 8000;
@@ -495,12 +519,51 @@ export function parseProjectMemoryUpdateResponse(raw: string): ProjectMemoryUpda
 		}
 	}
 
+	if (Array.isArray(parsed.skillSuggestions)) {
+		const validActions = new Set<SkillEvolutionAction>(["create", "search-web", "assign-existing"]);
+		const suggestions: SkillSuggestion[] = [];
+		for (const rawItem of parsed.skillSuggestions) {
+			if (!rawItem || typeof rawItem !== "object") continue;
+			const rec = rawItem as Record<string, unknown>;
+			const actionRaw = typeof rec.action === "string" ? rec.action.trim().toLowerCase() : "";
+			if (!validActions.has(actionRaw as SkillEvolutionAction)) continue;
+			const action = actionRaw as SkillEvolutionAction;
+			const skillName = typeof rec.skillName === "string" ? normalizeSkillSlug(rec.skillName) : "";
+			const packId = typeof rec.packId === "string" ? normalizeSkillSlug(rec.packId) : "";
+			const layer = normalizeEvolutionLayer(rec.layer);
+			const rationale = typeof rec.rationale === "string" ? rec.rationale.replace(/\s+/g, " ").trim().slice(0, 260) : "";
+			if (!skillName || !packId || !layer || !rationale) continue;
+			const targetScope = rec.targetScope === "label" ? "label" : "project";
+			const targetLabel = typeof rec.targetLabel === "string" ? rec.targetLabel.trim().toLowerCase() : undefined;
+			const searchQuery = typeof rec.searchQuery === "string" ? rec.searchQuery.replace(/\s+/g, " ").trim().slice(0, 120) : undefined;
+			const description = typeof rec.description === "string" ? rec.description.replace(/\s+/g, " ").trim().slice(0, 240) : undefined;
+			const draftContent = typeof rec.draftContent === "string" ? rec.draftContent.trim().slice(0, 6000) : undefined;
+			if (action === "search-web" && !searchQuery) continue;
+			if (action === "create" && !draftContent) continue;
+			suggestions.push({
+				action,
+				skillName,
+				packId,
+				layer,
+				rationale,
+				targetScope,
+				...(targetLabel ? { targetLabel } : {}),
+				...(searchQuery ? { searchQuery } : {}),
+				...(description ? { description } : {}),
+				...(draftContent ? { draftContent } : {}),
+			});
+			if (suggestions.length >= 2) break;
+		}
+		if (suggestions.length) out.skillSuggestions = suggestions;
+	}
+
 	if (
 		!out.conversationTitle &&
 		out.tasks === undefined &&
 		out.knowledge === undefined &&
 		out.deadEnds === undefined &&
-		out.conversationDigest === undefined
+		out.conversationDigest === undefined &&
+		out.skillSuggestions === undefined
 	) {
 		return null;
 	}

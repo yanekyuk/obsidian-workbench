@@ -19,6 +19,7 @@ import {
 	type TabModeState,
 } from "../modes";
 import type { AgentBackend } from "../rpc/AgentClient";
+import type { SkillProposal } from "../skillEvolution";
 
 export interface ModePopoverProjectContext {
 	projectKey: string;
@@ -35,6 +36,10 @@ export interface ModePopoverHost {
 	vaultDefaults: () => ModeDefaults | null;
 	projectContext: () => ModePopoverProjectContext | null;
 	refreshCatalog: () => Promise<PackCatalog>;
+	pendingProposals?: () => Promise<SkillProposal[]>;
+	onApplyProposal?: (proposalId: string) => Promise<void>;
+	onDismissProposal?: (proposalId: string) => Promise<void>;
+	onOpenSkillStudio?: () => void;
 	onChange?: (next: TabModeState) => void;
 	onCommit: (next: TabModeState) => void;
 	onSaveDefault: (defaults: ModeDefaults) => Promise<void>;
@@ -62,6 +67,7 @@ export class ModePopover {
 	private expandedPacks = new Set<string>();
 	private showBaseline = false;
 	private showArchived = false;
+	private proposals: SkillProposal[] = [];
 	private onOutside: ((evt: MouseEvent) => void) | null = null;
 	private onKey: ((evt: KeyboardEvent) => void) | null = null;
 
@@ -110,10 +116,16 @@ export class ModePopover {
 		this.el.show();
 		window.setTimeout(() => this.searchEl?.focus(), 0);
 
-		// Refresh catalog lazily in case packs were added/edited on disk.
+		// Refresh catalog & pending skill proposals lazily in case packs/proposals updated on disk.
 		void this.host.refreshCatalog().then(() => {
 			if (this.openState) this.renderDynamic();
 		});
+		if (this.host.pendingProposals) {
+			void this.host.pendingProposals().then((list) => {
+				this.proposals = list;
+				if (this.openState) this.renderDynamic();
+			});
+		}
 
 		this.onOutside = (evt: MouseEvent) => {
 			const target = evt.target as Node | null;
@@ -205,19 +217,19 @@ export class ModePopover {
 		this.headerEl.empty();
 		const header = this.headerEl.createDiv({ cls: "pi-mode-header" });
 		const seg = header.createDiv({ cls: "pi-mode-seg", attr: { role: "radiogroup", "aria-label": "Agent mode" } });
-		const makeSegBtn = (mode: "functional" | "opinionated", text: string) => {
+		const makeSegBtn = (mode: "functional" | "opinionated", text: string, title: string) => {
 			const btn = seg.createEl("button", {
 				cls: `pi-mode-seg-btn${draft.mode === mode ? " is-active" : ""}`,
 				text,
-				attr: { type: "button", role: "radio", "aria-checked": String(draft.mode === mode) },
+				attr: { type: "button", role: "radio", "aria-checked": String(draft.mode === mode), "aria-label": title },
 			});
 			btn.addEventListener("click", () => {
 				const skipFallback = Boolean(projCtx);
 				this.applyDraft(setTabMode(draft, mode, catalog, this.host.vaultDefaults(), { skipFallback }));
 			});
 		};
-		makeSegBtn("functional", "Functional");
-		makeSegBtn("opinionated", "Opinionated");
+		makeSegBtn("functional", "Agnostic", "Agnostic mode — purely functional tools & workflows");
+		makeSegBtn("opinionated", "Opinionated", "Opinionated mode — adds contentful ideas, taste, choices & rules");
 
 		if (projCtx) {
 			const ctxRow = this.headerEl.createDiv({ cls: "pi-mode-proj-ctx" });
@@ -262,16 +274,30 @@ export class ModePopover {
 		if (this.query) {
 			this.renderSearchResults(this.bodyEl, this.query, catalog, matchingPacks, draft, backend, projCtx);
 		} else {
+			this.renderPendingProposals(this.bodyEl);
 			this.renderDomainGroups(this.bodyEl, catalog, matchingPacks, draft, backend, projCtx);
 		}
 
 		// 3. Contextual footer
 		this.footerEl.empty();
+		const footer = this.footerEl.createDiv({ cls: "pi-mode-footer" });
+		let hasFooterContent = false;
+		if (this.host.onOpenSkillStudio) {
+			hasFooterContent = true;
+			const addBtn = footer.createEl("button", {
+				cls: "pi-mode-default-btn",
+				text: "+ New / Find skill",
+				attr: { type: "button", "aria-label": "Create a new skill or search the internet for skills" },
+			});
+			addBtn.addEventListener("click", () => {
+				this.close();
+				this.host.onOpenSkillStudio?.();
+			});
+		}
 		if (projCtx) {
 			const differsFromProject = !modeStatesEqual(draft, projCtx.baseState);
 			if (differsFromProject) {
-				const footer = this.footerEl.createDiv({ cls: "pi-mode-footer" });
-				footer.createSpan({ cls: "pi-mode-hint", text: "Tab override" });
+				hasFooterContent = true;
 				const actions = footer.createDiv({ cls: "pi-mode-footer-actions" });
 				if (this.host.onResetToProject) {
 					const resetBtn = actions.createEl("button", {
@@ -302,8 +328,7 @@ export class ModePopover {
 			const effectiveDefault = effectiveVaultDefaults(catalog, this.host.vaultDefaults());
 			const differsFromDefault = !modeStatesEqual(draft, effectiveDefault);
 			if (differsFromDefault) {
-				const footer = this.footerEl.createDiv({ cls: "pi-mode-footer" });
-				footer.createSpan({ cls: "pi-mode-hint", text: "Unscoped tab" });
+				hasFooterContent = true;
 				const saveBtn = footer.createEl("button", {
 					cls: "pi-mode-default-btn",
 					text: "Set as default",
@@ -318,6 +343,57 @@ export class ModePopover {
 						...(draft.excludedSkills?.length ? { excludedSkills: [...draft.excludedSkills] } : {}),
 					};
 					void this.host.onSaveDefault(nextDefaults).then(() => {
+						if (this.openState) this.renderDynamic();
+					});
+				});
+			}
+		}
+		if (!hasFooterContent) this.footerEl.empty();
+	}
+
+	private renderPendingProposals(container: HTMLElement): void {
+		if (!this.proposals.length) return;
+		container.createDiv({ cls: "pi-mode-section-label", text: `Suggested skill updates (${this.proposals.length})` });
+		const wrap = container.createDiv({ cls: "pi-mode-proposals" });
+		for (const prop of this.proposals.slice(0, 4)) {
+			const row = wrap.createDiv({
+				cls: "pi-mode-proposal-row",
+				attr: { "aria-label": prop.rationale },
+			});
+			const info = row.createDiv({ cls: "pi-mode-proposal-info" });
+			const titleLine = info.createDiv({ cls: "pi-mode-proposal-title" });
+			titleLine.createSpan({ text: prop.skillName });
+			titleLine.createSpan({
+				cls: `pi-mode-layer-tag is-${prop.layer}`,
+				text: prop.layer === "opinionated" ? "O" : "A",
+			});
+			info.createDiv({ cls: "pi-mode-proposal-meta", text: `${prop.action} · ${prop.packId}` });
+			const acts = row.createDiv({ cls: "pi-mode-proposal-actions" });
+			if (this.host.onApplyProposal) {
+				const applyLabel = prop.action === "search-web" ? "Search" : prop.action === "create" ? "Create" : "Assign";
+				const applyBtn = acts.createEl("button", {
+					cls: "pi-mode-inline-btn",
+					text: applyLabel,
+					attr: { type: "button" },
+				});
+				applyBtn.addEventListener("click", () => {
+					applyBtn.disabled = true;
+					void this.host.onApplyProposal?.(prop.id).then(async () => {
+						this.proposals = this.host.pendingProposals ? await this.host.pendingProposals() : [];
+						await this.host.refreshCatalog();
+						if (this.openState) this.renderDynamic();
+					});
+				});
+			}
+			if (this.host.onDismissProposal) {
+				const dismissBtn = acts.createEl("button", {
+					cls: "clickable-icon pi-mode-proposal-dismiss",
+					attr: { type: "button", "aria-label": "Dismiss suggestion" },
+				});
+				setIcon(dismissBtn, "x");
+				dismissBtn.addEventListener("click", () => {
+					void this.host.onDismissProposal?.(prop.id).then(async () => {
+						this.proposals = this.host.pendingProposals ? await this.host.pendingProposals() : [];
 						if (this.openState) this.renderDynamic();
 					});
 				});
@@ -567,17 +643,17 @@ export class ModePopover {
 			nameWrap.createSpan({ cls: "pi-mode-skill-domain", text: pack.label });
 		}
 
-		// Layer pill: F (functional) or O (opinionated)
+		// Layer pill: A (agnostic / purely functional) or O (opinionated / ideas & choices)
 		sRow.createSpan({
 			cls: `pi-mode-layer-tag is-${skill.layer}`,
-			text: skill.layer === "opinionated" ? "O" : "F",
+			text: skill.layer === "opinionated" ? "O" : "A",
 			attr: {
 				"aria-label":
 					skill.layer === "opinionated"
 						? gatedByMode
 							? "Opinionated skill (active when Opinionated mode is on)"
-							: "Opinionated skill"
-						: "Functional skill",
+							: "Opinionated skill (ideas, taste, choices)"
+						: "Agnostic skill (purely functional)",
 			},
 		});
 

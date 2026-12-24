@@ -10,6 +10,7 @@ import type { FrictionEntry } from "./harness";
 import { DEFAULT_CONVERSATIONS_FOLDER } from "./conversationBriefs";
 import { DEFAULT_PROJECT_CATALOG, type ProjectCatalogConfig } from "./projectScope";
 import type { ModeDefaults } from "./modes";
+import type { SkillEvolutionMode } from "./skillEvolution";
 import type { ExecutionTarget } from "./syncedState";
 
 export interface PiAgentSettings {
@@ -45,6 +46,9 @@ export interface PiAgentSettings {
 	projectMemoryIdleMinutes: number;
 	memoryBriefingModelPi: string;
 	memoryBriefingModelAgy: string;
+	// Automatic skill evolution (auto-create, web search, and project/label assignment).
+	skillEvolutionMode: SkillEvolutionMode;
+	skillEvolutionWebSearch: boolean;
 	connectMcpOnStart: boolean;
 	browserControl: boolean;
 	// pi's obsidian_* tools: metadata cache, properties, commands.
@@ -110,6 +114,8 @@ export const DEFAULT_SETTINGS: PiAgentSettings = {
 	projectMemoryIdleMinutes: 2,
 	memoryBriefingModelPi: "",
 	memoryBriefingModelAgy: "",
+	skillEvolutionMode: "auto",
+	skillEvolutionWebSearch: true,
 	connectMcpOnStart: true,
 	browserControl: false,
 	obsidianControl: true,
@@ -194,10 +200,35 @@ export class PiAgentSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName("Label → Skill mappings")
-			.setDesc("Map composable project labels (e.g. gaming, graphics, linux, research, life) to functional and opinionated domain packs so skills enable automatically in the background.")
+			.setDesc("Map composable project labels (e.g. gaming, software, game-dev, research, life) to agnostic (purely functional) and opinionated (ideas, taste, choices) domain packs so skills enable automatically.")
 			.addButton((b) =>
 				b.setButtonText("Configure mappings…").onClick(() => {
 					void this.plugin.manageLabelSkillsInteractive();
+				}),
+			);
+
+		new Setting(containerEl)
+			.setName("Automatic skill updates")
+			.setDesc("Automatically evolve project skills during background sync: assign existing skills, create strictly agnostic or opinionated skills, or search the internet for matching skills.")
+			.addDropdown((d) =>
+				d
+					.addOption("auto", "Automatic (create, search & assign)")
+					.addOption("propose", "Propose in skill picker for approval")
+					.addOption("off", "Manual only")
+					.setValue(s.skillEvolutionMode ?? "auto")
+					.onChange(async (v) => {
+						s.skillEvolutionMode = v === "propose" || v === "off" ? v : "auto";
+						await save();
+					}),
+			);
+
+		new Setting(containerEl)
+			.setName("Allow internet skill search")
+			.setDesc("Let automatic skill evolution and the Skill Picker search public skill directories (skills.sh / GitHub) to fetch and classify SKILL.md files.")
+			.addToggle((t) =>
+				t.setValue(s.skillEvolutionWebSearch ?? true).onChange(async (v) => {
+					s.skillEvolutionWebSearch = v;
+					await save();
 				}),
 			);
 

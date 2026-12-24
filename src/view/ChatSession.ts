@@ -804,7 +804,7 @@ export class ChatSession {
 		this.thinkingBtn.addEventListener("click", (evt) => void this.pickThinking(evt));
 		this.modeBtn = bar.createEl("button", {
 			cls: "pi-pill pi-mode-btn clickable-icon",
-			attr: { type: "button", "aria-label": "Mode: Functional" },
+			attr: { type: "button", "aria-label": "Mode: Agnostic" },
 		});
 		this.modePopover = new ModePopover(composer, this.modeBtn, {
 			catalog: () => this.plugin.packCatalog,
@@ -813,6 +813,17 @@ export class ChatSession {
 			vaultDefaults: () => this.plugin.settings.modeDefaults,
 			projectContext: () => this.plugin.resolveProjectModeContext(this.effectiveProjectScope(), this.backend),
 			refreshCatalog: () => this.plugin.loadPackCatalogFresh(this.target),
+			pendingProposals: () => this.plugin.getPendingSkillProposals(this.effectiveProjectScope()),
+			onApplyProposal: async (proposalId) => {
+				await this.plugin.applySkillProposal(proposalId);
+				this.resyncProjectSkillsIfAutomatic();
+			},
+			onDismissProposal: async (proposalId) => {
+				await this.plugin.dismissSkillProposal(proposalId);
+			},
+			onOpenSkillStudio: () => {
+				void this.plugin.openSkillStudioInteractive(this.effectiveProjectScope());
+			},
 			onChange: (next) => this.updateModeStateDraft(next),
 			onCommit: (next) => this.commitModeState(next),
 			onSaveDefault: async (defaults) => {

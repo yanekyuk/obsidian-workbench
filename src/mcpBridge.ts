@@ -197,6 +197,39 @@ const OBSIDIAN_TOOLS: McpToolDef[] = [
 			},
 		},
 	},
+	{
+		name: "obsidian_skills",
+		description: "List domain skill packs, create strictly agnostic (functional) or opinionated skills, search the internet (skills.sh / GitHub) for skills, install web skills into packs, assign skills to projects or labels, and manage auto-evolved skill proposals.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				mode: {
+					type: "string",
+					enum: ["list", "create", "search_web", "install_web", "assign", "proposals", "apply_proposal", "dismiss_proposal"],
+					description: "Operation to perform.",
+				},
+				packId: { type: "string", description: "Target domain pack id (e.g. software, game-dev, research, shopping)." },
+				packLabel: { type: "string", description: "Optional display label if creating a new domain pack." },
+				skillName: { type: "string", description: "Kebab-case skill name (for create / install_web)." },
+				description: { type: "string", description: "One-line skill description (for create)." },
+				layer: {
+					type: "string",
+					enum: ["agnostic", "functional", "opinionated"],
+					description: 'Strict layer: "agnostic" (or "functional") = purely mechanical/tool workflow; "opinionated" = purely contentful ideas, taste, heuristics, and choices.',
+				},
+				content: { type: "string", description: "Markdown body for SKILL.md (for create)." },
+				query: { type: "string", description: "Search keywords when mode is search_web." },
+				url: { type: "string", description: "Direct SKILL.md or GitHub/skills.sh URL (for install_web)." },
+				source: { type: "string", description: 'GitHub "owner/repo" returned by search_web (for install_web).' },
+				skillId: { type: "string", description: "Skill id inside the source repo (for install_web)." },
+				assignToProject: { type: "string", description: "Optional project key to assign the skill to (defaults to current project if omitted on create/install)." },
+				assignToLabel: { type: "string", description: "Optional composable label slug to inherit this skill across matching projects." },
+				ref: { type: "string", description: 'Existing pack id or "packId/skillName" reference (for assign).' },
+				proposalId: { type: "string", description: "Proposal id (for apply_proposal or dismiss_proposal)." },
+				limit: { type: "number", description: "Max web search results (default 8)." },
+			},
+		},
+	},
 ];
 
 const BROWSER_TOOLS: McpToolDef[] = [

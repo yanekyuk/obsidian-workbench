@@ -288,4 +288,52 @@ export default function (pi: ExtensionAPI) {
 			return text(JSON.stringify(r, null, 2));
 		},
 	});
+
+	pi.registerTool({
+		name: "obsidian_skills",
+		label: "Manage & discover skills",
+		description:
+			"List vault skill packs, create new strictly agnostic (functional) or opinionated skills, search the internet (skills.sh / GitHub) for skills, install web skills, assign skills to projects/labels, or manage auto-evolved skill proposals.",
+		promptSnippet: "Create, search the internet for, install, and assign agnostic/opinionated project skills",
+		parameters: Type.Object({
+			mode: Type.Optional(
+				Type.Union(
+					[
+						Type.Literal("list"),
+						Type.Literal("create"),
+						Type.Literal("search_web"),
+						Type.Literal("install_web"),
+						Type.Literal("assign"),
+						Type.Literal("proposals"),
+						Type.Literal("apply_proposal"),
+						Type.Literal("dismiss_proposal"),
+					],
+					{ description: "Operation to perform (default list)." },
+				),
+			),
+			packId: Type.Optional(Type.String({ description: "Target domain pack id (e.g. software, game-dev, research)." })),
+			packLabel: Type.Optional(Type.String({ description: "Optional display label if creating a new domain pack." })),
+			skillName: Type.Optional(Type.String({ description: "Kebab-case skill name." })),
+			description: Type.Optional(Type.String({ description: "One-line skill description (for create)." })),
+			layer: Type.Optional(
+				Type.Union([Type.Literal("agnostic"), Type.Literal("functional"), Type.Literal("opinionated")], {
+					description: 'Strict layer: "agnostic"/"functional" (purely mechanical) or "opinionated" (ideas, taste, choices).',
+				}),
+			),
+			content: Type.Optional(Type.String({ description: "Markdown body for SKILL.md (for create)." })),
+			query: Type.Optional(Type.String({ description: "Search keywords (for search_web)." })),
+			url: Type.Optional(Type.String({ description: "Direct SKILL.md, GitHub, or skills.sh URL (for install_web)." })),
+			source: Type.Optional(Type.String({ description: 'GitHub "owner/repo" (for install_web).' })),
+			skillId: Type.Optional(Type.String({ description: "Skill id inside source repo (for install_web)." })),
+			assignToProject: Type.Optional(Type.String({ description: "Optional project key to assign the skill to." })),
+			assignToLabel: Type.Optional(Type.String({ description: "Optional composable label slug to assign the skill to." })),
+			ref: Type.Optional(Type.String({ description: 'Pack id or "packId/skillName" reference (for assign).' })),
+			proposalId: Type.Optional(Type.String({ description: "Proposal id (for apply_proposal / dismiss_proposal)." })),
+			limit: Type.Optional(Type.Number({ description: "Max web search results." })),
+		}),
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			const r = await ask(ctx, { action: "skills", ...params });
+			return text(JSON.stringify(r, null, 2));
+		},
+	});
 }
