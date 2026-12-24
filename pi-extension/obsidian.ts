@@ -250,4 +250,42 @@ export default function (pi: ExtensionAPI) {
 			return text(JSON.stringify({ activeProject: r.activeProject, catalog: r.catalog, projects: r.projects }, null, 2));
 		},
 	});
+
+	pi.registerTool({
+		name: "obsidian_conversations",
+		label: "Project conversations",
+		description:
+			"List active and archived conversations in the current project (or another project / 'all'), search across conversation digests and raw Pi/Agy transcripts, or read paginated turns from a specific conversation.",
+		promptSnippet: "Inspect sibling active chats and search/read archived project conversations",
+		promptGuidelines: [
+			"Use obsidian_conversations(mode='list') to check active sibling chats and archived conversations in the current project.",
+			"Use obsidian_conversations(mode='search', query=...) to locate prior decisions or discussions, then mode='read' with the returned id to inspect exact turns.",
+		],
+		parameters: Type.Object({
+			mode: Type.Optional(
+				Type.Union([Type.Literal("list"), Type.Literal("search"), Type.Literal("read")], {
+					description: '"list" to inspect active & archived conversations, "search" to find relevant chats, or "read" to inspect turns of one conversation.',
+				}),
+			),
+			status: Type.Optional(
+				Type.Union([Type.Literal("active"), Type.Literal("archived"), Type.Literal("all")], {
+					description: 'Filter by status (default "all").',
+				}),
+			),
+			project: Type.Optional(
+				Type.String({
+					description: 'Optional project key or display name, or "all"/"*" for cross-project lookup. Defaults to the current chat\'s project.',
+				}),
+			),
+			query: Type.Optional(Type.String({ description: 'Search keywords (required when mode is "search").' })),
+			includeTranscripts: Type.Optional(Type.Boolean({ description: "Also scan raw transcripts on disk when searching (default true)." })),
+			id: Type.Optional(Type.String({ description: 'Conversation ref/id returned by list or search (required when mode is "read").' })),
+			offset: Type.Optional(Type.Number({ description: "Start turn offset when reading (default 0)." })),
+			limit: Type.Optional(Type.Number({ description: "Max conversations (list/search) or turns (read)." })),
+		}),
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			const r = await ask(ctx, { action: "conversations", ...params });
+			return text(JSON.stringify(r, null, 2));
+		},
+	});
 }

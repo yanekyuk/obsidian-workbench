@@ -77,6 +77,7 @@ import {
 
 const STICK_TO_BOTTOM_PX = 48;
 const MCP_RECHECK_MS = 30_000;
+let nextChatTabSeq = 0;
 
 // pi's built-in slash commands exist only in its terminal UI and are not sent over RPC
 // (get_commands leaves them out), so the ones worth having are provided here.
@@ -147,6 +148,7 @@ type ActiveSubagent = SubagentInfo;
 // One tab of the chat panel: a conversation with its own pi process, transcript and composer.
 // Tabs that aren't on screen keep running; the panel shows one at a time.
 export class ChatSession {
+	readonly tabId = `tab-${++nextChatTabSeq}`;
 	readonly el: HTMLElement;
 	readonly backend: AgentBackend;
 	readonly target: ExecutionTarget;
@@ -441,24 +443,36 @@ export class ChatSession {
 		});
 	}
 
+	get isTitleLocked(): boolean {
+		return this.titleManuallyLocked;
+	}
+
+	getTurnExcerpts(): ConversationTurnExcerpt[] {
+		return [...this.turnExcerpts];
+	}
+
+	async captureTurnExcerpts(): Promise<ConversationTurnExcerpt[]> {
+		if (this.turnExcerpts.length) return [...this.turnExcerpts];
+		if (!this.client.running) return [];
+		const messages = await this.client.getMessages().catch(() => [] as AgentMessage[]);
+		const turns = messages
+			.filter((m): m is UserMessage | AssistantMessage => m.role === "user" || m.role === "assistant")
+			.map((m) => ({
+				role: m.role,
+				text: m.role === "user" ? splitContext(contentText(m.content)).text : contentText(m.content),
+			}))
+			.filter((t) => Boolean(t.text.trim()));
+		if (turns.length) this.turnExcerpts = turns;
+		return [...turns];
+	}
+
 	async syncMemoryNow(force = false): Promise<boolean> {
 		this.clearMemoryIdleTimer();
 		if (!this.plugin.settings.projectMemoryEnabled && !force) return false;
 		const sessionFile = this.heldSessionFile;
 		if (!sessionFile || !this.hasConversation) return false;
 
-		let turns = [...this.turnExcerpts];
-		if (!turns.length && this.client.running) {
-			const messages = await this.client.getMessages().catch(() => [] as AgentMessage[]);
-			turns = messages
-				.filter((m): m is UserMessage | AssistantMessage => m.role === "user" || m.role === "assistant")
-				.map((m) => ({
-					role: m.role,
-					text: m.role === "user" ? splitContext(contentText(m.content)).text : contentText(m.content),
-				}))
-				.filter((t) => Boolean(t.text.trim()));
-			this.turnExcerpts = turns;
-		}
+		const turns = await this.captureTurnExcerpts();
 		if (!turns.length) return false;
 		if (!force && turns.length <= this.lastMemorySyncedCount) return false;
 
@@ -1448,7 +1462,13 @@ export class ChatSession {
 				this.modeState = this.plugin.seedModeStateForProject(requestedProject ?? this.effectiveProjectScope());
 			}
 			this.renderModePill();
-			await this.client.start(await this.plugin.buildSpawnOptions(target, this.backend, this.target, this.modeState));
+			await this.client.start(
+				await this.plugin.buildSpawnOptions(target, this.backend, this.target, this.modeState, {
+					tabId: this.tabId,
+					project: requestedProject ?? this.effectiveProjectScope(),
+					sessionFile: target,
+				}),
+			);
 			this.lastAppliedModeSig = this.plugin.resolveModeForTab(this.modeState, this.backend).signature;
 			this.pendingModeApply = false;
 			this.renderModePill();
@@ -2994,7 +3014,19 @@ export class ChatSession {
 		// act (see browser.ts and obsidianControl.ts).
 		const control = req.title === BROWSER_CHANNEL ? this.plugin.browser : req.title === OBSIDIAN_CHANNEL ? this.plugin.obsidian : null;
 		if (req.method === "input" && control) {
-			void control.handle(req.placeholder).then((value) => {
+			const caller =
+				req.title === OBSIDIAN_CHANNEL
+					? {
+							project: this.project,
+							sessionFile: this.heldSessionFile,
+							target: this.target,
+							tabId: this.tabId,
+						}
+					: undefined;
+			void (req.title === OBSIDIAN_CHANNEL
+				? this.plugin.obsidian.handle(req.placeholder, caller)
+				: control.handle(req.placeholder)
+			).then((value) => {
 				if (this.client.running) this.client.respondToUi(req.id, { value });
 			});
 			return;

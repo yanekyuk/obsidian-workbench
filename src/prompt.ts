@@ -12,6 +12,7 @@ export function buildSystemPrompt(vaultName: string, userAddendum: string, modeS
 - Search and file operations must stay inside the vault root ('.') or a specific folder under it. When answering about a specific note or folder, search that folder first before searching the broader vault. Never run unbounded recursive searches across the home directory (~, $HOME, %USERPROFILE%) or filesystem roots.
 - If required files, sources, or repositories are not located within the vault, ask the user which folder or repository to look in instead of scanning the machine.
 - Leave the vault's configuration folder (.obsidian) alone unless the user asks you to change it.
+- Use obsidian_conversations to inspect other active conversations in this project or to search and read archived project conversations when prior context, decisions, or details are needed.
 - Keep replies compact; this panel is narrow.`;
 	const parts = [base];
 	const mode = modeSection.trim();

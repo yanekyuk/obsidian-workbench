@@ -1,4 +1,5 @@
 import * as obsidian from "obsidian";
+import type { ConversationsRequest, ObsidianCallerContext } from "../obsidianControl";
 import type { ConversationTurnExcerpt, ProjectMemory, ProjectTaskStatus } from "../projectMemory";
 import type { BriefSuggestion } from "../conversationBriefs";
 import type { ModeDefaults, PackCatalog } from "../modes";
@@ -209,8 +210,25 @@ export class PiRemoteClient {
 		turns: ConversationTurnExcerpt[];
 		messageCount: number;
 		titleLocked?: boolean;
+		archiving?: boolean;
+		force?: boolean;
 	}): Promise<{ title?: string; memory?: ProjectMemory | null }> {
 		return await this.call<{ title?: string; memory?: ProjectMemory | null }>("sync_conversation_memory", opts);
+	}
+
+	async archiveSession(opts: {
+		sessionFile: string;
+		projectKey?: string | null;
+		backend: AgentBackend;
+		title: string;
+		turns?: ConversationTurnExcerpt[];
+		titleLocked?: boolean;
+	}): Promise<{ ok: boolean }> {
+		return await this.call<{ ok: boolean }>("archive_session", opts);
+	}
+
+	async queryConversations(request: ConversationsRequest, caller?: ObsidianCallerContext): Promise<Record<string, unknown>> {
+		return await this.call<Record<string, unknown>>("query_conversations", { request, caller });
 	}
 
 	buildSpawnOptions(

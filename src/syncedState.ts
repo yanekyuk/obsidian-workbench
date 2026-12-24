@@ -33,6 +33,8 @@ export interface SyncedWorkbenchState {
 	acpSessionTitles: Record<string, StampedValue<string | null>>;
 	/** Keyed by normalizeSessionRef(sessionFile) -> execution host name (e.g. "yanek-desktop"). */
 	sessionHosts: Record<string, StampedValue<string | null>>;
+	/** Keyed by normalizeSessionRef(sessionFile) -> true when archived/hidden from UI (false = unarchived tombstone). */
+	archivedSessions: Record<string, StampedValue<boolean>>;
 	/** Non-secret host registry so clients can recognize host names and optionally prefill URLs. */
 	knownHosts: Record<string, KnownHostEntry>;
 }
@@ -46,6 +48,7 @@ export function createEmptySyncedState(): SyncedWorkbenchState {
 		sessionProjects: {},
 		acpSessionTitles: {},
 		sessionHosts: {},
+		archivedSessions: {},
 		knownHosts: {},
 	};
 }
@@ -78,6 +81,32 @@ function normalizeStampedStringMap(
 		const existing = out[nk];
 		if (!existing || updatedAt > existing.updatedAt) {
 			out[nk] = device ? { value, updatedAt, device } : { value, updatedAt };
+		}
+	}
+	return out;
+}
+
+function normalizeStampedBoolMap(
+	raw: unknown,
+	normalizeKey: (k: string) => string,
+): Record<string, StampedValue<boolean>> {
+	const out: Record<string, StampedValue<boolean>> = {};
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+	for (const [k, entry] of Object.entries(raw as Record<string, unknown>)) {
+		const nk = normalizeKey(k);
+		if (!nk) continue;
+		if (typeof entry === "boolean") {
+			out[nk] = { value: entry, updatedAt: 1 };
+			continue;
+		}
+		if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+		const obj = entry as Record<string, unknown>;
+		if (typeof obj.value !== "boolean") continue;
+		const updatedAt = typeof obj.updatedAt === "number" && Number.isFinite(obj.updatedAt) ? obj.updatedAt : 0;
+		const device = typeof obj.device === "string" ? normalizeHostName(obj.device) : "";
+		const existing = out[nk];
+		if (!existing || updatedAt > existing.updatedAt) {
+			out[nk] = device ? { value: obj.value, updatedAt, device } : { value: obj.value, updatedAt };
 		}
 	}
 	return out;
@@ -117,6 +146,7 @@ export function normalizeSyncedState(raw: unknown): SyncedWorkbenchState {
 			(v) => v.trim() || null,
 		),
 		sessionHosts: normalizeStampedStringMap(obj.sessionHosts, normalizeSessionRef, (v) => normalizeHostName(v) || null),
+		archivedSessions: normalizeStampedBoolMap(obj.archivedSessions, normalizeSessionRef),
 		knownHosts: normalizeKnownHosts(obj.knownHosts),
 	};
 }
@@ -144,6 +174,34 @@ function mergeStampedMap(
 				(va.value === null && vb.value !== null) ||
 				(Boolean(va.value) === Boolean(vb.value) &&
 					`${vb.device ?? ""}:${vb.value ?? ""}` > `${va.device ?? ""}:${va.value ?? ""}`);
+			out[key] = { ...(preferB ? vb : va) };
+		}
+	}
+	return out;
+}
+
+function mergeStampedBoolMap(
+	a: Record<string, StampedValue<boolean>>,
+	b: Record<string, StampedValue<boolean>>,
+): Record<string, StampedValue<boolean>> {
+	const out: Record<string, StampedValue<boolean>> = {};
+	const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+	for (const key of keys) {
+		const va = a[key];
+		const vb = b[key];
+		if (!va) {
+			out[key] = { ...vb };
+		} else if (!vb) {
+			out[key] = { ...va };
+		} else if (vb.updatedAt > va.updatedAt) {
+			out[key] = { ...vb };
+		} else if (va.updatedAt > vb.updatedAt) {
+			out[key] = { ...va };
+		} else {
+			// Deterministic tie-breaker: prefer value === true (archived), then lexicographically higher device.
+			const preferB =
+				(!va.value && vb.value) ||
+				(va.value === vb.value && (vb.device ?? "") > (va.device ?? ""));
 			out[key] = { ...(preferB ? vb : va) };
 		}
 	}
@@ -207,10 +265,11 @@ export function mergeSyncedStates(localRaw: SyncedWorkbenchState, incomingRaw: S
 	const sessionProjects = mergeStampedMap(a.sessionProjects, b.sessionProjects);
 	const acpSessionTitles = mergeStampedMap(a.acpSessionTitles, b.acpSessionTitles);
 	const sessionHosts = mergeStampedMap(a.sessionHosts, b.sessionHosts);
+	const archivedSessions = mergeStampedBoolMap(a.archivedSessions, b.archivedSessions);
 	const knownHosts = mergeKnownHosts(a.knownHosts, b.knownHosts);
 
 	let maxTs = Math.max(a.updatedAt, b.updatedAt, projectCatalogUpdatedAt);
-	for (const map of [sessionProjects, acpSessionTitles, sessionHosts]) {
+	for (const map of [sessionProjects, acpSessionTitles, sessionHosts, archivedSessions]) {
 		for (const entry of Object.values(map)) {
 			if (entry.updatedAt > maxTs) maxTs = entry.updatedAt;
 		}
@@ -227,6 +286,7 @@ export function mergeSyncedStates(localRaw: SyncedWorkbenchState, incomingRaw: S
 		sessionProjects,
 		acpSessionTitles,
 		sessionHosts,
+		archivedSessions,
 		knownHosts,
 	};
 }
@@ -302,6 +362,39 @@ export function sessionHostsFromSyncedState(state: SyncedWorkbenchState): Record
 		if (entry.value) out[ref] = entry.value;
 	}
 	return out;
+}
+
+export function archivedSessionsFromSyncedState(state: SyncedWorkbenchState): Set<string> {
+	const out = new Set<string>();
+	for (const [ref, entry] of Object.entries(state.archivedSessions ?? {})) {
+		if (entry?.value) {
+			const norm = normalizeSessionRef(ref);
+			if (norm) out.add(norm);
+		}
+	}
+	return out;
+}
+
+export function setSyncedSessionArchived(
+	state: SyncedWorkbenchState,
+	sessionFile: string,
+	archived: boolean,
+	now = Date.now(),
+	device?: string,
+): SyncedWorkbenchState {
+	const ref = normalizeSessionRef(sessionFile);
+	if (!ref) return state;
+	const prev = state.archivedSessions?.[ref];
+	const ts = Math.max(now, (prev?.updatedAt ?? 0) + 1);
+	const dev = normalizeHostName(device) || undefined;
+	return {
+		...state,
+		updatedAt: Math.max(state.updatedAt, ts),
+		archivedSessions: {
+			...(state.archivedSessions ?? {}),
+			[ref]: dev ? { value: archived, updatedAt: ts, device: dev } : { value: archived, updatedAt: ts },
+		},
+	};
 }
 
 export function setSyncedProjectCatalog(

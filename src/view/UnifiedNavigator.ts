@@ -50,6 +50,7 @@ export interface UnifiedNavigatorHost {
 	organizeProjects(): void;
 	selectTab(tab: ChatSession): void;
 	closeTab(tab: ChatSession): void;
+	archiveTab(tab: ChatSession): void;
 	reloadTab(tab: ChatSession): void;
 	moveTabProject(tab: ChatSession): void;
 	newTab(backend?: AgentBackend, project?: string | null, target?: ExecutionTarget): void;
@@ -57,7 +58,7 @@ export interface UnifiedNavigatorHost {
 	renameSession(session: SessionSummary): void;
 	setSessionProject(session: SessionSummary): void;
 	duplicateSession(session: SessionSummary): void;
-	deleteSession(session: SessionSummary): void;
+	archiveSession(session: SessionSummary): void;
 }
 
 function relativeTime(ts: number): string {
@@ -688,6 +689,12 @@ export class UnifiedNavigator {
 		};
 		addAct("folder-input", "Move chat to project", () => this.host.moveTabProject(tab));
 		addAct("refresh-cw", `Reload ${tab.backendLabel}`, () => this.host.reloadTab(tab));
+		if (tab.heldSessionFile || !tab.isEmpty) {
+			addAct("archive", "Archive conversation", () => {
+				this.host.archiveTab(tab);
+				this.render();
+			});
+		}
 		addAct("x", "Close tab", () => {
 			this.host.closeTab(tab);
 			this.render();
@@ -715,7 +722,18 @@ export class UnifiedNavigator {
 		if (session.host) metaParts.push(session.host);
 		main.createDiv({ cls: "pi-nav-chat-sub", text: metaParts.filter(Boolean).join(" · ") });
 
-		const moreBtn = row.createEl("button", {
+		const actions = row.createDiv({ cls: "pi-nav-chat-actions" });
+		const archiveBtn = actions.createEl("button", {
+			cls: "clickable-icon pi-nav-icon-btn",
+			attr: { type: "button", "aria-label": "Archive conversation" },
+		});
+		setIcon(archiveBtn, "archive");
+		archiveBtn.addEventListener("click", (evt) => {
+			evt.stopPropagation();
+			this.host.archiveSession(session);
+		});
+
+		const moreBtn = actions.createEl("button", {
 			cls: "clickable-icon pi-nav-icon-btn pi-nav-chat-more",
 			attr: { type: "button", "aria-label": "Session actions" },
 		});
@@ -729,7 +747,7 @@ export class UnifiedNavigator {
 				menu.addItem((i) => i.setTitle("Duplicate").setIcon("copy").onClick(() => this.host.duplicateSession(session)));
 			}
 			menu.addSeparator();
-			menu.addItem((i) => i.setTitle("Move to trash").setIcon("trash-2").onClick(() => this.host.deleteSession(session)));
+			menu.addItem((i) => i.setTitle("Archive").setIcon("archive").onClick(() => this.host.archiveSession(session)));
 			menu.showAtMouseEvent(evt);
 		});
 

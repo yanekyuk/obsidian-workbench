@@ -42,7 +42,7 @@ export { scopeModels } from ${JSON.stringify(join(root, "src/models.ts"))};
 export { backendLabel } from ${JSON.stringify(join(root, "src/rpc/AgentClient.ts"))};
 export { savedTabsFrom, panelsIn } from ${JSON.stringify(join(root, "src/view/savedTabs.ts"))};
 export { splitTitle, markdownOf } from ${JSON.stringify(join(root, "src/view/writeBack.ts"))};
-export { commandAllowed } from ${JSON.stringify(join(root, "src/obsidianControl.ts"))};
+export { commandAllowed, ObsidianControl } from ${JSON.stringify(join(root, "src/obsidianControl.ts"))};
 export { snapshotBefore, snapshotAfter, unchangedSince } from ${JSON.stringify(join(root, "src/view/revert.ts"))};
 export { transcriptMarkdown } from ${JSON.stringify(join(root, "src/exportNote.ts"))};
 export { resolveLinked, sessionDirs } from ${JSON.stringify(join(root, "src/noteLink.ts"))};
@@ -52,7 +52,7 @@ export { DEFAULT_SHELL_TIMEOUT_SECONDS, TREE_COMMAND } from ${JSON.stringify(joi
 export { SearchIndex } from ${JSON.stringify(join(root, "src/search/SearchIndex.ts"))};
 export { default as trimToolOutput } from ${JSON.stringify(join(root, "pi-extension/trim-tool-output.ts"))};
 export { lineHash, formatHashlines, applyHashlineEdits } from ${JSON.stringify(join(root, "pi-extension/hashline.ts"))};
-export { capMcpText } from ${JSON.stringify(join(root, "src/mcpBridge.ts"))};
+export { capMcpText, ObsidianMcpBridge } from ${JSON.stringify(join(root, "src/mcpBridge.ts"))};
 export { extractTouchedPath, runVerifyCommand, formatVerifyRetryPrompt, LoopGuard, appendFriction, buildRetroPrompt, buildHandoffPrompt, buildEvaluatorPrompt } from ${JSON.stringify(join(root, "src/harness.ts"))};
 export { parseTranscript, isTranscriptFinished, parentTranscriptReceivedFrom, findSubagentConversationIdInParent, resolveSubagentTranscriptPath, checkSubagentFinished } from ${JSON.stringify(join(root, "src/view/SubagentModal.ts"))};
 export { AcpClient, classifyAcpCommands, formatUnifiedDiff, buildPriorConversationContext } from ${JSON.stringify(join(root, "src/rpc/AcpClient.ts"))};
@@ -61,11 +61,12 @@ export { commandItemsOf, filterCommandItems } from ${JSON.stringify(join(root, "
 export { PiRemoteServer } from ${JSON.stringify(join(root, "src/remote/server.ts"))};
 export { PiRemoteClient } from ${JSON.stringify(join(root, "src/remote/client.ts"))};
 export { DEFAULT_SERVER_PORT, generateServerToken, tokensMatch, normalizeHttpUrl, normalizeWsUrl } from ${JSON.stringify(join(root, "src/remote/ws.ts"))};
-export { DEFAULT_PROJECT_CATALOG, normalizeProjectCatalog, applyProjectCatalogPatch, canonicalProjectKey, sameProject, projectDisplayName, isProjectLoaded, isProjectHidden, projectGroupOf, projectLabelsOf, allKnownProjectLabels, normalizeLabelSlug, splitLegacyGroupToLabels, resolveSessionProject, inheritSessionProjectEntry, renameProjectKeyInSettings, buildOrganizeProjectsPrompt, extractProjectBrief } from ${JSON.stringify(join(root, "src/projectScope.ts"))};
+export { DEFAULT_PROJECT_CATALOG, normalizeProjectCatalog, applyProjectCatalogPatch, canonicalProjectKey, sameProject, projectDisplayName, isProjectLoaded, isProjectHidden, projectGroupOf, projectLabelsOf, allKnownProjectLabels, normalizeLabelSlug, splitLegacyGroupToLabels, resolveSessionProject, inheritSessionProjectEntry, renameProjectKeyInSettings, buildOrganizeProjectsPrompt, extractProjectBrief, listProjectOptions } from ${JSON.stringify(join(root, "src/projectScope.ts"))};
 export { createEmptyProjectMemory, projectMemorySlug, serializeProjectMemory, parseProjectMemory, summarizeProjectMemory, formatProjectMemoryContext, buildProjectMemoryPromptInput, parseProjectMemoryUpdateResponse, applyProjectMemoryUpdate, buildPiMemoryArgs, buildAgyMemoryArgs } from ${JSON.stringify(join(root, "src/projectMemory.ts"))};
+export { conversationIndexSlug, conversationIndexPath, readConversationIndex, writeConversationIndex, listAllConversationIndexes, upsertConversationIndexEntry, moveConversationIndexEntry, buildFallbackDigest, extractAgyUserRequestText, readPiTranscriptTurns, readAgyTranscriptTurns, readSessionTranscriptTurns, normalizeSearchText, searchConversationEntries, paginateTranscriptTurns } from ${JSON.stringify(join(root, "src/conversationIndex.ts"))};
 export { extractIntentLine } from ${JSON.stringify(join(root, "src/view/blocks.ts"))};
 export { pickIdleTabsToUnload } from ${JSON.stringify(join(root, "src/view/idleReaper.ts"))};
-export { createEmptySyncedState, normalizeSyncedState, mergeSyncedStates, seedSyncedStateFromLegacy, projectMapFromSyncedState, acpTitlesFromSyncedState, sessionHostsFromSyncedState, setSyncedProjectCatalog, setSyncedSessionProject, setSyncedAcpTitle, setSyncedSessionHost, upsertKnownHost } from ${JSON.stringify(join(root, "src/syncedState.ts"))};
+export { createEmptySyncedState, normalizeSyncedState, mergeSyncedStates, seedSyncedStateFromLegacy, projectMapFromSyncedState, acpTitlesFromSyncedState, sessionHostsFromSyncedState, archivedSessionsFromSyncedState, setSyncedProjectCatalog, setSyncedSessionProject, setSyncedAcpTitle, setSyncedSessionHost, setSyncedSessionArchived, upsertKnownHost } from ${JSON.stringify(join(root, "src/syncedState.ts"))};
 export { buildBriefSuggestionInput, buildContinuePrompt, buildPolishBriefPrompt, extractBriefContinuationInfo, extractBriefContinuationTitle, formatBriefContinuationTitle, inferBriefDraft, parseBriefSuggestionResponse, stripContinuationTimestamp } from ${JSON.stringify(join(root, "src/conversationBriefs.ts"))};
 export { buildAgySuggestArgs, buildPiSuggestArgs, extractAgyPrintOutput, extractPiJsonOutput } from ${JSON.stringify(join(root, "src/briefSuggest.ts"))};`,
 );
@@ -83,7 +84,7 @@ const obsidianStub = {
 };
 const outfile = join(work, "bundle.mjs");
 await esbuild.build({ entryPoints: [entry], bundle: true, platform: "node", format: "esm", outfile, logLevel: "error", plugins: [obsidianStub, bundledFiles] });
-const { PiRpcClient, Requirements, resolveEnv, sharedPiEnvironment, environmentForShell, DEFAULT_SETTINGS, listSessions, isInternalSessionTitle, splitHeader, splitPreviews, parseOptions, parseMultiSelect, parseElicitationFields, parsePiList, findRequired, manualInstallCommands, REQUIRED_PACKAGES, SKILLS_PACKAGE, OBSIDIAN_SKILLS, tasksFrom, TOOL_RENDERERS, vaultMcpServers, probeMcp, unusableMcpServers, hasLegacyMcpCommand, summarize, scopeModels, backendLabel, savedTabsFrom, panelsIn, extractBundledFiles, USER_AGENT_DIR, HARNESS_AGENT_DIR, prepareAgentDir, sessionDirFor, vaultSessionDirFor, migratePiSessionsToVault, disabled, enabled, isDisabled, loadsAllSkills, readPackageEntries, replacePackageEntry, splitTitle, markdownOf, commandAllowed, snapshotBefore, snapshotAfter, unchangedSince, transcriptMarkdown, resolveLinked, sessionDirs, activeBranchesOf, activePathOf, branchTurnsOf, cleanBranchSummary, entryIdOf, BRANCH_ANCHOR_TYPE, BRANCH_START_TYPE, buildSystemPrompt, extractProjectScope, lastInjectedProjectFromMessages, planProjectScopeInjection, DEFAULT_SHELL_TIMEOUT_SECONDS, TREE_COMMAND, rewordMessage, splitContext, withContext, SearchIndex, trimToolOutput, lineHash, formatHashlines, applyHashlineEdits, capMcpText, extractTouchedPath, runVerifyCommand, formatVerifyRetryPrompt, LoopGuard, appendFriction, buildRetroPrompt, buildHandoffPrompt, buildEvaluatorPrompt, parseTranscript, isTranscriptFinished, parentTranscriptReceivedFrom, findSubagentConversationIdInParent, resolveSubagentTranscriptPath, checkSubagentFinished, AcpClient, classifyAcpCommands, loadPackCatalog, parseProjectModeFrontmatter, seedTabModeState, resolveProjectTabModeState, computeProjectSkillOverride, setTabMode, togglePackInState, toggleSkillInState, resolveModeRuntime, formatModeDeltaBlock, packSkillsAsSlashCommands, parseModeCommand, describeModePill, commandItemsOf, filterCommandItems, formatUnifiedDiff, buildPriorConversationContext, PiRemoteServer, PiRemoteClient, DEFAULT_SERVER_PORT, generateServerToken, tokensMatch, normalizeHttpUrl, normalizeWsUrl, DEFAULT_PROJECT_CATALOG, normalizeProjectCatalog, applyProjectCatalogPatch, canonicalProjectKey, sameProject, projectDisplayName, isProjectLoaded, isProjectHidden, projectGroupOf, projectLabelsOf, allKnownProjectLabels, normalizeLabelSlug, splitLegacyGroupToLabels, resolveSessionProject, inheritSessionProjectEntry, renameProjectKeyInSettings, buildOrganizeProjectsPrompt, extractProjectBrief, createEmptyProjectMemory, projectMemorySlug, serializeProjectMemory, parseProjectMemory, summarizeProjectMemory, formatProjectMemoryContext, buildProjectMemoryPromptInput, parseProjectMemoryUpdateResponse, applyProjectMemoryUpdate, buildPiMemoryArgs, buildAgyMemoryArgs, extractIntentLine, pickIdleTabsToUnload, createEmptySyncedState, normalizeSyncedState, mergeSyncedStates, seedSyncedStateFromLegacy, projectMapFromSyncedState, acpTitlesFromSyncedState, sessionHostsFromSyncedState, setSyncedProjectCatalog, setSyncedSessionProject, setSyncedAcpTitle, setSyncedSessionHost, upsertKnownHost, buildBriefSuggestionInput, buildContinuePrompt, buildPolishBriefPrompt, extractBriefContinuationInfo, extractBriefContinuationTitle, formatBriefContinuationTitle, inferBriefDraft, parseBriefSuggestionResponse, stripContinuationTimestamp, buildAgySuggestArgs, buildPiSuggestArgs, extractAgyPrintOutput, extractPiJsonOutput } =
+const { PiRpcClient, Requirements, resolveEnv, sharedPiEnvironment, environmentForShell, DEFAULT_SETTINGS, listSessions, isInternalSessionTitle, splitHeader, splitPreviews, parseOptions, parseMultiSelect, parseElicitationFields, parsePiList, findRequired, manualInstallCommands, REQUIRED_PACKAGES, SKILLS_PACKAGE, OBSIDIAN_SKILLS, tasksFrom, TOOL_RENDERERS, vaultMcpServers, probeMcp, unusableMcpServers, hasLegacyMcpCommand, summarize, scopeModels, backendLabel, savedTabsFrom, panelsIn, extractBundledFiles, USER_AGENT_DIR, HARNESS_AGENT_DIR, prepareAgentDir, sessionDirFor, vaultSessionDirFor, migratePiSessionsToVault, disabled, enabled, isDisabled, loadsAllSkills, readPackageEntries, replacePackageEntry, splitTitle, markdownOf, commandAllowed, ObsidianControl, snapshotBefore, snapshotAfter, unchangedSince, transcriptMarkdown, resolveLinked, sessionDirs, activeBranchesOf, activePathOf, branchTurnsOf, cleanBranchSummary, entryIdOf, BRANCH_ANCHOR_TYPE, BRANCH_START_TYPE, buildSystemPrompt, extractProjectScope, lastInjectedProjectFromMessages, planProjectScopeInjection, DEFAULT_SHELL_TIMEOUT_SECONDS, TREE_COMMAND, rewordMessage, splitContext, withContext, SearchIndex, trimToolOutput, lineHash, formatHashlines, applyHashlineEdits, capMcpText, ObsidianMcpBridge, extractTouchedPath, runVerifyCommand, formatVerifyRetryPrompt, LoopGuard, appendFriction, buildRetroPrompt, buildHandoffPrompt, buildEvaluatorPrompt, parseTranscript, isTranscriptFinished, parentTranscriptReceivedFrom, findSubagentConversationIdInParent, resolveSubagentTranscriptPath, checkSubagentFinished, AcpClient, classifyAcpCommands, loadPackCatalog, parseProjectModeFrontmatter, seedTabModeState, resolveProjectTabModeState, computeProjectSkillOverride, setTabMode, togglePackInState, toggleSkillInState, resolveModeRuntime, formatModeDeltaBlock, packSkillsAsSlashCommands, parseModeCommand, describeModePill, commandItemsOf, filterCommandItems, formatUnifiedDiff, buildPriorConversationContext, PiRemoteServer, PiRemoteClient, DEFAULT_SERVER_PORT, generateServerToken, tokensMatch, normalizeHttpUrl, normalizeWsUrl, DEFAULT_PROJECT_CATALOG, normalizeProjectCatalog, applyProjectCatalogPatch, canonicalProjectKey, sameProject, projectDisplayName, isProjectLoaded, isProjectHidden, projectGroupOf, projectLabelsOf, allKnownProjectLabels, normalizeLabelSlug, splitLegacyGroupToLabels, resolveSessionProject, inheritSessionProjectEntry, renameProjectKeyInSettings, buildOrganizeProjectsPrompt, extractProjectBrief, listProjectOptions, createEmptyProjectMemory, projectMemorySlug, serializeProjectMemory, parseProjectMemory, summarizeProjectMemory, formatProjectMemoryContext, buildProjectMemoryPromptInput, parseProjectMemoryUpdateResponse, applyProjectMemoryUpdate, buildPiMemoryArgs, buildAgyMemoryArgs, conversationIndexSlug, conversationIndexPath, readConversationIndex, writeConversationIndex, listAllConversationIndexes, upsertConversationIndexEntry, moveConversationIndexEntry, buildFallbackDigest, extractAgyUserRequestText, readPiTranscriptTurns, readAgyTranscriptTurns, readSessionTranscriptTurns, normalizeSearchText, searchConversationEntries, paginateTranscriptTurns, extractIntentLine, pickIdleTabsToUnload, createEmptySyncedState, normalizeSyncedState, mergeSyncedStates, seedSyncedStateFromLegacy, projectMapFromSyncedState, acpTitlesFromSyncedState, sessionHostsFromSyncedState, archivedSessionsFromSyncedState, setSyncedProjectCatalog, setSyncedSessionProject, setSyncedAcpTitle, setSyncedSessionHost, setSyncedSessionArchived, upsertKnownHost, buildBriefSuggestionInput, buildContinuePrompt, buildPolishBriefPrompt, extractBriefContinuationInfo, extractBriefContinuationTitle, formatBriefContinuationTitle, inferBriefDraft, parseBriefSuggestionResponse, stripContinuationTimestamp, buildAgySuggestArgs, buildPiSuggestArgs, extractAgyPrintOutput, extractPiJsonOutput } =
 	await import(pathToFileURL(outfile).href);
 
 const withPrompt = process.argv.includes("--prompt");
@@ -2876,4 +2877,316 @@ rl.on("line", (line) => {
 		acpFiltered.length === 1 && acpFiltered[0]?.path === "acp:real-1",
 		"sessions: AcpClient.listSessions excludes internal background Agy helper sessions",
 	);
+
+	// 6. Archived sessions synced state, project counts exclusion, and conversationDigest parsing
+	let archA = createEmptySyncedState();
+	archA = setSyncedSessionArchived(archA, "/vault/.pi/sessions/pi-1.jsonl", true, 1000, "desktop");
+	archA = setSyncedSessionArchived(archA, "acp:tie-1", false, 2000, "desktop");
+	let archB = normalizeSyncedState({
+		archivedSessions: {
+			"acp:tie-1": { value: true, updatedAt: 2000, device: "mobile" },
+			"pi-1.jsonl": { value: false, updatedAt: 900, device: "mobile" },
+			"acp:only-b": true,
+		},
+	});
+	const archMerged = mergeSyncedStates(archA, archB);
+	const archSet = archivedSessionsFromSyncedState(archMerged);
+	check(
+		archSet.has("pi-1.jsonl") &&
+			archSet.has("acp:tie-1") &&
+			archSet.has("acp:only-b") &&
+			archMerged.updatedAt >= 2000,
+		"syncedState: archivedSessions normalizes booleans, merges LWW, and breaks ties in favor of archived",
+	);
+
+	const fakeVaultApp = {
+		vault: {
+			getMarkdownFiles: () => [],
+			getAbstractFileByPath: () => null,
+		},
+		metadataCache: {
+			getFirstLinkpathDest: () => null,
+			getFileCache: () => null,
+		},
+	};
+	const countedProjects = listProjectOptions(fakeVaultApp, {
+		conversationsFolder: "Conversations",
+		sessionProjects: {
+			"pi-1.jsonl": "[[Projects/Alpha]]",
+			"pi-2.jsonl": "[[Projects/Alpha]]",
+			"acp:only-b": "[[Projects/Alpha]]",
+		},
+		archivedSessions: archSet,
+		briefs: [],
+	});
+	const alphaOpt = countedProjects.find((p) => sameProject(p.key, "[[Projects/Alpha]]"));
+	check(
+		alphaOpt?.count === 1,
+		"projectScope: listProjectOptions excludes archived sessions from project counts",
+		`count=${alphaOpt?.count}`,
+	);
+
+	const digestParsed = parseProjectMemoryUpdateResponse(
+		JSON.stringify({
+			conversationTitle: "Archive Pipeline Design",
+			tasks: [{ text: "Build archive index", status: "done" }],
+			knowledge: ["Raw transcripts stay on disk"],
+			deadEnds: ["User-visible archive drawer"],
+			conversationDigest: {
+				summary: "Designed archive-only workflow feeding digests into .agent-workbench/conversations/.",
+				decisions: ["Hide archived chats completely from Navigator UI"],
+				topics: ["Archive", "Memory"],
+				filesTouched: ["src/conversationIndex.ts", "src/main.ts"],
+			},
+		}),
+	);
+	const archivePrompt = buildProjectMemoryPromptInput({
+		project: "[[Projects/Agent Workbench]]",
+		currentMemory: reparsed,
+		currentTitle: "Archive design",
+		titleLocked: false,
+		newTurns: [{ role: "user", text: "Let's archive it." }],
+		archiving: true,
+		existingDigest: { summary: "Old summary", topics: ["archive"] },
+	});
+	const legacyNoDigest = parseProjectMemoryUpdateResponse('{"conversationTitle":"No Digest Thread"}');
+	check(
+		digestParsed?.conversationDigest?.summary?.includes(".agent-workbench/conversations/") &&
+			digestParsed.conversationDigest.topics?.includes("archive") &&
+			digestParsed.conversationDigest.decisions?.[0]?.includes("Hide archived") &&
+			archivePrompt.includes("Lifecycle: ARCHIVING") &&
+			archivePrompt.includes("Old summary") &&
+			legacyNoDigest?.conversationTitle === "No Digest Thread" &&
+			legacyNoDigest.conversationDigest === undefined,
+		"projectMemory: parses conversationDigest, includes ARCHIVING cue, and preserves backwards compatibility",
+	);
+
+	// 7. Conversation index CRUD, move, fallback digest, Pi/Agy transcript readers, search & pagination
+	const convVault = join(work, "conv-vault");
+	mkdirSync(convVault, { recursive: true });
+	const piConvDir = join(work, "conv-pi-sessions");
+	mkdirSync(piConvDir, { recursive: true });
+	const piConvPath = join(piConvDir, "pi-arch-1.jsonl");
+	writeFileSync(
+		piConvPath,
+		[
+			JSON.stringify({ type: "session", version: 3, id: "p1", timestamp: "2026-12-24T00:00:00Z", cwd: convVault }),
+			JSON.stringify({
+				type: "message",
+				id: "m1",
+				message: {
+					role: "user",
+					timestamp: 1000,
+					content: "<obsidian-context>\nProject scope: [[Projects/Alpha]]\n</obsidian-context>\n\nHow do we configure Vulkan üzüm shaders?",
+				},
+			}),
+			JSON.stringify({
+				type: "message",
+				id: "m2",
+				message: {
+					role: "assistant",
+					timestamp: 2000,
+					content: [{ type: "text", text: "Enable VK_KHR_dynamic_rendering in src/vulkan.ts and run shader cache warmup." }],
+				},
+			}),
+		].join("\n") + "\n",
+	);
+	const agyBrainDir = join(work, "conv-agy-brain");
+	const agyLogsDir = join(agyBrainDir, "agy-arch-1", ".system_generated", "logs");
+	mkdirSync(agyLogsDir, { recursive: true });
+	writeFileSync(
+		join(agyLogsDir, "transcript.jsonl"),
+		[
+			JSON.stringify({
+				step_index: 0,
+				type: "USER_INPUT",
+				created_at: "2026-12-24T10:00:00Z",
+				content:
+					"<USER_REQUEST>\n<obsidian-context>\nProject scope: [[Projects/Alpha]]\n</obsidian-context>\n\nCheck Turkish folding for İstanbul\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nfoo\n</USER_SETTINGS_CHANGE>",
+			}),
+			JSON.stringify({
+				step_index: 1,
+				type: "PLANNER_RESPONSE",
+				created_at: "2026-12-24T10:00:05Z",
+				thinking: "internal secret thought should be ignored",
+				content: "Normalized İstanbul and üzüm via normalizeSearchText.",
+			}),
+		].join("\n") + "\n",
+	);
+	const agyHelperLogs = join(agyBrainDir, "agy-helper", ".system_generated", "logs");
+	mkdirSync(agyHelperLogs, { recursive: true });
+	writeFileSync(
+		join(agyHelperLogs, "transcript.jsonl"),
+		JSON.stringify({
+			step_index: 0,
+			type: "USER_INPUT",
+			content: "<USER_REQUEST>\nYou are a concise background project-memory and conversation-title maintainer for Agent Workbench.\n</USER_REQUEST>",
+		}) + "\n",
+	);
+
+	const piTurns = await readSessionTranscriptTurns("pi-arch-1.jsonl", { sessionDirs: [piConvDir], brainDir: agyBrainDir });
+	const agyTurns = await readSessionTranscriptTurns("acp:agy-arch-1", { sessionDirs: [piConvDir], brainDir: agyBrainDir });
+	const helperTurns = await readAgyTranscriptTurns("acp:agy-helper", agyBrainDir);
+	check(
+		piTurns.length === 2 &&
+			piTurns[0].text === "How do we configure Vulkan üzüm shaders?" &&
+			agyTurns.length === 2 &&
+			agyTurns[0].text === "Check Turkish folding for İstanbul" &&
+			!agyTurns[1].text.includes("secret thought") &&
+			helperTurns.length === 0,
+		"conversationIndex: reads Pi & Agy transcripts cleanly and skips internal helper prompts",
+	);
+
+	const fallback = buildFallbackDigest(piTurns, "Vulkan setup");
+	await upsertConversationIndexEntry(convVault, "[[Projects/Alpha]]", {
+		sessionRef: "pi-arch-1.jsonl",
+		sessionPath: piConvPath,
+		backend: "pi",
+		title: "Vulkan Shader Setup",
+		status: "archived",
+		updatedAt: 5000,
+		archivedAt: 5000,
+		messageCount: piTurns.length,
+		digest: fallback,
+	});
+	await upsertConversationIndexEntry(convVault, "[[Projects/Alpha]]", {
+		sessionRef: "acp:agy-arch-1",
+		backend: "acp",
+		title: "Turkish Accent Search",
+		status: "active",
+		updatedAt: 6000,
+		messageCount: agyTurns.length,
+		digest: { summary: "Verified folding logic", decisions: ["Fold ı/İ to i"], topics: ["search"] },
+	});
+	await moveConversationIndexEntry(convVault, "acp:agy-arch-1", "[[Projects/Alpha]]", "[[Projects/Beta]]");
+	const alphaIdx = await readConversationIndex(convVault, "[[Projects/Alpha]]");
+	const betaIdx = await readConversationIndex(convVault, "[[Projects/Beta]]");
+	const allIdxs = await listAllConversationIndexes(convVault);
+	const searchHits = await searchConversationEntries({
+		query: "uzum dynamic_rendering",
+		entries: Object.values(alphaIdx.entries),
+		includeTranscripts: true,
+		readTurns: (e) => readSessionTranscriptTurns(e.sessionPath ?? e.sessionRef, { sessionDirs: [piConvDir], brainDir: agyBrainDir }),
+	});
+	const foldedHits = await searchConversationEntries({
+		query: "istanbul",
+		entries: Object.values(betaIdx.entries),
+		includeTranscripts: true,
+		readTurns: (e) => readSessionTranscriptTurns(e.sessionPath ?? e.sessionRef, { sessionDirs: [piConvDir], brainDir: agyBrainDir }),
+	});
+	const paged = paginateTranscriptTurns(piTurns, 1, 1);
+	check(
+		Boolean(alphaIdx.entries["pi-arch-1.jsonl"]) &&
+			!alphaIdx.entries["acp:agy-arch-1"] &&
+			betaIdx.entries["acp:agy-arch-1"]?.project === "[[Projects/Beta]]" &&
+			allIdxs.length === 2 &&
+			fallback.filesTouched?.includes("src/vulkan.ts") &&
+			searchHits.length === 1 &&
+			searchHits[0].snippets.length >= 1 &&
+			foldedHits.length === 1 &&
+			paged.totalTurns === 2 &&
+			paged.turns.length === 1 &&
+			paged.turns[0].index === 1 &&
+			paged.hasMore === false,
+		"conversationIndex: CRUD, project move, fallback digest, Turkish-folded digest+transcript search, and pagination work",
+	);
+
+	// 8. System prompt hint + ObsidianControl + ObsidianMcpBridge per-tab caller routing
+	const convSysPrompt = buildSystemPrompt("Notes", "");
+	check(
+		convSysPrompt.includes("obsidian_conversations") && !convSysPrompt.includes("the active note"),
+		"buildSystemPrompt: mentions obsidian_conversations without re-introducing active-note injection",
+	);
+
+	const seenCalls = [];
+	const mockControl = new ObsidianControl(
+		fakeVaultApp,
+		() => "",
+		{ search: async () => ({ hits: [], related: [] }) },
+		undefined,
+		{
+			query: async (req, caller) => {
+				seenCalls.push({ req, caller });
+				return { mode: req.mode, callerProject: caller?.project ?? null, callerTab: caller?.tabId ?? null };
+			},
+		},
+	);
+	const mockBridge = new ObsidianMcpBridge(
+		mockControl,
+		{ handle: async () => "{}" },
+		() => ({ obsidianControl: true, browserControl: false }),
+		(params) => ({
+			tabId: params.get("tab") ?? undefined,
+			project: params.get("tab") === "tab-42" ? "[[Projects/Alpha]]" : params.get("project"),
+		}),
+	);
+	const stdioCfg = await mockBridge.stdioConfig({ obsidianControl: true, browserControl: false, tabId: "tab-42" });
+	const mcpPort = Number(stdioCfg.args[2]);
+	const mcpToken = stdioCfg.args[3];
+	const mcpPath = stdioCfg.args[4];
+	const mcpPost = async (method, params) => {
+		const res = await fetch(`http://127.0.0.1:${mcpPort}${mcpPath}`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json", Authorization: `Bearer ${mcpToken}` },
+			body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+		});
+		return await res.json();
+	};
+	const toolsResp = await mcpPost("tools/list", {});
+	const callResp = await mcpPost("tools/call", { name: "obsidian_conversations", arguments: { mode: "list", status: "archived" } });
+	mockBridge.stop();
+	const parsedToolJson = JSON.parse(callResp?.result?.content?.[0]?.text ?? "{}");
+	check(
+		Array.isArray(toolsResp?.result?.tools) &&
+			toolsResp.result.tools.some((t) => t.name === "obsidian_conversations") &&
+			mcpPath.includes("tab=tab-42") &&
+			parsedToolJson.callerProject === "[[Projects/Alpha]]" &&
+			parsedToolJson.callerTab === "tab-42" &&
+			seenCalls[0]?.req?.status === "archived",
+		"mcpBridge: exposes obsidian_conversations and forwards per-tab caller context",
+	);
+
+	// 9. Remote archive_session & query_conversations round-trip
+	const convToken = generateServerToken();
+	let archivedViaRemote = null;
+	const convServer = new PiRemoteServer({
+		vaultName: () => "ConvVault",
+		vaultPath: () => work,
+		enabledModelPatterns: async () => [],
+		sessionDirectories: () => [],
+		lastSessionFile: () => "",
+		heldSessionFiles: () => [],
+		isSessionHeld: () => false,
+		buildSpawnOptions: async () => ({ binary: "pi", args: [], cwd: work, env: process.env }),
+		piCommand: async () => ({ binary: "pi", env: process.env, cwd: work }),
+		installedPackages: async () => [],
+		trashSession: async () => {},
+		swapVersion: async (s) => s,
+		archiveSession: async (opts) => {
+			archivedViaRemote = opts;
+			return { ok: true };
+		},
+		queryConversations: async (req, caller) => ({
+			project: caller?.project ?? req.project ?? "all",
+			active: [],
+			archived: archivedViaRemote ? [{ id: archivedViaRemote.sessionFile, title: archivedViaRemote.title }] : [],
+		}),
+	});
+	const convPort = await convServer.start({ port: 0, bindHost: "127.0.0.1", token: convToken });
+	const convClient = new PiRemoteClient(() => ({ url: `ws://127.0.0.1:${convPort}`, token: convToken }));
+	const archRes = await convClient.archiveSession({
+		sessionFile: "acp:remote-1",
+		projectKey: "[[Projects/Alpha]]",
+		backend: "acp",
+		title: "Remote Archive Test",
+	});
+	const queryRes = await convClient.queryConversations({ mode: "list", status: "archived" }, { project: "[[Projects/Alpha]]" });
+	check(
+		archRes?.ok === true &&
+			archivedViaRemote?.sessionFile === "acp:remote-1" &&
+			queryRes?.project === "[[Projects/Alpha]]" &&
+			queryRes?.archived?.[0]?.title === "Remote Archive Test",
+		"remote: archive_session and query_conversations round-trip cleanly",
+	);
+	await convServer.stop();
 }

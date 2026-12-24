@@ -624,6 +624,7 @@ export function listProjectOptions(
 		projectFolders?: string[];
 		catalog?: ProjectCatalogConfig;
 		briefs?: ConversationBrief[];
+		archivedSessions?: ReadonlySet<string>;
 	},
 ): ProjectOption[] {
 	const folders = opts.projectFolders ?? DEFAULT_PROJECT_FOLDERS;
@@ -688,9 +689,11 @@ export function listProjectOptions(
 		}
 	}
 
-	// 2. Projects assigned to saved sessions
-	for (const proj of Object.values(opts.sessionProjects)) {
+	// 2. Projects assigned to saved sessions (skip archived sessions from visible counts)
+	for (const [sessionKey, proj] of Object.entries(opts.sessionProjects)) {
 		if (!proj) continue;
+		const ref = normalizeSessionRef(sessionKey);
+		if (opts.archivedSessions && ref && opts.archivedSessions.has(ref)) continue;
 		const file = resolveProjectFile(app, proj);
 		upsert(proj, file?.path ?? null, 1);
 	}

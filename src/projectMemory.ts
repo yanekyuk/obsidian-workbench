@@ -49,11 +49,19 @@ export interface ConversationTurnExcerpt {
 	text: string;
 }
 
+export interface ConversationDigestUpdate {
+	summary?: string;
+	decisions?: string[];
+	topics?: string[];
+	filesTouched?: string[];
+}
+
 export interface ProjectMemoryUpdateResult {
 	conversationTitle?: string;
 	tasks?: ProjectTaskItem[];
 	knowledge?: string[];
 	deadEnds?: string[];
+	conversationDigest?: ConversationDigestUpdate;
 }
 
 export function createEmptyProjectMemory(project: string): ProjectMemory {
@@ -321,13 +329,20 @@ export const PROJECT_MEMORY_SYSTEM_PROMPT = [
 	'  "conversationTitle": "Concrete 3-6 word title naming the specific topic/task (no generic labels like Chat or Follow-up; omit if turns are trivial)",',
 	'  "tasks": [{ "text": "Short task", "status": "todo|in-progress|blocked|done", "note": "optional brief context" }],',
 	'  "knowledge": ["Durable verified fact, decision, path, flag, or architecture takeaway"],',
-	'  "deadEnds": ["Approach tried and ruled out with brief reason"]',
+	'  "deadEnds": ["Approach tried and ruled out with brief reason"],',
+	'  "conversationDigest": {',
+	'    "summary": "1-3 crisp sentences summarizing this thread and its current outcome/state",',
+	'    "decisions": ["Concrete decision or conclusion reached in this thread"],',
+	'    "topics": ["short-keyword"],',
+	'    "filesTouched": ["path/or/note"]',
+	"  }",
 	"}",
 	"Rules:",
 	"- Merge new updates into the existing tasks/knowledge/deadEnds cleanly: update statuses of existing tasks when completed/blocked/in-progress, deduplicate, and prune superseded items.",
 	"- Keep at most 18 tasks (prioritize open/in-progress/blocked + most recently completed), 20 knowledge bullets, and 10 dead ends.",
+	"- Keep conversationDigest concise and self-contained: summary <= 3 sentences, at most 10 decisions, 12 lowercase topic keywords, and 15 filesTouched.",
 	"- Be factual and specific: include exact file paths, flags, commands, or decisions only when actually observed in the transcript.",
-	"- If the conversation has no project (titleOnly mode), return only {\"conversationTitle\": \"...\"}.",
+	"- If the conversation has no project (titleOnly mode), return only conversationTitle and (when archiving or non-trivial) conversationDigest.",
 ].join("\n");
 
 export function buildProjectMemoryPromptInput(opts: {
@@ -336,14 +351,19 @@ export function buildProjectMemoryPromptInput(opts: {
 	currentTitle: string;
 	titleLocked: boolean;
 	newTurns: ConversationTurnExcerpt[];
+	archiving?: boolean;
+	existingDigest?: ConversationDigestUpdate | null;
 }): string {
 	const parts: string[] = [];
 	if (opts.project) {
 		parts.push(`Project: ${opts.project}`);
 	} else {
-		parts.push("Mode: titleOnly (no project assigned; only return conversationTitle).");
+		parts.push("Mode: titleOnly (no project assigned; return conversationTitle and conversationDigest when useful).");
 	}
 	parts.push(`Current conversation title: ${opts.currentTitle || "(untitled)"}${opts.titleLocked ? " (LOCKED by user — do not change)" : ""}`);
+	if (opts.archiving) {
+		parts.push("Lifecycle: ARCHIVING — this conversation is being archived into the project. Produce complete final tasks, knowledge, deadEnds, and a self-contained conversationDigest.");
+	}
 
 	if (opts.project && opts.currentMemory) {
 		parts.push(
@@ -358,6 +378,14 @@ export function buildProjectMemoryPromptInput(opts: {
 				null,
 				2,
 			),
+		);
+	}
+
+	if (opts.existingDigest && (opts.existingDigest.summary || opts.existingDigest.decisions?.length || opts.existingDigest.topics?.length || opts.existingDigest.filesTouched?.length)) {
+		parts.push(
+			"",
+			"Existing conversation digest:",
+			JSON.stringify(opts.existingDigest, null, 2),
 		);
 	}
 
@@ -449,7 +477,31 @@ export function parseProjectMemoryUpdateResponse(raw: string): ProjectMemoryUpda
 	const deadEnds = cleanBullets(parsed.deadEnds, 12);
 	if (deadEnds !== undefined) out.deadEnds = deadEnds;
 
-	if (!out.conversationTitle && out.tasks === undefined && out.knowledge === undefined && out.deadEnds === undefined) {
+	if (parsed.conversationDigest && typeof parsed.conversationDigest === "object" && !Array.isArray(parsed.conversationDigest)) {
+		const rec = parsed.conversationDigest as Record<string, unknown>;
+		const digest: ConversationDigestUpdate = {};
+		if (typeof rec.summary === "string") {
+			const s = rec.summary.replace(/\s+/g, " ").trim().slice(0, 600);
+			if (s) digest.summary = s;
+		}
+		const decisions = cleanBullets(rec.decisions, 10);
+		if (decisions !== undefined) digest.decisions = decisions;
+		const topicsRaw = cleanBullets(rec.topics, 12);
+		if (topicsRaw !== undefined) digest.topics = topicsRaw.map((t) => t.toLowerCase());
+		const filesTouched = cleanBullets(rec.filesTouched, 15);
+		if (filesTouched !== undefined) digest.filesTouched = filesTouched;
+		if (digest.summary || digest.decisions?.length || digest.topics?.length || digest.filesTouched?.length) {
+			out.conversationDigest = digest;
+		}
+	}
+
+	if (
+		!out.conversationTitle &&
+		out.tasks === undefined &&
+		out.knowledge === undefined &&
+		out.deadEnds === undefined &&
+		out.conversationDigest === undefined
+	) {
 		return null;
 	}
 	return out;

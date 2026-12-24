@@ -6,6 +6,7 @@ import { join, resolve } from "path";
 import { StringDecoder } from "string_decoder";
 import { readAdvisorConfig, writeAdvisorConfig } from "../advisor";
 import { normalizeSessionRef, type BriefSuggestion } from "../conversationBriefs";
+import type { ConversationsRequest, ObsidianCallerContext } from "../obsidianControl";
 import type { ConversationTurnExcerpt, ProjectMemory, ProjectTaskStatus } from "../projectMemory";
 import { normalizeModeDefaults, normalizeTabModeState, type ModeDefaults, type PackCatalog, type TabModeState } from "../modes";
 import { unusableMcpServers } from "../mcp";
@@ -35,6 +36,8 @@ export interface RemoteSessionOverrides {
 	trimToolOutput?: boolean;
 	hashlineEdit?: boolean;
 	modeState?: TabModeState;
+	callerProject?: string | null;
+	callerSessionFile?: string | null;
 }
 
 export interface RemoteServerHost {
@@ -73,7 +76,18 @@ export interface RemoteServerHost {
 		turns: ConversationTurnExcerpt[];
 		messageCount: number;
 		titleLocked?: boolean;
+		archiving?: boolean;
+		force?: boolean;
 	}): Promise<{ title?: string; memory?: ProjectMemory | null }>;
+	archiveSession?(opts: {
+		sessionFile: string;
+		projectKey?: string | null;
+		backend: AgentBackend;
+		title: string;
+		turns?: ConversationTurnExcerpt[];
+		titleLocked?: boolean;
+	}): Promise<{ ok: boolean }>;
+	queryConversations?(request: ConversationsRequest, caller?: ObsidianCallerContext): Promise<Record<string, unknown>>;
 	onSessionsChanged?(): void;
 }
 
@@ -450,7 +464,30 @@ export class PiRemoteServer {
 				const turns = Array.isArray(payload.turns) ? (payload.turns as ConversationTurnExcerpt[]) : [];
 				const messageCount = typeof payload.messageCount === "number" ? payload.messageCount : turns.length;
 				const titleLocked = Boolean(payload.titleLocked);
-				return await this.host.syncConversationMemory({ projectKey, sessionFile, backend, currentTitle, turns, messageCount, titleLocked });
+				const archiving = Boolean(payload.archiving);
+				const force = Boolean(payload.force);
+				return await this.host.syncConversationMemory({ projectKey, sessionFile, backend, currentTitle, turns, messageCount, titleLocked, archiving, force });
+			}
+			case "archive_session": {
+				const rawPath = typeof payload.sessionFile === "string" ? payload.sessionFile : "";
+				if (!rawPath) throw new Error("Missing sessionFile.");
+				const sessionFile = this.resolveSessionPath(rawPath) ?? rawPath;
+				await this.reclaimDetachedSession(sessionFile);
+				if (!this.host.archiveSession) throw new Error("Archiving is not supported on this host.");
+				const projectKey = typeof payload.projectKey === "string" && payload.projectKey ? payload.projectKey : null;
+				const backend: AgentBackend = payload.backend === "acp" || sessionFile.startsWith("acp:") ? "acp" : "pi";
+				const title = typeof payload.title === "string" ? payload.title : "";
+				const turns = Array.isArray(payload.turns) ? (payload.turns as ConversationTurnExcerpt[]) : undefined;
+				const titleLocked = Boolean(payload.titleLocked);
+				const res = await this.host.archiveSession({ sessionFile, projectKey, backend, title, turns, titleLocked });
+				this.host.onSessionsChanged?.();
+				return res;
+			}
+			case "query_conversations": {
+				if (!this.host.queryConversations) throw new Error("Conversation lookup is not supported on this host.");
+				const rawReq = (payload.request && typeof payload.request === "object" ? payload.request : {}) as ConversationsRequest;
+				const caller = payload.caller && typeof payload.caller === "object" ? (payload.caller as ObsidianCallerContext) : undefined;
+				return await this.host.queryConversations(rawReq, caller);
 			}
 			default:
 				throw new Error(`Unknown API action: ${action}`);

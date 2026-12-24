@@ -4,7 +4,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { tmpdir } from "os";
 import { join } from "path";
 import type { BrowserControl } from "./browser";
-import type { ObsidianControl } from "./obsidianControl";
+import type { ObsidianCallerContext, ObsidianControl } from "./obsidianControl";
 import type { AcpMcpServerStdio } from "./rpc/AgentClient";
 
 export const MAX_MCP_TEXT_CHARS = 24_000;
@@ -180,6 +180,23 @@ const OBSIDIAN_TOOLS: McpToolDef[] = [
 			},
 		},
 	},
+	{
+		name: "obsidian_conversations",
+		description: "List active/archived conversations in the current project (or another project / 'all'), search across conversation digests and raw Pi/Agy transcripts, or read paginated turns from a specific conversation.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				mode: { type: "string", enum: ["list", "search", "read"], description: '"list" to inspect active & archived conversations, "search" to find relevant past/active chats, or "read" to inspect turns of one conversation.' },
+				status: { type: "string", enum: ["active", "archived", "all"], description: 'Filter by status (default "all").' },
+				project: { type: "string", description: 'Optional project key or display name, or "all"/"*" for cross-project lookup. Defaults to the current chat\'s project.' },
+				query: { type: "string", description: 'Search keywords (required when mode is "search").' },
+				includeTranscripts: { type: "boolean", description: "Also scan raw transcripts on disk when searching (default true)." },
+				id: { type: "string", description: 'Conversation ref/id returned by list or search (required when mode is "read").' },
+				offset: { type: "number", description: "Start turn offset when reading (default 0)." },
+				limit: { type: "number", description: "Max conversations (list/search) or turns (read)." },
+			},
+		},
+	},
 ];
 
 const BROWSER_TOOLS: McpToolDef[] = [
@@ -277,6 +294,7 @@ export class ObsidianMcpBridge {
 		private obsidian: ObsidianControl,
 		private browser: BrowserControl,
 		private options: () => { obsidianControl: boolean; browserControl: boolean },
+		private resolveCaller?: (params: URLSearchParams) => ObsidianCallerContext | undefined,
 	) {}
 
 	async ensureStarted(): Promise<number> {
@@ -294,13 +312,26 @@ export class ObsidianMcpBridge {
 		return this.port;
 	}
 
-	async stdioConfig(overrides?: { obsidianControl?: boolean; browserControl?: boolean }): Promise<AcpMcpServerStdio | null> {
+	async stdioConfig(overrides?: {
+		obsidianControl?: boolean;
+		browserControl?: boolean;
+		tabId?: string;
+		callerProject?: string | null;
+		callerSessionFile?: string | null;
+	}): Promise<AcpMcpServerStdio | null> {
 		const base = this.options();
 		const obsidianControl = overrides?.obsidianControl ?? base.obsidianControl;
 		const browserControl = overrides?.browserControl ?? base.browserControl;
 		if (!obsidianControl && !browserControl) return null;
 		const port = await this.ensureStarted();
-		const path = `/mcp?obsidian=${obsidianControl ? "1" : "0"}&browser=${browserControl ? "1" : "0"}`;
+		const params = new URLSearchParams({
+			obsidian: obsidianControl ? "1" : "0",
+			browser: browserControl ? "1" : "0",
+		});
+		if (overrides?.tabId) params.set("tab", overrides.tabId);
+		if (!overrides?.tabId && overrides?.callerProject) params.set("project", overrides.callerProject);
+		if (!overrides?.tabId && overrides?.callerSessionFile) params.set("session", overrides.callerSessionFile);
+		const path = `/mcp?${params.toString()}`;
 		return {
 			name: "obsidian",
 			command: process.execPath,
@@ -375,7 +406,8 @@ export class ObsidianMcpBridge {
 			if (msg.method === "tools/call") {
 				const name = String(msg.params?.name ?? "");
 				const args = (msg.params?.arguments ?? {}) as Record<string, unknown>;
-				const result = await this.callTool(name, args, opts);
+				const caller = this.resolveCaller?.(url.searchParams);
+				const result = await this.callTool(name, args, opts, caller);
 				return reply(result);
 			}
 			return fail(-32601, `Method not found: ${msg.method ?? ""}`);
@@ -388,6 +420,7 @@ export class ObsidianMcpBridge {
 		name: string,
 		args: Record<string, unknown>,
 		opts: { obsidianControl: boolean; browserControl: boolean },
+		caller?: ObsidianCallerContext,
 	): Promise<{ content: unknown[]; isError?: boolean }> {
 		if (name.startsWith("obsidian_")) {
 			if (!opts.obsidianControl) return { content: [{ type: "text", text: "Obsidian tools are disabled in settings." }], isError: true };
@@ -395,7 +428,7 @@ export class ObsidianMcpBridge {
 			const normalized = action === "commands" && args.query === undefined && typeof args.prefix === "string"
 				? { ...args, query: args.prefix }
 				: args;
-			const raw = await this.obsidian.handle(JSON.stringify({ ...normalized, action }));
+			const raw = await this.obsidian.handle(JSON.stringify({ ...normalized, action }), caller);
 			const parsed = JSON.parse(raw) as { error?: string };
 			return { content: [{ type: "text", text: capMcpText(name, raw) }], isError: Boolean(parsed.error) };
 		}

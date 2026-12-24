@@ -16,7 +16,19 @@ import { loadsAllSkills, readPackageEntries, sourceOf } from "./packages";
 import { MCP_ADAPTER, Requirements, type InstalledPackage } from "./requirements";
 import { BrowserControl } from "./browser";
 import { ObsidianMcpBridge } from "./mcpBridge";
-import { ObsidianControl } from "./obsidianControl";
+import { ObsidianControl, type ConversationsRequest, type ObsidianCallerContext } from "./obsidianControl";
+import {
+	buildFallbackDigest,
+	listAllConversationIndexes,
+	moveConversationIndexEntry,
+	paginateTranscriptTurns,
+	readConversationIndex,
+	readSessionTranscriptTurns,
+	searchConversationEntries,
+	upsertConversationIndexEntry,
+	type ConversationIndexEntry,
+	type TranscriptTurn,
+} from "./conversationIndex";
 import { VaultSearch } from "./search/VaultSearch";
 import { extractBundledFiles } from "./bundled";
 import { StatusBar } from "./statusBar";
@@ -110,6 +122,7 @@ import { DEFAULT_SETTINGS, PiAgentSettingTab, type PiAgentSettings } from "./set
 import {
 	SYNCED_STATE_FILENAME,
 	acpTitlesFromSyncedState,
+	archivedSessionsFromSyncedState,
 	createEmptySyncedState,
 	mergeSyncedStates,
 	normalizeHostName,
@@ -119,6 +132,7 @@ import {
 	serializeSyncedState,
 	setSyncedAcpTitle,
 	setSyncedProjectCatalog,
+	setSyncedSessionArchived,
 	setSyncedSessionHost,
 	setSyncedSessionProject,
 	upsertKnownHost,
@@ -147,18 +161,31 @@ export default class PiAgentPlugin extends Plugin {
 	settings: PiAgentSettings = DEFAULT_SETTINGS;
 	browser = new BrowserControl(this.app);
 	vaultSearch = new VaultSearch(this.app);
-	obsidian = new ObsidianControl(this.app, () => this.settings.commandAllowlist, this.vaultSearch, {
-		list: () => ({
-			activeProject: this.activeProject,
-			catalog: this.projectCatalog,
-			projects: this.listProjects(),
+	obsidian = new ObsidianControl(
+		this.app,
+		() => this.settings.commandAllowlist,
+		this.vaultSearch,
+		{
+			list: () => ({
+				activeProject: this.activeProject,
+				catalog: this.projectCatalog,
+				projects: this.listProjects(),
+			}),
+			organize: (patch) => this.applyProjectOrganization(patch),
+		},
+		{
+			query: (request, caller) => this.queryConversations(request, caller),
+		},
+	);
+	mcpBridge = new ObsidianMcpBridge(
+		this.obsidian,
+		this.browser,
+		() => ({
+			obsidianControl: this.settings.obsidianControl,
+			browserControl: this.settings.browserControl,
 		}),
-		organize: (patch) => this.applyProjectOrganization(patch),
-	});
-	mcpBridge = new ObsidianMcpBridge(this.obsidian, this.browser, () => ({
-		obsidianControl: this.settings.obsidianControl,
-		browserControl: this.settings.browserControl,
-	}));
+		(params) => this.resolveMcpCaller(params),
+	);
 	statusBar!: StatusBar;
 
 	requirements = new Requirements({ piCommand: () => this.piCommand() });
@@ -416,6 +443,8 @@ export default class PiAgentPlugin extends Plugin {
 		messageCount: number;
 		titleLocked?: boolean;
 		target?: ExecutionTarget;
+		archiving?: boolean;
+		force?: boolean;
 	}): Promise<{ title?: string; memory?: ProjectMemory | null }> {
 		if (!this.settings.projectMemoryEnabled) return {};
 		if (!opts.sessionFile || !opts.turns.length) return {};
@@ -431,6 +460,8 @@ export default class PiAgentPlugin extends Plugin {
 					turns: opts.turns,
 					messageCount: opts.messageCount,
 					titleLocked: opts.titleLocked,
+					archiving: opts.archiving,
+					force: opts.force,
 				})
 				.catch(() => ({} as { title?: string; memory?: ProjectMemory | null }));
 			if (canonical) {
@@ -447,14 +478,26 @@ export default class PiAgentPlugin extends Plugin {
 		try {
 			const ref = normalizeSessionRef(opts.sessionFile) || opts.sessionFile;
 			const currentMem = canonical ? await readProjectMemory(this.vaultPath, canonical) : null;
+			const currentIndex = await readConversationIndex(this.vaultPath, canonical).catch(() => null);
+			const existingEntry = currentIndex?.entries[ref];
 			const watermark = currentMem?.sessions[ref];
 			const prevCount = watermark?.messageCount ?? 0;
-			if (opts.messageCount <= prevCount && prevCount > 0) {
+			if (!opts.archiving && !opts.force && opts.messageCount <= prevCount && prevCount > 0) {
 				return { memory: currentMem };
 			}
 			const titleLocked = Boolean(opts.titleLocked || watermark?.titleLocked);
-			const newTurns = prevCount > 0 && prevCount < opts.turns.length ? opts.turns.slice(prevCount) : opts.turns;
+			const newTurns =
+				!opts.archiving && prevCount > 0 && prevCount < opts.turns.length ? opts.turns.slice(prevCount) : opts.turns;
 			if (!newTurns.length) return { memory: currentMem };
+
+			const existingDigest = existingEntry
+				? {
+						summary: existingEntry.summary,
+						decisions: existingEntry.decisions,
+						topics: existingEntry.topics,
+						filesTouched: existingEntry.filesTouched,
+					}
+				: null;
 
 			const input = buildProjectMemoryPromptInput({
 				project: canonical,
@@ -462,6 +505,8 @@ export default class PiAgentPlugin extends Plugin {
 				currentTitle: opts.currentTitle,
 				titleLocked,
 				newTurns,
+				archiving: opts.archiving,
+				existingDigest,
 			});
 
 			const [piEnv, agyEnv] = await Promise.all([this.piEnv(), resolveEnv()]);
@@ -479,9 +524,10 @@ export default class PiAgentPlugin extends Plugin {
 			});
 			if (!update) return { memory: currentMem };
 
+			const now = Date.now();
 			let nextMem: ProjectMemory | null = currentMem;
 			if (canonical && currentMem) {
-				nextMem = applyProjectMemoryUpdate(currentMem, update, opts.sessionFile, opts.messageCount, Date.now());
+				nextMem = applyProjectMemoryUpdate(currentMem, update, opts.sessionFile, opts.messageCount, now);
 				await writeProjectMemory(this.vaultPath, nextMem);
 				for (const view of this.chatViews()) view.invalidateProjectMemory(canonical);
 			}
@@ -497,10 +543,451 @@ export default class PiAgentPlugin extends Plugin {
 				}
 			}
 
+			const fallbackDigest = buildFallbackDigest(opts.turns, nextTitle ?? opts.currentTitle);
+			const modelDigest = update.conversationDigest;
+			const mergedDigest = {
+				summary: modelDigest?.summary || existingEntry?.summary || fallbackDigest.summary,
+				decisions: modelDigest?.decisions?.length ? modelDigest.decisions : fallbackDigest.decisions,
+				topics: modelDigest?.topics?.length ? modelDigest.topics : fallbackDigest.topics,
+				filesTouched: modelDigest?.filesTouched?.length ? modelDigest.filesTouched : fallbackDigest.filesTouched,
+			};
+			await upsertConversationIndexEntry(this.vaultPath, canonical, {
+				sessionRef: ref,
+				sessionPath: opts.sessionFile,
+				backend: opts.backend,
+				title: nextTitle ?? opts.currentTitle,
+				status: opts.archiving ? "archived" : "active",
+				updatedAt: now,
+				...(opts.archiving ? { archivedAt: now } : {}),
+				messageCount: opts.messageCount,
+				digest: mergedDigest,
+				preserveArchived: !opts.archiving,
+			}).catch((err) => console.warn("[agent-workbench] couldn't update conversation index", err));
+
 			return { title: nextTitle, memory: nextMem };
 		} finally {
 			this.memorySyncLocks.delete(lockKey);
 		}
+	}
+
+	isSessionArchived(sessionFile: string | null | undefined): boolean {
+		if (!sessionFile) return false;
+		const ref = normalizeSessionRef(sessionFile);
+		if (!ref) return false;
+		return this.syncedState.archivedSessions?.[ref]?.value === true;
+	}
+
+	private resolveMcpCaller(params: URLSearchParams): ObsidianCallerContext {
+		const tabId = params.get("tab") ?? "";
+		if (tabId) {
+			const tab = this.chatViews()
+				.flatMap((v) => v.allTabs())
+				.find((t) => t.tabId === tabId);
+			if (tab) {
+				return {
+					project: tab.project,
+					sessionFile: tab.heldSessionFile,
+					target: tab.target,
+					tabId: tab.tabId,
+				};
+			}
+		}
+		const sessionParam = params.get("session") || null;
+		const projectParam = params.get("project") || null;
+		return {
+			project: projectParam || (sessionParam ? this.projectOfSession(sessionParam) : null) || this.activeProject,
+			sessionFile: sessionParam,
+			...(tabId ? { tabId } : {}),
+		};
+	}
+
+	async archiveSession(opts: {
+		sessionFile: string;
+		projectKey?: string | null;
+		backend?: AgentBackend;
+		title?: string;
+		turns?: ConversationTurnExcerpt[];
+		titleLocked?: boolean;
+		target?: ExecutionTarget;
+	}): Promise<{ ok: boolean }> {
+		const ref = normalizeSessionRef(opts.sessionFile);
+		if (!ref) return { ok: false };
+		const projectKey =
+			opts.projectKey !== undefined
+				? canonicalProjectKey(opts.projectKey, this.projectCatalog)
+				: this.projectOfSession(opts.sessionFile);
+		const backend: AgentBackend = opts.backend ?? (opts.sessionFile.startsWith("acp:") ? "acp" : "pi");
+		const title = opts.title?.trim() || (backend === "acp" ? "Agy session" : "Pi session");
+		const now = Date.now();
+
+		await this.updateSyncedState(
+			(cur) => setSyncedSessionArchived(cur, ref, true, now, this.deviceName),
+			{ refreshUi: true },
+		);
+
+		if (this.settings.lastSessionFile && normalizeSessionRef(this.settings.lastSessionFile) === ref) {
+			this.settings.lastSessionFile = "";
+			await this.saveSettings();
+		}
+
+		if (this.useRemote(opts.target)) {
+			void this.remoteClient
+				.archiveSession({
+					sessionFile: opts.sessionFile,
+					projectKey,
+					backend,
+					title,
+					turns: opts.turns,
+					titleLocked: opts.titleLocked,
+				})
+				.catch((err) => console.warn("[agent-workbench] remote archive failed", err));
+			return { ok: true };
+		}
+
+		if (this.hasLocalFs) {
+			void this.feedArchivedSessionLocally({
+				sessionFile: opts.sessionFile,
+				ref,
+				projectKey,
+				backend,
+				title,
+				turns: opts.turns,
+				titleLocked: opts.titleLocked,
+			}).catch((err) => console.warn("[agent-workbench] archive feed failed", err));
+		}
+
+		return { ok: true };
+	}
+
+	private async feedArchivedSessionLocally(opts: {
+		sessionFile: string;
+		ref: string;
+		projectKey: string | null;
+		backend: AgentBackend;
+		title: string;
+		turns?: ConversationTurnExcerpt[];
+		titleLocked?: boolean;
+	}): Promise<void> {
+		const now = Date.now();
+		let turns = opts.turns?.length ? opts.turns : [];
+		if (!turns.length) {
+			const diskTurns = await readSessionTranscriptTurns(opts.sessionFile, { sessionDirs: this.sessionDirectories() });
+			turns = diskTurns.map((t) => ({ role: t.role, text: t.text }));
+		}
+
+		if (!turns.length) {
+			await upsertConversationIndexEntry(this.vaultPath, opts.projectKey, {
+				sessionRef: opts.ref,
+				sessionPath: opts.sessionFile,
+				backend: opts.backend,
+				title: opts.title,
+				status: "archived",
+				updatedAt: now,
+				archivedAt: now,
+				messageCount: 0,
+				digest: { summary: opts.title },
+			}).catch(() => {});
+			return;
+		}
+
+		// Persist deterministic fallback immediately so the archived entry is searchable even if the model fails or is disabled.
+		const fallback = buildFallbackDigest(turns, opts.title);
+		await upsertConversationIndexEntry(this.vaultPath, opts.projectKey, {
+			sessionRef: opts.ref,
+			sessionPath: opts.sessionFile,
+			backend: opts.backend,
+			title: opts.title,
+			status: "archived",
+			updatedAt: now,
+			archivedAt: now,
+			messageCount: turns.length,
+			digest: fallback,
+		}).catch(() => {});
+
+		if (this.settings.projectMemoryEnabled) {
+			await this.syncConversationMemory({
+				projectKey: opts.projectKey,
+				sessionFile: opts.sessionFile,
+				backend: opts.backend,
+				currentTitle: opts.title,
+				turns,
+				messageCount: turns.length,
+				titleLocked: opts.titleLocked,
+				target: "local",
+				archiving: true,
+				force: true,
+			});
+		}
+	}
+
+	private resolveConversationQueryScope(rawProject: string | undefined, caller?: ObsidianCallerContext): string | "all" {
+		const trimmed = rawProject?.trim();
+		if (trimmed === "all" || trimmed === "*") return "all";
+		if (trimmed) {
+			const options = this.listProjects();
+			const lower = trimmed.toLowerCase();
+			const matched = options.find(
+				(o) => sameProject(o.key, trimmed, this.projectCatalog) || o.label.toLowerCase() === lower,
+			);
+			return matched ? matched.key : (canonicalProjectKey(trimmed, this.projectCatalog) ?? trimmed);
+		}
+		const fallback = canonicalProjectKey(caller?.project ?? this.activeProject, this.projectCatalog);
+		return fallback ?? "all";
+	}
+
+	private matchesQueryScope(project: string | null | undefined, scope: string | "all"): boolean {
+		if (scope === "all") return true;
+		if (!project) return false;
+		return sameProject(project, scope, this.projectCatalog);
+	}
+
+	async queryConversations(request: ConversationsRequest, caller?: ObsidianCallerContext): Promise<Record<string, unknown>> {
+		if (!this.hasLocalFs) {
+			return await this.remoteClient.queryConversations(request, caller);
+		}
+		await this.refreshSyncedStateFromDisk(false);
+
+		const scope = this.resolveConversationQueryScope(request.project, caller);
+		const archivedSet = archivedSessionsFromSyncedState(this.syncedState);
+		const callerRef = caller?.sessionFile ? normalizeSessionRef(caller.sessionFile) : "";
+
+		// Live open tabs
+		const openTabs = this.chatViews().flatMap((v) => v.allTabs());
+		const openTabByRef = new Map<string, ChatSession>();
+		const openTabList: Array<{ ref: string; tab: ChatSession; project: string | null; isCurrent: boolean }> = [];
+		for (const tab of openTabs) {
+			const ref = tab.heldSessionFile ? normalizeSessionRef(tab.heldSessionFile) : `tab:${tab.tabId}`;
+			if (tab.heldSessionFile && archivedSet.has(ref)) continue;
+			const hasContent = Boolean(tab.heldSessionFile) || tab.getTurnExcerpts().length > 0;
+			if (!hasContent) continue;
+			const proj = tab.project ? canonicalProjectKey(tab.project, this.projectCatalog) : null;
+			const isCurrent = Boolean(
+				(caller?.tabId && tab.tabId === caller.tabId) ||
+					(callerRef && tab.heldSessionFile && ref === callerRef),
+			);
+			openTabByRef.set(ref, tab);
+			openTabList.push({ ref, tab, project: proj, isCurrent });
+		}
+
+		// Indexed entries (scoped or cross-project)
+		const indexes =
+			scope === "all"
+				? await listAllConversationIndexes(this.vaultPath)
+				: [await readConversationIndex(this.vaultPath, scope)];
+		const indexedByRef = new Map<string, ConversationIndexEntry>();
+		for (const idx of indexes) {
+			for (const [ref, entry] of Object.entries(idx.entries)) {
+				const prev = indexedByRef.get(ref);
+				if (!prev || entry.updatedAt >= prev.updatedAt) {
+					indexedByRef.set(ref, entry);
+				}
+			}
+		}
+
+		const mode = request.mode ?? "list";
+
+		// Helper to load live or disk turns for any conversation id/entry
+		const loadTurnsFor = async (ref: string, sessionPath?: string): Promise<TranscriptTurn[]> => {
+			const liveTab = openTabByRef.get(ref);
+			if (liveTab) {
+				const live = await liveTab.captureTurnExcerpts();
+				if (live.length) return live.map((t, index) => ({ index, role: t.role, text: t.text }));
+			}
+			const pathToRead = sessionPath || liveTab?.heldSessionFile || ref;
+			if (pathToRead.startsWith("tab:")) return [];
+			return await readSessionTranscriptTurns(pathToRead, { sessionDirs: this.sessionDirectories() });
+		};
+
+		// mode: "read" searches across ALL indexes if needed so an id returned from any query works seamlessly
+		if (mode === "read") {
+			const rawId = request.id?.trim();
+			if (!rawId) throw new Error('Give a conversation "id" returned by list or search.');
+			const ref = rawId.startsWith("tab:") ? rawId : normalizeSessionRef(rawId);
+			let entry = indexedByRef.get(ref);
+			if (!entry && scope !== "all") {
+				const allIdx = await listAllConversationIndexes(this.vaultPath);
+				for (const idx of allIdx) {
+					if (idx.entries[ref]) {
+						entry = idx.entries[ref];
+						break;
+					}
+				}
+			}
+			const liveTab = openTabByRef.get(ref);
+			const isArchived = archivedSet.has(ref) || entry?.status === "archived";
+			const sessionPath = liveTab?.heldSessionFile ?? entry?.sessionPath ?? (ref.startsWith("tab:") ? undefined : ref);
+			const turns = await loadTurnsFor(ref, sessionPath);
+			if (!entry && !liveTab && !turns.length) {
+				throw new Error(`Conversation not found: ${rawId}`);
+			}
+			const transcript = paginateTranscriptTurns(turns, request.offset ?? 0, request.limit ?? 20);
+			const project = liveTab?.project ?? entry?.project ?? (ref.startsWith("tab:") ? null : this.projectOfSession(ref));
+			return {
+				id: ref,
+				project,
+				status: isArchived ? "archived" : "active",
+				...(liveTab ? { state: liveTab.isBusy ? "open-busy" : "open-idle" } : {}),
+				backend: liveTab?.backend ?? entry?.backend ?? (ref.startsWith("acp:") ? "acp" : "pi"),
+				title: liveTab?.title ?? entry?.title ?? ref,
+				updatedAt: entry?.updatedAt ?? Date.now(),
+				...(entry?.archivedAt !== undefined ? { archivedAt: entry.archivedAt } : {}),
+				digest: entry
+					? {
+							summary: entry.summary,
+							decisions: entry.decisions,
+							topics: entry.topics,
+							filesTouched: entry.filesTouched,
+						}
+					: null,
+				transcript,
+			};
+		}
+
+		// Collect unarchived closed recent sessions (Pi + Agy)
+		const [piSessions, acpSessions] = await Promise.all([
+			listSessions(this.sessionDirectories()).catch(() => [] as SessionSummary[]),
+			this.listAcpSessions().catch(() => [] as SessionSummary[]),
+		]);
+		const recentSessions = [...piSessions, ...acpSessions].sort((a, b) => b.mtime - a.mtime);
+
+		const activeEntries: Array<ConversationIndexEntry & { state: "open-busy" | "open-idle" | "closed"; isCurrent: boolean }> = [];
+		const seenActiveRefs = new Set<string>();
+
+		for (const item of openTabList) {
+			if (!this.matchesQueryScope(item.project, scope)) continue;
+			const idx = indexedByRef.get(item.ref);
+			const liveCount = item.tab.getTurnExcerpts().length;
+			seenActiveRefs.add(item.ref);
+			activeEntries.push({
+				sessionRef: item.ref,
+				sessionPath: item.tab.heldSessionFile ?? undefined,
+				project: item.project,
+				backend: item.tab.backend,
+				title: item.tab.title,
+				status: "active",
+				state: item.tab.isBusy ? "open-busy" : "open-idle",
+				isCurrent: item.isCurrent,
+				updatedAt: Math.max(idx?.updatedAt ?? 0, Date.now()),
+				messageCount: Math.max(idx?.messageCount ?? 0, liveCount),
+				summary: idx?.summary ?? "",
+				decisions: idx?.decisions ?? [],
+				topics: idx?.topics ?? [],
+				filesTouched: idx?.filesTouched ?? [],
+			});
+		}
+
+		for (const session of recentSessions) {
+			const ref = normalizeSessionRef(session.path);
+			if (!ref || archivedSet.has(ref) || seenActiveRefs.has(ref)) continue;
+			const proj = this.projectOfSession(session.path) ?? indexedByRef.get(ref)?.project ?? null;
+			if (!this.matchesQueryScope(proj, scope)) continue;
+			const idx = indexedByRef.get(ref);
+			seenActiveRefs.add(ref);
+			activeEntries.push({
+				sessionRef: ref,
+				sessionPath: session.path,
+				project: proj,
+				backend: session.path.startsWith("acp:") ? "acp" : "pi",
+				title: session.title || idx?.title || ref,
+				status: "active",
+				state: "closed",
+				isCurrent: Boolean(callerRef && ref === callerRef),
+				updatedAt: Math.max(session.mtime, idx?.updatedAt ?? 0),
+				messageCount: idx?.messageCount ?? 0,
+				summary: idx?.summary ?? "",
+				decisions: idx?.decisions ?? [],
+				topics: idx?.topics ?? [],
+				filesTouched: idx?.filesTouched ?? [],
+			});
+		}
+
+		const archivedEntries: ConversationIndexEntry[] = [];
+		const seenArchivedRefs = new Set<string>();
+		for (const entry of indexedByRef.values()) {
+			if (entry.status !== "archived" && !archivedSet.has(entry.sessionRef)) continue;
+			if (!this.matchesQueryScope(entry.project, scope)) continue;
+			seenArchivedRefs.add(entry.sessionRef);
+			archivedEntries.push({ ...entry, status: "archived" });
+		}
+		// Synthesize minimal entries for any archived session not yet written to the index (e.g. mid-feed).
+		for (const ref of archivedSet) {
+			if (seenArchivedRefs.has(ref)) continue;
+			const proj = this.projectOfSession(ref);
+			if (!this.matchesQueryScope(proj, scope)) continue;
+			const stamp = this.syncedState.archivedSessions[ref]?.updatedAt ?? 0;
+			archivedEntries.push({
+				sessionRef: ref,
+				project: proj,
+				backend: ref.startsWith("acp:") ? "acp" : "pi",
+				title: ref.startsWith("acp:") ? this.acpSessionTitle(ref) ?? "Agy session" : ref,
+				status: "archived",
+				updatedAt: stamp,
+				archivedAt: stamp,
+				messageCount: 0,
+				summary: "",
+				decisions: [],
+				topics: [],
+				filesTouched: [],
+			});
+		}
+		archivedEntries.sort((a, b) => (b.archivedAt ?? b.updatedAt) - (a.archivedAt ?? a.updatedAt));
+
+		const statusFilter = request.status ?? "all";
+		const limit = Math.min(Math.max(1, Math.round(request.limit ?? 20)), 50);
+
+		if (mode === "list") {
+			const active =
+				statusFilter === "archived"
+					? []
+					: activeEntries.slice(0, limit).map((e) => ({
+							id: e.sessionRef,
+							project: e.project,
+							backend: e.backend,
+							title: e.title,
+							state: e.state,
+							isCurrent: e.isCurrent,
+							updatedAt: e.updatedAt,
+							messageCount: e.messageCount,
+							...(e.summary ? { summary: e.summary } : {}),
+							...(e.topics.length ? { topics: e.topics } : {}),
+						}));
+			const archived =
+				statusFilter === "active"
+					? []
+					: archivedEntries.slice(0, limit).map((e) => ({
+							id: e.sessionRef,
+							project: e.project,
+							backend: e.backend,
+							title: e.title,
+							updatedAt: e.updatedAt,
+							...(e.archivedAt !== undefined ? { archivedAt: e.archivedAt } : {}),
+							messageCount: e.messageCount,
+							...(e.summary ? { summary: e.summary } : {}),
+							...(e.decisions.length ? { decisions: e.decisions } : {}),
+							...(e.topics.length ? { topics: e.topics } : {}),
+							...(e.filesTouched.length ? { filesTouched: e.filesTouched } : {}),
+						}));
+			return { project: scope, active, archived };
+		}
+
+		if (mode === "search") {
+			const query = request.query?.trim() ?? "";
+			if (!query) throw new Error('Give search keywords in "query".');
+			const pool: ConversationIndexEntry[] = [
+				...(statusFilter === "archived" ? [] : activeEntries),
+				...(statusFilter === "active" ? [] : archivedEntries),
+			];
+			const hits = await searchConversationEntries({
+				query,
+				entries: pool,
+				includeTranscripts: request.includeTranscripts !== false,
+				readTurns: (entry) => loadTurnsFor(entry.sessionRef, entry.sessionPath),
+				limit,
+			});
+			return { project: scope, query, status: statusFilter, hits };
+		}
+
+		throw new Error(`Unknown conversations mode: ${String(mode)}`);
 	}
 
 	async syncProjectMemoryNow(projectKey: string): Promise<void> {
@@ -1032,8 +1519,12 @@ export default class PiAgentPlugin extends Plugin {
 		if (!sessionFile) return;
 		const ref = normalizeSessionRef(sessionFile);
 		if (!ref) return;
+		const prevProject = this.projectOfSession(sessionFile);
 		const norm = canonicalProjectKey(project, this.projectCatalog);
 		await this.updateSyncedState((cur) => setSyncedSessionProject(cur, ref, norm, Date.now(), this.deviceName));
+		if (this.hasLocalFs && !sameProject(prevProject, norm, this.projectCatalog)) {
+			void moveConversationIndexEntry(this.vaultPath, ref, prevProject, norm).catch(() => {});
+		}
 		for (const view of this.chatViews()) view.onProjectScopeChanged();
 	}
 
@@ -1149,6 +1640,7 @@ export default class PiAgentPlugin extends Plugin {
 			activeProject: this.activeProject,
 			catalog,
 			briefs,
+			archivedSessions: archivedSessionsFromSyncedState(this.syncedState),
 		});
 		// Bump the active project to the very top of loaded projects.
 		const active = this.activeProject;
@@ -1392,6 +1884,7 @@ export default class PiAgentPlugin extends Plugin {
 		this.addCommand({ id: "blind-evaluate", name: "Blind review in fresh tab", callback: async () => (await this.activateView())?.blindEvaluateCurrentTab() });
 		this.addCommand({ id: "session-retro", name: "Session retro (promote harness fixes)", callback: async () => (await this.activateView())?.retroCurrentTab() });
 		this.addCommand({ id: "close-tab", name: "Close tab", callback: async () => (await this.activateView())?.closeCurrentTab() });
+		this.addCommand({ id: "archive-session", name: "Archive current conversation", callback: async () => (await this.activateView())?.archiveCurrentTab() });
 		this.addCommand({ id: "switch-tab", name: "Switch tab", callback: async () => (await this.activateView())?.showTabs() });
 		this.addCommand({ id: "new-panel", name: "Open another chat panel", callback: () => void this.openNewPanel() });
 		this.addCommand({
@@ -1506,6 +1999,8 @@ export default class PiAgentPlugin extends Plugin {
 				toggleProjectTask: async (projectKey, taskIndex, nextStatus) =>
 					await this.toggleProjectTask(projectKey, taskIndex, nextStatus, "local"),
 				syncConversationMemory: async (opts) => await this.syncConversationMemory({ ...opts, target: "local" }),
+				archiveSession: async (opts) => await this.archiveSession({ ...opts, target: "local" }),
+				queryConversations: async (request, caller) => await this.queryConversations(request, caller),
 				onSessionsChanged: () => this.chatViews().forEach((v) => v.refreshSessions()),
 			});
 		}
@@ -1590,12 +2085,14 @@ export default class PiAgentPlugin extends Plugin {
 			}
 			const openElsewhere = new Set<string>();
 			addHeld(openElsewhere, res.heldSessionFiles);
-			const sessions = res.sessions.map((s) => ({
-				...s,
-				host: this.hostOfSession(s.path) ?? remoteName,
-				availableOn: ["remote"] as ("local" | "remote")[],
-				remotePath: s.path,
-			}));
+			const sessions = res.sessions
+				.filter((s) => !this.isSessionArchived(s.path))
+				.map((s) => ({
+					...s,
+					host: this.hostOfSession(s.path) ?? remoteName,
+					availableOn: ["remote"] as ("local" | "remote")[],
+					remotePath: s.path,
+				}));
 			return { sessions, openElsewhere, remoteHostName: remoteName };
 		}
 
@@ -1606,6 +2103,7 @@ export default class PiAgentPlugin extends Plugin {
 		if (!this.canUseRemote) {
 			const local = await localPromise;
 			const sessions = local
+				.filter((s) => !this.isSessionArchived(s.path))
 				.map((s) => ({
 					...s,
 					host: this.hostOfSession(s.path) ?? this.deviceName,
@@ -1674,7 +2172,9 @@ export default class PiAgentPlugin extends Plugin {
 			}
 		}
 
-		const sessions = [...merged.values()].sort((a, b) => b.mtime - a.mtime);
+		const sessions = [...merged.values()]
+			.filter((s) => !this.isSessionArchived(s.path))
+			.sort((a, b) => b.mtime - a.mtime);
 		return { sessions, openElsewhere, remoteOffline, remoteHostName: remoteName };
 	}
 
@@ -1774,7 +2274,7 @@ export default class PiAgentPlugin extends Plugin {
 	}
 
 	canRestoreTab(sessionFile: string, except?: ChatSession, target?: ExecutionTarget): boolean {
-		if (!sessionFile || this.isSessionHeld(sessionFile, except)) return false;
+		if (!sessionFile || this.isSessionArchived(sessionFile) || this.isSessionHeld(sessionFile, except)) return false;
 		if (sessionFile.startsWith("acp:")) return true;
 		if (this.useRemote(target)) return true;
 		return existsSync(sessionFile) || Boolean(resolveLinked(normalizeSessionRef(sessionFile), this.sessionDirectories()));
@@ -2262,6 +2762,7 @@ export default class PiAgentPlugin extends Plugin {
 		backend: AgentBackend = this.settings.backend,
 		target?: ExecutionTarget,
 		modeState?: TabModeState,
+		caller?: { tabId?: string; project?: string | null; sessionFile?: string | null },
 	): Promise<AgentSpawnOptions> {
 		if (this.useRemote(target)) {
 			const s = this.settings;
@@ -2276,11 +2777,24 @@ export default class PiAgentPlugin extends Plugin {
 					trimToolOutput: s.trimToolOutput,
 					hashlineEdit: s.hashlineEdit,
 					...(modeState ? { modeState } : {}),
+					...(caller?.project !== undefined ? { callerProject: caller.project } : {}),
+					...(caller?.sessionFile !== undefined ? { callerSessionFile: caller.sessionFile } : {}),
 				},
 				backend,
 			);
 		}
-		if (backend === "acp") return this.buildAcpSpawnOptions(sessionFile, modeState ? { modeState } : undefined);
+		if (backend === "acp") {
+			return this.buildAcpSpawnOptions(
+				sessionFile,
+				{
+					...(modeState ? { modeState } : {}),
+					...(caller?.project !== undefined ? { callerProject: caller.project } : {}),
+					...(caller?.sessionFile !== undefined ? { callerSessionFile: caller.sessionFile } : {}),
+				},
+				false,
+				caller?.tabId,
+			);
+		}
 		const localSession =
 			sessionFile && !existsSync(sessionFile)
 				? (resolveLinked(normalizeSessionRef(sessionFile), this.sessionDirectories()) ?? sessionFile)
@@ -2292,6 +2806,7 @@ export default class PiAgentPlugin extends Plugin {
 		sessionFile: string | null,
 		overrides?: RemoteSessionOverrides,
 		fromRemote = false,
+		tabId?: string,
 	): Promise<AcpSpawnOptions> {
 		if (!fromRemote && sessionFile) await this.remoteServer?.reclaimDetachedSession(sessionFile);
 		const s = this.settings;
@@ -2299,6 +2814,9 @@ export default class PiAgentPlugin extends Plugin {
 		const mcp = await this.mcpBridge.stdioConfig({
 			obsidianControl: overrides?.obsidianControl,
 			browserControl: overrides?.browserControl,
+			tabId,
+			callerProject: overrides?.callerProject ?? (sessionFile ? this.projectOfSession(sessionFile) : null),
+			callerSessionFile: overrides?.callerSessionFile ?? sessionFile,
 		});
 		const sessionId = sessionFile?.startsWith("acp:") ? sessionFile.slice(4) : null;
 		const model = overrides?.model ?? s.model;

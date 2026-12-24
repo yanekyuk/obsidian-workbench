@@ -2,6 +2,30 @@ import { TFile, getAllTags, type App, type CachedMetadata } from "obsidian";
 import type { LabelSkillMapping, ProjectCatalogConfig, ProjectCatalogPatch, ProjectOption, ProjectSkillOverride } from "./projectScope";
 import type { VaultSearch } from "./search/VaultSearch";
 
+import type { ExecutionTarget } from "./syncedState";
+
+export interface ObsidianCallerContext {
+	project?: string | null;
+	sessionFile?: string | null;
+	target?: ExecutionTarget;
+	tabId?: string;
+}
+
+export interface ConversationsRequest {
+	mode: "list" | "search" | "read";
+	status?: "active" | "archived" | "all";
+	project?: string;
+	query?: string;
+	includeTranscripts?: boolean;
+	id?: string;
+	offset?: number;
+	limit?: number;
+}
+
+export interface ConversationsBridge {
+	query(request: ConversationsRequest, caller?: ObsidianCallerContext): Promise<Record<string, unknown>>;
+}
+
 export interface ProjectsBridge {
 	list(): { activeProject: string | null; catalog: ProjectCatalogConfig; projects: ProjectOption[] };
 	organize(
@@ -43,6 +67,10 @@ interface ObsidianRequest {
 	merges?: Record<string, string>;
 	activeProject?: string | null;
 	replace?: boolean;
+	status?: "active" | "archived" | "all";
+	project?: string;
+	includeTranscripts?: boolean;
+	offset?: number;
 }
 
 interface Command {
@@ -68,19 +96,20 @@ export class ObsidianControl {
 		private allowedCommands: () => string,
 		private vaultSearch: VaultSearch,
 		private projectsBridge?: ProjectsBridge,
+		private conversationsBridge?: ConversationsBridge,
 	) {}
 
 	// Always answers, with `{ error }` when something went wrong: pi is blocked on the reply.
-	async handle(payload: string | undefined): Promise<string> {
+	async handle(payload: string | undefined, caller?: ObsidianCallerContext): Promise<string> {
 		try {
 			const request = JSON.parse(payload ?? "{}") as ObsidianRequest;
-			return JSON.stringify(await this.run(request));
+			return JSON.stringify(await this.run(request, caller));
 		} catch (err) {
 			return JSON.stringify({ error: (err as Error).message || String(err) });
 		}
 	}
 
-	private async run(request: ObsidianRequest): Promise<Record<string, unknown>> {
+	private async run(request: ObsidianRequest, caller?: ObsidianCallerContext): Promise<Record<string, unknown>> {
 		switch (request.action) {
 			case "search":
 				return this.search(request.query ?? "", request.folder, request.limit);
@@ -98,6 +127,8 @@ export class ObsidianControl {
 				return this.runCommand(request.id ?? "");
 			case "projects":
 				return this.projects(request);
+			case "conversations":
+				return this.conversations(request, caller);
 			default:
 				throw new Error(`Unknown Obsidian action: ${String(request.action)}`);
 		}
@@ -258,5 +289,27 @@ export class ObsidianControl {
 			};
 		}
 		throw new Error(`Unknown projects mode: ${String(mode)}. Use "list" or "organize".`);
+	}
+
+	private async conversations(request: ObsidianRequest, caller?: ObsidianCallerContext): Promise<Record<string, unknown>> {
+		if (!this.conversationsBridge) throw new Error("Project conversation lookup is not available in this context.");
+		const rawMode = request.mode ?? "list";
+		if (rawMode !== "list" && rawMode !== "search" && rawMode !== "read") {
+			throw new Error(`Unknown conversations mode: ${String(rawMode)}. Use "list", "search", or "read".`);
+		}
+		const status = request.status === "active" || request.status === "archived" || request.status === "all" ? request.status : "all";
+		return await this.conversationsBridge.query(
+			{
+				mode: rawMode,
+				status,
+				project: typeof request.project === "string" ? request.project : undefined,
+				query: typeof request.query === "string" ? request.query : undefined,
+				includeTranscripts: request.includeTranscripts,
+				id: typeof request.id === "string" ? request.id : undefined,
+				offset: typeof request.offset === "number" ? request.offset : undefined,
+				limit: typeof request.limit === "number" ? request.limit : undefined,
+			},
+			caller,
+		);
 	}
 }

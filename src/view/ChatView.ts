@@ -181,6 +181,9 @@ export class ChatView extends ItemView {
 			);
 		}
 		if (this.tabs.length > 1) menu.addItem((i) => i.setTitle("Close tab").setIcon("x").onClick(() => void this.closeTab(tab)));
+		if (tab.heldSessionFile || !tab.isEmpty) {
+			menu.addItem((i) => i.setTitle("Archive conversation").setIcon("archive").onClick(() => void this.archiveTab(tab)));
+		}
 		menu.addSeparator();
 		menu.addItem((i) => i.setTitle("New project…").setIcon("folder-plus").onClick(() => void this.plugin.createProjectInteractive()));
 		if (tab.project) {
@@ -318,6 +321,7 @@ export class ChatView extends ItemView {
 			organizeProjects: () => void this.plugin.organizeProjectsInteractive(this.active?.backend),
 			selectTab: (tab) => this.activate(tab),
 			closeTab: (tab) => void this.closeTab(tab),
+			archiveTab: (tab) => void this.archiveTab(tab),
 			reloadTab: (tab) => void (tab === this.active ? this.reload() : tab.reload()),
 			moveTabProject: (tab) => void tab.pickProject(),
 			newTab: (backend, project, target) => this.newTab(backend, project, target),
@@ -325,7 +329,7 @@ export class ChatView extends ItemView {
 			renameSession: (session) => void this.renameSession(session),
 			setSessionProject: (session) => void this.setSessionProject(session),
 			duplicateSession: (session) => void this.duplicateSession(session),
-			deleteSession: (session) => void this.deleteSession(session),
+			archiveSession: (session) => void this.archiveSession(session),
 		});
 		this.navigator.onClose = () => {
 			root.removeClass("is-showing-sessions");
@@ -599,13 +603,13 @@ export class ChatView extends ItemView {
 		this.activate(this.addTab({ sessionFile: null, backend: targetBackend, project: targetProject, target: targetHost }, false));
 	}
 
-	async closeTab(tab: ChatSession): Promise<void> {
+	async closeTab(tab: ChatSession, opts?: { skipMemoryFlush?: boolean }): Promise<void> {
 		if (!this.tabs.includes(tab)) return;
-		if (tab.isBusy && !(await confirmAction(this.app, "Close this tab?", `${tab.backendLabel} is still working in "${tab.title}". Closing the tab stops it.`, "Stop and close"))) return;
+		if (!opts?.skipMemoryFlush && tab.isBusy && !(await confirmAction(this.app, "Close this tab?", `${tab.backendLabel} is still working in "${tab.title}". Closing the tab stops it.`, "Stop and close"))) return;
 		const index = this.tabs.indexOf(tab);
 		if (index === -1) return;
 		// Kick off background memory & auto-title sync before tearing down the tab (non-blocking).
-		tab.flushMemoryOnClose();
+		if (!opts?.skipMemoryFlush) tab.flushMemoryOnClose();
 		this.tabs.splice(index, 1);
 		if (tab === this.active) {
 			this.active = null;
@@ -719,23 +723,65 @@ export class ChatView extends ItemView {
 		return tab;
 	}
 
-	private async deleteSession(session: SessionSummary): Promise<void> {
-		const ok = await confirmAction(this.app, "Move session to trash?", `"${session.title}" will be moved to the system trash.`, "Move to trash");
-		if (!ok) return;
-		try {
-			const holder = this.plugin.holderOf(session.path);
-			if (holder) await holder.view.closeTab(holder.tab);
-			if (this.plugin.holderOf(session.path)) return;
-			const resolved = this.plugin.resolveTargetForSession(session);
-			await this.plugin.trashSessionFile(resolved.path, resolved.target);
-			if (this.plugin.settings.lastSessionFile === resolved.path) {
-				this.plugin.settings.lastSessionFile = this.active?.heldSessionFile ?? "";
-				await this.plugin.saveSettings();
-			}
-		} catch (err) {
-			new Notice(`Couldn't move the session to the trash: ${(err as Error).message}`);
+	async archiveTab(tab: ChatSession): Promise<void> {
+		if (!this.tabs.includes(tab)) return;
+		if (tab.isBusy) {
+			const ok = await confirmAction(
+				this.app,
+				"Archive active conversation?",
+				`${tab.backendLabel} is still working in "${tab.title}". Archiving will stop it and feed it into the project.`,
+				"Stop and archive",
+			);
+			if (!ok) return;
+		}
+		const sessionFile = tab.heldSessionFile;
+		const project = tab.project;
+		const backend = tab.backend;
+		const title = tab.title;
+		const target = tab.target;
+		const titleLocked = tab.isTitleLocked;
+		const turns = sessionFile ? await tab.captureTurnExcerpts() : [];
+
+		await this.closeTab(tab, { skipMemoryFlush: true });
+		if (sessionFile) {
+			await this.plugin.archiveSession({
+				sessionFile,
+				projectKey: project,
+				backend,
+				title,
+				turns,
+				titleLocked,
+				target,
+			});
+			const projLabel = project ? projectDisplayName(project, this.plugin.projectCatalog) : "";
+			new Notice(projLabel ? `Archived "${title}" — feeding into ${projLabel}.` : `Archived "${title}".`);
 		}
 		void this.navigator.refresh();
+	}
+
+	private async archiveSession(session: SessionSummary): Promise<void> {
+		const holder = this.plugin.holderOf(session.path);
+		if (holder) {
+			await holder.view.archiveTab(holder.tab);
+			return;
+		}
+		const resolved = this.plugin.resolveTargetForSession(session);
+		const projectKey = this.plugin.projectOfSession(session.path);
+		const backend: AgentBackend = resolved.path.startsWith("acp:") ? "acp" : "pi";
+		await this.plugin.archiveSession({
+			sessionFile: resolved.path,
+			projectKey,
+			backend,
+			title: session.title,
+			target: resolved.target,
+		});
+		const projLabel = projectKey ? projectDisplayName(projectKey, this.plugin.projectCatalog) : "";
+		new Notice(projLabel ? `Archived "${session.title}" — feeding into ${projLabel}.` : `Archived "${session.title}".`);
+		void this.navigator.refresh();
+	}
+
+	archiveCurrentTab(): Promise<void> {
+		return this.archiveTab(this.current());
 	}
 
 	// ---------------------------------------------------------------- commands
