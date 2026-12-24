@@ -797,12 +797,6 @@ export class ChatSession {
 			void this.attach(files);
 		});
 
-		this.deliveryModesEl = composer.createDiv({ cls: "pi-delivery-modes", attr: { role: "group", "aria-label": "When to deliver this message" } });
-		this.steerModeBtn = this.deliveryModesEl.createEl("button", { text: "Steer · next step", attr: { type: "button", title: `${this.backendLabel} reads it after the current step (Enter)` } });
-		this.queueModeBtn = this.deliveryModesEl.createEl("button", { text: "Queue · after task", attr: { type: "button", title: `${this.backendLabel} reads it once the current task finishes (Enter when selected, or Alt+Enter)` } });
-		this.steerModeBtn.addEventListener("click", () => this.setDeliveryMode("steer"));
-		this.queueModeBtn.addEventListener("click", () => this.setDeliveryMode("followUp"));
-
 		const bar = composer.createDiv({ cls: "pi-composer-bar" });
 		this.modelBtn = bar.createEl("button", { cls: "pi-pill pi-model-btn clickable-icon", attr: { "aria-label": "Switch model" } });
 		this.modelBtn.addEventListener("click", () => void this.pickModel());
@@ -849,6 +843,18 @@ export class ChatSession {
 		setIcon(this.compactBtn, "fold-vertical");
 		this.compactBtn.addEventListener("click", () => void this.compact());
 		this.compactBtn.hide();
+
+		this.deliveryModesEl = bar.createDiv({ cls: "pi-delivery-modes", attr: { role: "group", "aria-label": "When to deliver this message" } });
+		this.steerModeBtn = this.deliveryModesEl.createEl("button", {
+			text: "Steer",
+			attr: { type: "button", title: `Steer — ${this.backendLabel} reads it after the current step (Enter)` },
+		});
+		this.queueModeBtn = this.deliveryModesEl.createEl("button", {
+			text: "Queue",
+			attr: { type: "button", title: `Queue — ${this.backendLabel} reads it once the current task finishes (Enter when selected, or Alt+Enter)` },
+		});
+		this.steerModeBtn.addEventListener("click", () => this.setDeliveryMode("steer"));
+		this.queueModeBtn.addEventListener("click", () => this.setDeliveryMode("followUp"));
 
 		this.stopBtn = bar.createEl("button", { cls: "pi-stop", attr: { "aria-label": "Stop (Esc)" } });
 		setIcon(this.stopBtn, "square");

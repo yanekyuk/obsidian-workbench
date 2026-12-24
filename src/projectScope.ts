@@ -3,6 +3,47 @@ import { basename } from "path";
 import { formatWikilink, listConversationBriefs, normalizeSessionRef, type ConversationBrief } from "./conversationBriefs";
 
 export const DEFAULT_PROJECT_FOLDERS = ["Projects", "Works", "Research"];
+export const NO_PROJECT_SCOPE = "__none__" as const;
+/**
+ * Active scope selection for conversations:
+ * - `null`: All projects
+ * - `NO_PROJECT_SCOPE`: Unassigned conversations only ("No project")
+ * - string: Canonical project key
+ */
+export type ProjectScopeSelection = string | null;
+
+export function isNoProjectScope(scope: string | null | undefined): boolean {
+	return scope === NO_PROJECT_SCOPE;
+}
+
+export function normalizeProjectScope(
+	raw: string | null | undefined,
+	catalog?: ProjectCatalogConfig,
+): ProjectScopeSelection {
+	const trimmed = (raw ?? "").trim();
+	if (!trimmed) return null;
+	if (trimmed === NO_PROJECT_SCOPE) return NO_PROJECT_SCOPE;
+	return canonicalProjectKey(trimmed, catalog);
+}
+
+export function activeRealProjectOfScope(
+	scope: string | null | undefined,
+	catalog?: ProjectCatalogConfig,
+): string | null {
+	if (!scope || scope === NO_PROJECT_SCOPE) return null;
+	return canonicalProjectKey(scope, catalog);
+}
+
+export function matchesProjectScope(
+	sessionProject: string | null | undefined,
+	scope: ProjectScopeSelection,
+	catalog?: ProjectCatalogConfig,
+): boolean {
+	if (scope === null) return true;
+	const normProj = sessionProject ? canonicalProjectKey(sessionProject, catalog) : null;
+	if (scope === NO_PROJECT_SCOPE) return normProj === null;
+	return normProj !== null && sameProject(normProj, scope, catalog);
+}
 
 export interface ProjectGroup {
 	name: string;

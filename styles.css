@@ -953,28 +953,28 @@ textarea.pi-input:active {
 	box-shadow: none;
 }
 
-/* Delivery is a choice rather than a second send button; keep it visible without a draft. */
+/* Delivery is a compact segmented toggle beside Stop/Submit, visible only while busy/compacting. */
 .pi-delivery-modes {
-	display: flex;
-	gap: var(--size-2-1);
-	align-self: flex-start;
-	width: max-content;
-	max-width: 100%;
-	padding: var(--size-2-1);
+	flex: none;
+	display: inline-flex;
+	align-items: center;
+	gap: 2px;
+	height: 24px;
+	padding: 2px;
 	border-radius: var(--radius-s);
 	background: var(--background-modifier-hover);
 }
 .pi-delivery-modes button {
-	flex: 1;
-	min-width: 0;
-	height: auto;
-	padding: var(--size-2-1) var(--size-4-2);
-	border-radius: var(--radius-s);
+	flex: none;
+	height: 20px;
+	padding: 0 6px;
+	border-radius: calc(var(--radius-s) - 1px);
 	background: none;
 	box-shadow: none;
 	color: var(--text-muted);
 	font-size: var(--font-ui-smaller);
-	text-align: center;
+	line-height: 1;
+	white-space: nowrap;
 }
 .pi-delivery-modes button[aria-pressed="true"] {
 	background: var(--background-primary);
@@ -1922,10 +1922,83 @@ textarea.pi-input:active {
 	position: relative;
 	flex: none;
 	display: flex;
-	align-items: center;
-	gap: var(--size-2-3);
-	padding: var(--size-4-2) var(--size-4-2) var(--size-4-2) var(--size-4-4);
+	flex-direction: column;
+	align-items: stretch;
+	gap: 2px;
+	padding: 6px 8px;
 	border-bottom: 1px solid var(--background-modifier-border);
+}
+.pi-toolbar-row {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+	min-width: 0;
+	min-height: 26px;
+}
+.pi-toolbar-trigger {
+	all: unset;
+	flex: 1 1 auto;
+	min-width: 0;
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	padding: 3px 6px;
+	border-radius: var(--radius-s);
+	cursor: pointer;
+	font-size: var(--font-ui-small);
+	color: var(--text-normal);
+}
+.pi-toolbar-trigger:hover,
+.pi-toolbar-trigger.is-active {
+	background: var(--background-modifier-hover);
+}
+.pi-toolbar-trigger:focus-visible {
+	outline: 2px solid var(--interactive-accent);
+	outline-offset: -1px;
+}
+.pi-toolbar-trigger > .pi-icon {
+	flex: none;
+	display: inline-flex;
+	color: var(--text-muted);
+}
+.pi-toolbar-trigger > .pi-icon .svg-icon {
+	width: 14px;
+	height: 14px;
+}
+.pi-toolbar-project-trigger.is-scoped {
+	font-weight: var(--font-semibold);
+	color: var(--text-normal);
+}
+.pi-toolbar-project-trigger.is-scoped > .pi-icon:first-child {
+	color: var(--text-accent);
+}
+.pi-toolbar-project-trigger.is-all,
+.pi-toolbar-project-trigger.is-none {
+	font-weight: var(--font-medium);
+	color: var(--text-muted);
+}
+.pi-toolbar-trigger .pi-toolbar-project-name,
+.pi-toolbar-trigger .pi-toolbar-name {
+	flex: 1 1 auto;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.pi-toolbar-trigger .pi-toolbar-chevron {
+	flex: none;
+	display: inline-flex;
+	margin-left: auto;
+	opacity: 0.65;
+	color: var(--text-muted);
+}
+.pi-toolbar-trigger .pi-toolbar-chevron .svg-icon {
+	width: 13px;
+	height: 13px;
+}
+.pi-toolbar-attention {
+	flex: none;
+	display: inline-flex;
 }
 .pi-toolbar-title {
 	min-width: 0;
@@ -3258,6 +3331,90 @@ textarea.pi-input:active {
 .pi-nav-unloaded-toggle:hover {
 	color: var(--text-muted);
 	background: var(--background-modifier-hover);
+}
+
+/* ---- Separate Projects & Conversations Navigators ---- */
+.pi-proj-scopes {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	padding-bottom: 4px;
+	border-bottom: 1px solid var(--background-modifier-border);
+}
+.pi-proj-row {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	padding: 6px 8px;
+	border-radius: var(--radius-s);
+	border: 1px solid transparent;
+	cursor: pointer;
+}
+.pi-proj-row:hover {
+	background: var(--background-modifier-hover);
+}
+.pi-proj-row.is-current {
+	background: color-mix(in srgb, var(--text-accent) 12%, transparent);
+	border-color: color-mix(in srgb, var(--text-accent) 35%, transparent);
+}
+.pi-proj-row.is-current .pi-nav-proj-icon {
+	color: var(--text-accent);
+}
+.pi-proj-row:hover .pi-nav-proj-actions {
+	opacity: 1;
+}
+.pi-conv-scope-bar {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+	padding: 5px 8px;
+	border-bottom: 1px solid var(--background-modifier-border);
+}
+.pi-conv-scope-pills {
+	flex: 1 1 auto;
+	min-width: 0;
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 4px;
+}
+.pi-conv-scope-pill {
+	all: unset;
+	padding: 2px 8px;
+	border-radius: var(--radius-s);
+	border: 1px solid var(--background-modifier-border);
+	background: transparent;
+	font-size: var(--font-ui-smaller);
+	color: var(--text-muted);
+	cursor: pointer;
+	max-width: 140px;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.pi-conv-scope-pill:hover {
+	color: var(--text-normal);
+	background: var(--background-modifier-hover);
+}
+.pi-conv-scope-pill.is-active {
+	border-color: color-mix(in srgb, var(--interactive-accent) 55%, transparent);
+	background: color-mix(in srgb, var(--interactive-accent) 15%, transparent);
+	color: var(--text-normal);
+	font-weight: var(--font-medium);
+}
+.pi-conv-projects-btn {
+	flex: none;
+}
+.pi-conv-memory-wrap {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	margin-bottom: 2px;
+}
+.pi-project-badge.is-none {
+	background: transparent;
+	border: 1px dashed var(--background-modifier-border);
+	color: var(--text-faint);
 }
 .pi-nav-unloaded-toggle .svg-icon {
 	width: 13px;

@@ -52,15 +52,18 @@ import { suggestBriefMetadata } from "./briefSuggest";
 import {
 	DEFAULT_PROJECT_CATALOG,
 	DEFAULT_PROJECT_FOLDERS,
+	activeRealProjectOfScope,
 	allKnownProjectLabels,
 	applyProjectCatalogPatch,
 	buildOrganizeProjectsPrompt,
 	canonicalProjectKey,
 	inheritSessionProjectEntry,
+	isNoProjectScope,
 	listProjectOptions,
 	normalizeLabelList,
 	normalizeProjectCatalog,
 	normalizeProjectKey,
+	normalizeProjectScope,
 	projectDisplayName,
 	projectForNote,
 	projectLabelsOf,
@@ -70,6 +73,7 @@ import {
 	type ProjectCatalogConfig,
 	type ProjectCatalogPatch,
 	type ProjectOption,
+	type ProjectScopeSelection,
 } from "./projectScope";
 import {
 	applyProjectMemoryUpdate,
@@ -1324,27 +1328,39 @@ export default class PiAgentPlugin extends Plugin {
 	}
 
 	get activeProject(): string | null {
-		return canonicalProjectKey(this.settings.activeProject, this.projectCatalog);
+		return activeRealProjectOfScope(this.settings.activeProject, this.projectCatalog);
 	}
 
-	async setActiveProject(project: string | null): Promise<void> {
+	get projectScope(): ProjectScopeSelection {
+		return normalizeProjectScope(this.settings.activeProject, this.projectCatalog);
+	}
+
+	async setProjectScope(scope: ProjectScopeSelection): Promise<void> {
+		return this.setActiveProject(scope);
+	}
+
+	async setActiveProject(project: ProjectScopeSelection): Promise<void> {
 		const catalog = this.projectCatalog;
-		const norm = canonicalProjectKey(project, catalog);
-		const alreadyLoaded = !norm || catalog.loaded.some((k) => sameProject(k, norm, catalog));
-		if (
-			alreadyLoaded &&
-			sameProject(this.settings.activeProject, norm, catalog) &&
-			Boolean(this.settings.activeProject) === Boolean(norm)
-		) {
+		const norm = normalizeProjectScope(project, catalog);
+		const realProj = activeRealProjectOfScope(norm, catalog);
+		const alreadyLoaded = !realProj || catalog.loaded.some((k) => sameProject(k, realProj, catalog));
+		const currentScope = this.projectScope;
+		const unchanged =
+			norm === currentScope ||
+			(Boolean(realProj) &&
+				Boolean(currentScope) &&
+				!isNoProjectScope(currentScope) &&
+				sameProject(currentScope, realProj, catalog));
+		if (alreadyLoaded && unchanged) {
 			return;
 		}
-		if (norm && !alreadyLoaded) {
+		if (realProj && !alreadyLoaded) {
 			const nextCatalog = normalizeProjectCatalog({
 				...catalog,
-				loaded: [...catalog.loaded, norm],
-				hidden: catalog.hidden.filter((k) => !sameProject(k, norm, catalog)),
+				loaded: [...catalog.loaded, realProj],
+				hidden: catalog.hidden.filter((k) => !sameProject(k, realProj, catalog)),
 			});
-			this.settings.activeProject = norm;
+			this.settings.activeProject = realProj;
 			await this.updateSyncedState((cur) => setSyncedProjectCatalog(cur, nextCatalog, Date.now()));
 		} else {
 			this.settings.activeProject = norm;
@@ -1482,14 +1498,15 @@ export default class PiAgentPlugin extends Plugin {
 		patch: ProjectCatalogPatch & { activeProject?: string | null; setActiveProject?: boolean },
 	): Promise<{ activeProject: string | null; catalog: ProjectCatalogConfig; projects: ProjectOption[] }> {
 		let next = applyProjectCatalogPatch(this.projectCatalog, patch);
-		let nextActive = patch.setActiveProject
-			? canonicalProjectKey(patch.activeProject, next)
-			: canonicalProjectKey(this.settings.activeProject, next);
-		if (nextActive && !next.loaded.some((k) => sameProject(k, nextActive, next))) {
+		let nextActive: ProjectScopeSelection = patch.setActiveProject
+			? normalizeProjectScope(patch.activeProject, next)
+			: normalizeProjectScope(this.settings.activeProject, next);
+		const realNext = activeRealProjectOfScope(nextActive, next);
+		if (realNext && !next.loaded.some((k) => sameProject(k, realNext, next))) {
 			next = normalizeProjectCatalog({
 				...next,
-				loaded: [...next.loaded, nextActive],
-				hidden: next.hidden.filter((k) => !sameProject(k, nextActive, next)),
+				loaded: [...next.loaded, realNext],
+				hidden: next.hidden.filter((k) => !sameProject(k, realNext, next)),
 			});
 		}
 		this.settings.activeProject = nextActive;
@@ -1718,7 +1735,7 @@ export default class PiAgentPlugin extends Plugin {
 			await this.writeSyncedStateToDisk(seeded.state);
 		}
 		if (this.settings.activeProject) {
-			const normActive = canonicalProjectKey(this.settings.activeProject, this.settings.projectCatalog);
+			const normActive = activeRealProjectOfScope(this.settings.activeProject, this.settings.projectCatalog);
 			if (normActive && !this.settings.projectCatalog.loaded.some((k) => sameProject(k, normActive, this.settings.projectCatalog))) {
 				const nextCatalog = normalizeProjectCatalog({
 					...this.settings.projectCatalog,
@@ -1843,8 +1860,8 @@ export default class PiAgentPlugin extends Plugin {
 		);
 		this.addCommand({
 			id: "switch-project",
-			name: "Open Navigator (projects & conversations)",
-			callback: async () => (await this.activateView())?.toggleNavigator(),
+			name: "Open projects navigator",
+			callback: async () => (await this.activateView())?.toggleProjects(),
 		});
 		this.addCommand({
 			id: "new-project",
@@ -1885,12 +1902,12 @@ export default class PiAgentPlugin extends Plugin {
 		this.addCommand({ id: "session-retro", name: "Session retro (promote harness fixes)", callback: async () => (await this.activateView())?.retroCurrentTab() });
 		this.addCommand({ id: "close-tab", name: "Close tab", callback: async () => (await this.activateView())?.closeCurrentTab() });
 		this.addCommand({ id: "archive-session", name: "Archive current conversation", callback: async () => (await this.activateView())?.archiveCurrentTab() });
-		this.addCommand({ id: "switch-tab", name: "Switch tab", callback: async () => (await this.activateView())?.showTabs() });
+		this.addCommand({ id: "switch-tab", name: "Switch conversation", callback: async () => (await this.activateView())?.toggleConversations() });
 		this.addCommand({ id: "new-panel", name: "Open another chat panel", callback: () => void this.openNewPanel() });
 		this.addCommand({
 			id: "sessions",
-			name: "Show sessions",
-			callback: async () => (await this.activateView())?.toggleSessions(),
+			name: "Open conversations navigator",
+			callback: async () => (await this.activateView())?.toggleConversations(),
 		});
 		this.addCommand({
 			id: "rename-session",
